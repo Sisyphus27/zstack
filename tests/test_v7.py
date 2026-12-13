@@ -1,5 +1,8 @@
-"""Exercise the local learning and checkpoint paths with synthetic data only."""
+"""Check the installed workflow and project-local behavior with synthetic data."""
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +23,37 @@ class LocalWorkflow(unittest.TestCase):
         for project in (self.project, self.other):
             (project / ".git").mkdir(parents=True)
         exp.write(self.data / "local.json", {"projects": {"demo": self.project.as_posix()}})
+
+    def test_installed_playbook_survives_handoff(self):
+        home = self.data / "Codex home"
+        skill = home / "skills/zstack"
+        env = dict(os.environ, CODEX_HOME=str(home), CODEX_SESSION_ID="one")
+
+        def run(script, *args, payload=None):
+            output = subprocess.check_output(
+                [sys.executable, "-B", str(script), *args], cwd=self.project, env=env,
+                input=json.dumps(payload).encode() if payload else b"")
+            return output.decode("utf-8")
+
+        run(Path(__file__).resolve().parents[1] / "install.py", "--offline")
+        entry = (skill / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("`refactoring`", entry)
+        self.assertNotIn("claude-opus-", entry)
+        guide_path = skill / "scripts/guide.py"
+        run(guide_path, "--offline", "investigation")
+        self.assertFalse((home / "zstack/tasks").exists())
+        opened = run(guide_path, "--offline", "--task", "refactoring",
+                     payload=dict(goal="迁移入口", done="输出等价", boundary="样本"))
+        run(guide_path, "--offline", "--task", payload=dict(step="对照旧输出"))
+        for output in (opened, run(guide_path, "--offline")):
+            self.assertIn("equivalence check", output)
+            self.assertNotIn("Rebase into", output)
+        event = dict(hook_event_name="SubagentStart", session_id="one", cwd=str(self.project))
+        hook = json.loads(run(skill / "scripts/workflow.py", payload=event))
+        brief = hook["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("对照旧输出", brief)
+        self.assertIn("Add no check", brief)
+        self.assertNotIn("Open every PR", brief)
 
     def test_upgrade_and_project_feedback(self):
         exp.write(self.data / "experiences/E01.json", dict(CASE, id="E01", scope="*"))

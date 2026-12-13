@@ -6,19 +6,23 @@ from pathlib import Path
 import sys
 
 if __package__:
-    from . import experiences as exp
+    from . import experiences as exp, pstack
     from .next_work import select_work
 else:
     import experiences as exp
+    import pstack
     from next_work import select_work
 
 DATA = Path(__file__).resolve().parents[3] / "zstack"
 FIELDS = {"goal": "原问题", "correction": "最新纠正", "result": "已观察到", "impact": "影响或仍未知",
-          "done": "验收", "boundary": "权限边界", "source": "依据", "step": "当前动作",
+          "done": "验收", "boundary": "权限边界", "source": "依据", "playbook": "pstack 流程", "step": "当前动作",
           "return_when": "支线退出条件", "pending": "尚缺的主线工作", "hold": "暂停或受阻"}
 RECEIPTS = {"inspect": "只核对冲突", "ready": "缺回执", "wait": "在办勿重启", "reuse": "已验收勿重做"}
-WORKER = ("按任务书的目标、权限和验收工作。复用现成证据，不自行增加验收、派发或复审。"
-          "回传结论、证据和缺口。若有会改变后续决定的新发现，单列「经验候选」和适用边界，由主控判断。")
+
+
+def worker_brief():
+    return ("pstack worker · 限任务书授权范围，项目规定的验收与阻断条件优先。\n"
+            + pstack.worker() + "\n复用已有证据，回传结论、证据和缺口。可迁移发现单列「经验候选」和边界，由主控核实。")
 
 
 def task_path(data, cwd, session=None):
@@ -93,7 +97,7 @@ def gaps(task):
 
 def brief(task, worker=False):
     if not task:
-        return WORKER if worker else ""
+        return worker_brief() if worker else ""
     msg = "ZStack 上次状态，仅供核对，不授权操作。先判断本次是否仍属同一目标，最新要求优先。"
     for key, label in FIELDS.items():
         if key in task:
@@ -107,7 +111,7 @@ def brief(task, worker=False):
     elif task.get("result") and not task.get("impact"):
         msg += "\n说明新结果改变了哪个选择，哪些结论仍缺依据。"
     if worker:
-        return msg + "\n" + WORKER
+        return msg + "\n" + worker_brief()
     msg += "\n先用现有证据。追加验证须能发现具体漏检。只执行本次授权仍有效的工作，按实际产物验收。"
     if task.get("review"):
         msg += "\n" + ("上轮未决" if task.get("deferred") else "复盘信号") + " · " + task["review"]
@@ -155,7 +159,10 @@ def handle(event, data=DATA):
     if name in ("UserPromptSubmit", "SessionStart", "SubagentStart"):
         if (name == "UserPromptSubmit" or event.get("source") == "resume") and task.pop("armed", False):
             exp.write(path, task)
-        return context(task, data, cwd, event.get("prompt"), worker=name == "SubagentStart")
+        msg = context(task, data, cwd, event.get("prompt"), worker=name == "SubagentStart")
+        if name == "SessionStart" and task.get("playbook"):
+            msg += "\n若继续同一任务，用 guide.py 打开上述 pstack 流程，从未完成处接续。"
+        return msg
     if name == "SubagentStop" and event.get("permission_mode") != "plan":
         if "经验候选" in (event.get("last_assistant_message") or ""):
             signal(task, "子代理回传了经验候选，回到原证据核对")

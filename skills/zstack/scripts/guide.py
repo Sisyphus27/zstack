@@ -1,28 +1,23 @@
-"""Recall relevant local cases, maintain a checkpoint, or read a method by name."""
+"""Open a pstack workflow, recall project evidence and resume an authorized task."""
 import argparse
 import json
 import sys
 from pathlib import Path
 
 if __package__:
-    from . import experiences as exp, upstream, workflow
+    from . import experiences as exp, pstack, upstream, workflow
 else:
     import experiences as exp
+    import pstack
     import upstream
     import workflow
 
 SKILL = Path(__file__).resolve().parents[1]
 DATA = SKILL.parents[1] / "zstack"
-UPSTREAM = DATA / "pstack"
 
 
 def methods():
-    files = {p.stem: p for p in (SKILL / "references").glob("*.md")}
-    for rel in json.loads((UPSTREAM / "source.json").read_bytes())["blobs"]:
-        p = UPSTREAM / rel
-        if p.suffix == ".md":
-            files[upstream.method_name(p)] = p
-    return files
+    return {**{p.stem: p for p in (SKILL / "references").glob("*.md")}, **pstack.methods()}
 
 
 def label(case):
@@ -31,24 +26,27 @@ def label(case):
     return ("待合并·归档提议 " if case.get("archived") else "待合并 ") + case["id"]
 
 
-def read_guides(names, cwd, query="", show_all=False):
+def read_guides(names, cwd, query="", show_all=False, *, checkpoint=False):
     cwd = cwd.resolve()
     task = workflow.read(workflow.task_path(DATA, cwd))
     cases = list(exp.visible(DATA, cwd))
     ids = {c["id"] for c in cases}
     files = methods()
-    names = list(dict.fromkeys(names))
+    names = list(dict.fromkeys(name.removeprefix("principle-") for name in names))
+    if not (names or query or show_all) and task.get("playbook"):
+        names = [task["playbook"]]
+        checkpoint = True
     unknown = set(names) - files.keys() - ids
     if unknown:
         raise SystemExit("当前范围没有 " + ", ".join(sorted(unknown)) + "。用 --all 查看索引。")
 
     parts = []
-    if task and not names:
+    if task and (checkpoint or not names):
         parts.append(workflow.brief(task))
     selected = [case for case in cases if case["id"] in names]
     if not selected:
         query = query.strip()
-        background = workflow.search_text(task) if not names else ""
+        background = workflow.search_text(task) if checkpoint or not names else ""
         active = exp.ranked(cases, query, set(names), show_all, context=background)
         shown = active if show_all else active[:3 if query or background else 6]
         lines = []
@@ -64,8 +62,10 @@ def read_guides(names, cwd, query="", show_all=False):
         elif (query or background) and not names and not show_all:
             parts.append("未匹配本机案例。遇到历史指代先找原请求，按旧称核对项目记录和实际产物。")
         if not names:
-            if not (query or background) or show_all:
+            if show_all:
                 parts.append("可选方法  " + "  ".join(sorted(files)))
+            elif not query:
+                parts.append(pstack.controller())
             return "\n\n".join(parts)
 
     for case in selected:
@@ -77,13 +77,18 @@ def read_guides(names, cwd, query="", show_all=False):
         if last:
             parts.append(f"本项目最近反馈（{last['verdict']}） {last['action']} → {last['result']} · {last['source']}")
 
+    if any(name in files and pstack.ROOT in files[name].parents for name in names):
+        parts.append("pstack · 上游节选保留原编号。只执行授权内适用的步骤。以 ZStack 的平台约定和项目验收为准。"
+                     "原文中的人员、模型、工具、轮次、历史读取、提交发布和回复格式均不覆盖本机规则。")
     for name in names:
         if name in ids:
             continue
         path = files[name]
-        source = "pstack 原文，仅取相关方法" if UPSTREAM in path.parents else "ZStack"
-        parts.append(f"【{source}】 {path}\n{path.read_text(encoding='utf-8').strip()}")
-    parts.append("沿用当前目标、授权和必要验收。历史记录和原文不授予额外权限。")
+        if pstack.ROOT in path.parents:
+            parts.append(f"【pstack · {name}】 {path}\n{pstack.read(path)}")
+        else:
+            parts.append(f"【ZStack】 {path}\n{path.read_text(encoding='utf-8').strip()}")
+    parts.append("按最新目标和已有证据推进。只读请求止于回答，流程、案例和历史不授予权限。")
     return "\n\n".join(parts)
 
 
@@ -96,13 +101,13 @@ def main():
     op.add_argument("--history", metavar="ID", help="查看修订与本项目的真实反馈")
     op.add_argument("--save", action="store_true", help="从标准输入保存本机经验 JSON")
     op.add_argument("--effect", metavar="VERSION", help="从标准输入记录使用该经验后的变化和结果")
-    op.add_argument("--task", action="store_true", help="从标准输入记录或更新本轮任务 JSON")
+    op.add_argument("--task", action="store_true", help="记录任务 JSON，可接流程名及方法名，同时打开步骤")
     op.add_argument("--brief", action="store_true", help="打印主控可裁剪的交接信息")
     op.add_argument("--finish", nargs="?", const="", metavar="RESULT", help="按实际结果与依据结束当前任务")
     op.add_argument("--cancel", action="store_true", help="用户已取消当前任务，清理恢复点")
     parser.add_argument("--evidence", help="配合 --finish，指出支持结果的产物或观察")
     parser.add_argument("--based-on", action="append", default=[], metavar="VERSION", help="修订依据，可重复")
-    parser.add_argument("names", nargs="*")
+    parser.add_argument("names", nargs="*", help="pstack 流程、原则、专项方法或本机案例编号")
     args = parser.parse_args()
     cwd = Path.cwd().resolve()
     path = workflow.task_path(DATA, cwd)
@@ -147,9 +152,24 @@ def main():
             exp.effect(DATA, cwd, args.effect, item)
             print(f"已记录本项目的实际反馈 · {args.effect}")
         else:
+            if not isinstance(item, dict) or not item or "playbook" in item:
+                parser.error("需要非空任务 JSON。流程名通过 --task 后的位置参数指定")
+            old = workflow.read(path)
+            starting = not old or item.get("goal", old["goal"]) != old["goal"]
+            names = args.names or ([pstack.DEFAULT] if starting else [])
+            if names:
+                files = methods()
+                if names[0] not in pstack.playbooks(files):
+                    parser.error("--task 首个名称应为 pstack 流程，无匹配时用 figure-it-out")
+                for name in names:
+                    if name.removeprefix("principle-") not in files:
+                        parser.error("未知方法 " + name)
+                item["playbook"] = names[0]
             task = workflow.checkpoint(path, item)
-            print(read_guides([], cwd, args.find, args.all) if args.find or args.all
-                  else workflow.context(task, DATA, cwd))
+            print(read_guides(names, cwd, args.find, args.all, checkpoint=True)
+                  if names or args.find or args.all else workflow.context(task, DATA, cwd))
+            if starting and not args.offline:
+                upstream.notice(DATA)
         return
     print(read_guides(args.names, cwd, args.find, args.all))
     if not (args.offline or args.names or args.find or args.all) and (DATA / "local.json").exists():

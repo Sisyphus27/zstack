@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-from skills.zstack.scripts import experiences, upstream
+from skills.zstack.scripts import experiences, pstack, upstream
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = ROOT / "skills/zstack"
@@ -136,11 +136,18 @@ def install(projects, offline, hooks=None):
         upstream.verify(content, sha, name)
         files[data / "pstack" / name] = content
 
+    # Check every excerpt against this pin before changing a working installation.
+    controller = pstack.controller()
+    for name, path in pstack.methods().items():
+        if not pstack.read(path):
+            raise ValueError(f"pstack 方法没有可用内容 {name}")
     replacements = {"install.py": ROOT / "install.py", "scripts/guide.py": skill / "scripts/guide.py",
                     "scripts/next_work.py": skill / "scripts/next_work.py"}
     for pattern in ["SKILL.md", "references/*.md", "scripts/*.py"]:
         for source in SOURCE.glob(pattern):
             content = source.read_text(encoding="utf-8")
+            if source == SOURCE / "SKILL.md":
+                content = content.replace("<!-- pstack:controller -->", controller)
             if source.suffix == ".md":
                 for short, target in replacements.items():
                     content = content.replace("python3 -B " + short, command(target))
@@ -149,6 +156,15 @@ def install(projects, offline, hooks=None):
     retired = skill / "scripts/sync.py"
     if retired.is_file() and b"Exchange only immutable experience files" in retired.read_bytes():
         files[retired] = None
+    # Remove only the unchanged V9 instructions superseded by upstream playbooks.
+    for name, sha in {
+        "change": "8230f4a5addbcea8711bcf25de778eeb3b613f76",
+        "resume": "be4837f76075a2ca9f30d1e164dacf44465cacef",
+        "understand": "b218a578570370765eba0751ea6ac4ce077a34cb",
+    }.items():
+        old = skill / f"references/{name}.md"
+        if old.is_file() and upstream.blob_sha(old.read_bytes()) == sha:
+            files[old] = None
 
     backup = data / "backups" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     changed = 0

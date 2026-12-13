@@ -63,9 +63,13 @@ def notice(data, *, installing=False):
         pass  # Read-only installations still work.
 
 
-def verify(content, sha, name):
+def blob_sha(content):
     header = f"blob {len(content)}\0".encode()
-    if hashlib.sha1(header + content).hexdigest() != sha:
+    return hashlib.sha1(header + content).hexdigest()
+
+
+def verify(content, sha, name):
+    if blob_sha(content) != sha:
         raise ValueError(f"原件内容与清单不一致，先核对 {name}")
 
 
@@ -84,6 +88,12 @@ def impact(name, cases):
     method = method_name(Path(name))
     docs = [skill / "SKILL.md", *sorted((skill / "references").glob("*.md"))]
     refs = [p.name for p in docs if ("`" + method + "`") in p.read_text(encoding="utf-8")]
+    if method == "poteto-mode" or name.startswith("skills/principle-"):
+        refs.append("主控入口")
+    if "/playbooks/" in name or method == "figure-it-out":
+        refs.append("任务执行和恢复")
+    if method == "worker":
+        refs.append("子代理交接")
     refs.extend(c["id"] for c in cases if method in c.get("on", []) and not c.get("archived"))
     return "、".join(refs) or "未找到直接引用，按实际用途判断"
 
