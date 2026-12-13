@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import sys
 
 if __package__:
@@ -61,14 +60,6 @@ def brief(task, worker=False):
     return msg
 
 
-def failed(event):
-    response = event.get("tool_response")
-    if isinstance(response, dict):
-        code = response.get("exit_code")
-        return isinstance(code, int) and code != 0
-    return isinstance(response, str) and bool(re.match(r"^Exit code: -?[1-9]\d*\b", response))
-
-
 def handle(event, data=DATA):
     name = event["hook_event_name"]
     path = task_path(data, Path(event["cwd"]), event["session_id"])
@@ -85,23 +76,6 @@ def handle(event, data=DATA):
         if "经验候选" in (event.get("last_assistant_message") or ""):
             signal(task, "子代理回传了经验候选，回到原证据核对")
             exp.write(path, task)
-    elif name == "PostToolUse":
-        command = event.get("tool_input", {}).get("command")
-        if not command:
-            return ""
-        fingerprint = hashlib.sha256(str(command).encode()).hexdigest()
-        if not failed(event):
-            if task.get("failure") == fingerprint:
-                task.pop("failure")
-                exp.write(path, task)
-        elif task.get("failure") != fingerprint:
-            task["failure"] = fingerprint
-            exp.write(path, task)
-        elif task.get("warned") != fingerprint:
-            task["warned"] = fingerprint
-            signal(task, "同一命令反复返回非零，确认是否符合预期。若受阻，换证据或重估共同前提")
-            exp.write(path, task)
-            return brief(task)
     elif name == "Stop" and task.get("review") and not task.get("deferred"):
         # Do not start another model turn. Carry unresolved signals to the next entry.
         task["deferred"] = True

@@ -60,18 +60,19 @@ def configure_hooks(codex, skill, enabled):
     hooks = config.setdefault("hooks", {})
     args = [sys.executable, "-B", str(skill / "scripts/workflow.py"), "--zstack-v7"]
     cmd = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
-    for name, matcher in {"SessionStart": "^(compact|resume)$", "UserPromptSubmit": "",
-                          "PostToolUse": "^Bash$", "SubagentStart": "",
-                          "SubagentStop": "", "Stop": ""}.items():
+    events = {"SessionStart": "^(compact|resume)$", "UserPromptSubmit": "",
+              "SubagentStart": "", "SubagentStop": "", "Stop": ""}
+    # Also remove the old ZStack PostToolUse handler on upgrade.
+    for name in (*events, "PostToolUse"):
         groups = []
         for group in hooks.get(name, []):
             others = [h for h in group["hooks"] if not h.get("command", "").endswith(" --zstack-v7")]
             if others:
                 groups.append({**group, "hooks": others})
-        if enabled:
+        if enabled and name in events:
             group = {"hooks": [{"type": "command", "command": cmd, "timeout": 5}]}
-            if matcher:
-                group["matcher"] = matcher
+            if events[name]:
+                group["matcher"] = events[name]
             groups.append(group)
         if groups:
             hooks[name] = groups

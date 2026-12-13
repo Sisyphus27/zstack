@@ -29,7 +29,8 @@ python3 ./zstack/install.py
 ## 日常如何运行
 
 - **有多阶段任务时**，主控记录原问题、边界和验收。在转向、分工、接续和交付时回看。使用已有计划和证据，支线结束就回到主任务。
-- **事件提醒**只在本会话和项目已有任务记录时提供上下文。继续提问、恢复或压缩后提示目标。原生子代理启动时带上边界，收到“经验候选”时提醒主控核实。同一命令反复返回非零时提示检查前提。停止时保留未决信号，不追加模型轮次。处理器不读取会话历史，不保存原始命令或回传原文。没有启用事件时，主控仍按技能主动核对，T3 委派由主控提供任务书。
+- **事件提醒**仅使用 5 个 Hook。已有任务记录时，`SessionStart` 和 `UserPromptSubmit` 在恢复、压缩或继续提问时提示目标，`SubagentStart` 和 `SubagentStop` 负责原生子代理的交接与经验候选，`Stop` 保留未决信号。处理器不读取会话历史，不保存回传原文，不追加模型轮次。T3 委派由主控提供任务书。
+- **操作反复失败时**，主控直接看输出和退出码。升级会移除旧的 ZStack `PostToolUse`，保留其他工具注册的处理器。
 - **有真实反馈时**，按[经验反馈](skills/zstack/references/learn.md)判断改变了哪项行动、产生了什么后果。仅阅读案例不记功。保留反例和适用条件，修改通用规则仍需相应授权。思路参考 [reflect](https://github.com/cursor/plugins/blob/main/pstack/skills/reflect/SKILL.md) 和 [show-me-your-work](https://github.com/cursor/plugins/blob/main/pstack/skills/show-me-your-work/SKILL.md)。
 
 新经验默认适用于最近的项目目录，以绑定目录或 Git 根目录识别。两者都没有时按当前目录区分。需要固定名称时运行 `python3 install.py --project "Demo=/实际项目目录"`。明确可跨项目复用的经验可指定 `scope` 为 `*`，使用反馈仍按项目区分。请勿写入凭据、隐私或原始聊天。

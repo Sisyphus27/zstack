@@ -27,7 +27,7 @@ python3 -B scripts/guide.py
 - **准备扩量**　删掉这项工作会漏掉什么具体错误或改变哪个决定？说不清就省掉，保留规定验收。
 - **准备加层**　先去掉重复来源，再选能完整解决问题的简单改法（`subtract-before-you-add`、`laziness-protocol`）。
 - **局部修补越来越多**　找到第一次做错决定的位置。从新需求出发重看职责归属（`fix-root-causes`、`redesign-from-first-principles`）。
-- **不同尝试在同一处失败**　先检验它们共同依赖的假设，再决定是否继续（`attack-the-premise`）。
+- **操作反复失败**　主控根据实际输出和退出码判断是否符合预期。若不同尝试卡在同一处，先检验共同前提，再决定是否继续（`attack-the-premise`）。
 - **准备采信数字**　确认比较对象、分母和实际完成的工作，找能翻转结论的解释（`explain-the-number`）。
 - **准备增删测试**　检查能否捕获功能错误，又容许内部实现变化（`test-behavior-not-implementation`）。
 - **同一错误反复发生**　优先改容易出错的入口，避免堆同义规则（`encode-lessons-in-structure`）。

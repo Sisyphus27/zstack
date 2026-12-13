@@ -1,9 +1,11 @@
 """Exercise the local learning and checkpoint paths with synthetic data only."""
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from install import configure_hooks
 from skills.zstack.scripts import experiences as exp, guide, workflow
 
 CASE = dict(summary="迁移旧格式", evidence="两种格式", decision="先对照读取", limit="只读", source="fixture")
@@ -36,6 +38,18 @@ class LocalWorkflow(unittest.TestCase):
             self.assertNotIn(local, guide.read_guides([], self.project, show_all=True))
             self.assertIn("已解决", guide.read_guides([local], self.project))
 
+    def test_upgrade_removes_only_our_tool_hook(self):
+        path = self.data / "hooks.json"
+        skill = self.data / "skills/zstack"
+        other = {"type": "command", "command": "echo keep"}
+        old = {"type": "command", "command": "python workflow.py --zstack-v7"}
+        exp.write(path, {"hooks": {"PostToolUse": [{"matcher": "^Bash$", "hooks": [old, other]}]}})
+        path.write_bytes(configure_hooks(self.data, skill, True)[path])
+        hooks = json.loads(path.read_bytes())["hooks"]
+        self.assertEqual(hooks.pop("PostToolUse"), [{"matcher": "^Bash$", "hooks": [other]}])
+        self.assertEqual(set(hooks), {"SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop"})
+        self.assertFalse(configure_hooks(self.data, skill, True))
+
     def test_handoff_and_recovery(self):
         def event(name, **fields):
             payload = dict(hook_event_name=name, session_id="one", cwd=str(self.project))
@@ -48,14 +62,10 @@ class LocalWorkflow(unittest.TestCase):
         self.assertFalse(event("UserPromptSubmit", session_id="two"))
         self.assertFalse(event("UserPromptSubmit", cwd=str(self.other)))
         self.assertIn("仅样本", event("SubagentStart"))
-        tool = dict(tool_input={"command": "sensitive"}, tool_response="Exit code: 1\nOutput: example")
-        self.assertFalse(event("PostToolUse", **tool))
-        self.assertIn("非零", event("PostToolUse", **tool))
-        self.assertFalse(event("PostToolUse", **tool))
         event("SubagentStop", last_assistant_message="经验候选 sensitive")
         workflow.checkpoint(path, dict(task, step="交付"))
         self.assertFalse(event("Stop"))
         context = event("SessionStart")
-        self.assertTrue(all(x in context for x in ("上轮未决", "沿用旧字段", "非零", "经验候选")))
+        self.assertTrue(all(x in context for x in ("上轮未决", "沿用旧字段", "经验候选")))
         self.assertNotIn("可复现", context)
         self.assertNotIn("sensitive", path.read_text(encoding="utf-8"))
