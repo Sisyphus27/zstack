@@ -84,3 +84,48 @@ class LocalWorkflow(unittest.TestCase):
         self.assertNotIn("估计信息增量", hint)
         self.assertNotIn("汇报实际变化", workflow.handle(dict(event, prompt="没有更新吗"), self.data))
         self.assertEqual(path.read_bytes(), before)
+
+    def test_followup_recall_and_changed_subject(self):
+        event = dict(hook_event_name="UserPromptSubmit", session_id="one", cwd=str(self.project))
+        path = workflow.task_path(self.data, self.project, "one")
+        exp.save(self.data, self.project, dict(CASE, summary="复核原始回执", cues="交接数量冲突",
+                                               decision="查看独立项目的配置"))
+        self.assertIn("复核原始回执", workflow.handle(dict(event, prompt="交接数量冲突怎么办"), self.data))
+        self.assertFalse(path.exists())
+        self.assertFalse(workflow.handle(dict(event, prompt="看看数量"), self.data))
+        self.assertFalse(workflow.handle(dict(event, prompt="独立目录改日报，项目配置不要动"), self.data))
+        workflow.checkpoint(path, dict(goal="核收", done="交接数量一致", boundary="模拟", result="有回执"))
+        self.assertIn("复核原始回执", workflow.handle(dict(event, prompt="接着做"), self.data))
+        exp.save(self.data, self.project, dict(CASE, summary="核对计价公式"))
+        self.assertIn("核对计价公式", workflow.handle(dict(event, prompt="先看计价公式"), self.data))
+
+    def test_unfinished_main_work_and_conflicting_receipts(self):
+        path = workflow.task_path(self.data, self.project, "one")
+        scope = dict(goal="判断漏发是否下降", done="同批对照", boundary="模拟")
+        note = workflow.checkpoint(path, dict(scope, return_when="能跑对照", result="耗时下降"))
+        self.assertIn("能跑对照", " ".join(workflow.gaps(note)))
+        note = workflow.checkpoint(path, dict(return_when=None, work=dict(
+            required=["a", "b", "c"], done=["a", "b"], issues=["b"], active=["c"])))
+        self.assertIn("已验收勿重做（1）· a", workflow.brief(note, worker=True))
+        self.assertEqual(workflow.gaps(note), ["只核对冲突（1）· b", "在办勿重启（1）· c"])
+        with self.assertRaises(ValueError):
+            workflow.checkpoint(path, {"work": {"required": ["a"], "done": ["a"]}})
+        self.assertFalse(workflow.gaps(workflow.checkpoint(path, {"work": {"done": ["a", "b", "c"]}})))
+
+    def test_stop_only_for_an_explicit_current_gap(self):
+        path = workflow.task_path(self.data, self.project, "one")
+        event = dict(session_id="one", cwd=str(self.project), hook_event_name="Stop",
+                     permission_mode="default", turn_id="t", stop_hook_active=False)
+        task = dict(goal="核收", done="实际回执", boundary="样本", pending="取回执")
+        workflow.checkpoint(path, task)
+        self.assertTrue(workflow.handle(event, self.data))
+        self.assertFalse(workflow.handle(event, self.data))
+        for override in (dict(stop_hook_active=True), dict(permission_mode="plan")):
+            workflow.checkpoint(path, task)
+            self.assertFalse(workflow.handle({**event, **override}, self.data))
+        workflow.checkpoint(path, task)
+        workflow.handle(dict(event, hook_event_name="UserPromptSubmit", prompt="只问进度"), self.data)
+        self.assertFalse(workflow.handle(event, self.data))
+        workflow.checkpoint(path, dict(task, hold="等待用户"))
+        self.assertFalse(workflow.handle(event, self.data))
+        self.assertIn("等待用户", workflow.brief(workflow.read(path)))

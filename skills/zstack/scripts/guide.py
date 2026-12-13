@@ -47,9 +47,10 @@ def read_guides(names, cwd, query="", show_all=False):
         parts.append(workflow.brief(task))
     selected = [case for case in cases if case["id"] in names]
     if not selected:
-        query = query.strip() or workflow.search_text(task)
-        active = exp.ranked(cases, query, set(names), show_all)
-        shown = active if show_all else active[:3 if query else 6]
+        query = query.strip()
+        background = workflow.search_text(task) if not names else ""
+        active = exp.ranked(cases, query, set(names), show_all, context=background)
+        shown = active if show_all else active[:3 if query or background else 6]
         lines = []
         for case in shown:
             latest = next(exp.effects(DATA, cwd, case["version"]), None)
@@ -58,14 +59,13 @@ def read_guides(names, cwd, query="", show_all=False):
         if len(active) > len(shown):
             lines.append(f"其余 {len(active)-len(shown)} 条可用 --find 关键词 或 --all 查看。")
         if lines:
-            parts.append("本机案例摘要（按编号取详情）\n" + "\n".join(lines))
-        elif query and cases and not names and not show_all:
-            parts.append("未匹配本机案例，可换关键词或用 --all 查看。")
+            label_text = "结合当前任务的本机线索" if background and not show_all else "本机案例摘要"
+            parts.append(label_text + "（按编号取详情）\n" + "\n".join(lines))
+        elif (query or background) and not names and not show_all:
+            parts.append("未匹配本机案例。遇到历史指代先找原请求，按旧称核对项目记录和实际产物。")
         if not names:
-            if not query or show_all:
+            if not (query or background) or show_all:
                 parts.append("可选方法  " + "  ".join(sorted(files)))
-            elif not cases:
-                parts.append("当前范围没有可用案例。按项目原件判断。")
             return "\n\n".join(parts)
 
     for case in selected:
@@ -128,6 +128,10 @@ def main():
                 print("当前会话和项目没有活动任务。")
                 return
             if not args.cancel:
+                remaining = workflow.gaps(task)
+                if remaining:
+                    parser.error("已保留恢复点。验收「" + task["done"] + "」仍有未决项。\n"
+                                 + "\n".join(remaining) + "\n处理后用 --task 更新实际结果和未决项。")
                 if not args.finish.strip() or not (args.evidence or "").strip():
                     parser.error(f"已保留恢复点。验收目标为「{task['done']}」。请用 --finish 实际结果 --evidence 原始依据。")
                 print(f"原问题 · {task['goal']}\n验收 · {task['done']}\n实际结果 · {args.finish}\n依据 · {args.evidence}")

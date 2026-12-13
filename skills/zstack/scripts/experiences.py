@@ -29,7 +29,7 @@ def write(path, obj):
 def check(obj, required, allowed):
     if not isinstance(obj, dict) or set(obj) - allowed or not required.issubset(obj):
         raise ValueError("检查字段，必填 " + ", ".join(sorted(required)))
-    if any(not isinstance(v, str) or not v.strip() for k, v in obj.items() if k != "on"):
+    if any(not isinstance(v, str) or not v.strip() for k, v in obj.items() if k not in ("on", "work")):
         raise ValueError("请使用非空字符串")
     if SECRET.search(json.dumps(obj, ensure_ascii=False)):
         raise ValueError("请移除疑似凭据再保存")
@@ -138,20 +138,34 @@ def terms(text):
         [word] if word.isascii() or len(word) < 2 else [word[i:i+2] for i in range(len(word)-1)])}
 
 
-def ranked(cases, query, methods, show_all=False):
+def relevance(words, main, other, *, exact=False):
+    hits = (main | other) & words
+    if len(hits) < 2 and not (exact or any(t.isascii() and not t.isdigit() for t in hits)):
+        return 0
+    return 2 * len(hits & main) + len(hits)
+
+
+def ranked(cases, query, methods, show_all=False, *, context="", automatic=False):
     # Cues are alternative descriptions of a situation, never routing rules.
-    wanted = terms(query) - terms("没有 为什么 怎么 如何 一下 这个 需要 可以 之前 我们 问题")
+    common = terms("没有 为什么 怎么 如何 一下 这个 需要 可以 之前 我们 问题 继续 现在 刚才 还是 "
+                   "决定 是否值得 比较 说明 同样")
+    wanted, background = terms(query) - common, terms(context) - common
     scored = []
     for case in cases:
         if case.get("archived") and not case["conflict"]:
             continue
         tags = set(case.get("on", []))
-        main = terms(" ".join([case["summary"], case.get("cues", ""), case["decision"], *tags]))
-        other = terms(case["evidence"] + " " + case["limit"])
-        hits = (main | other) & wanted
-        # One shared pair in a whole sentence is often incidental. Keep exact short searches.
-        related = len(hits) >= 2 or (len(hits) == 1 and (len(wanted) == 1 or any(t.isascii() for t in hits)))
-        if show_all or not (query.strip() or methods) or tags & methods or related:
-            score = 2 * len(hits & main) + len(hits)
-            scored.append(((score, bool(tags & methods), case["conflict"], case["scope"] != "*"), case))
+        symptoms = terms(case["summary"] + " " + case.get("cues", ""))
+        evidence = terms(case["evidence"])
+        # Do not volunteer a first-turn hint based on wording in the remedy or exceptions.
+        if automatic and not context and len(wanted & symptoms) < 2 and len(wanted & evidence) < 3:
+            continue
+        main = symptoms | terms(" ".join([case["decision"], *tags]))
+        other = evidence | terms(case["limit"])
+        # A specific new request wins. A short follow-up should not erase the original problem.
+        direct = relevance(wanted, main, other, exact=not automatic and len(wanted) == 1)
+        related = relevance(background, main, other)
+        if show_all or not (query.strip() or context or methods) or tags & methods or direct or related:
+            score = (direct, related, bool(tags & methods), case["conflict"], case["scope"] != "*")
+            scored.append((score, case))
     return [c for _, c in sorted(scored, key=lambda pair: pair[0], reverse=True)]
