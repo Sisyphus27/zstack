@@ -79,17 +79,16 @@ def method_name(path):
     return path.parent.name.removeprefix("principle-") if path.name == "SKILL.md" else path.stem
 
 
-def impact(name):
+def impact(name, cases):
     skill = Path(__file__).resolve().parents[1]
     method = method_name(Path(name))
     docs = [skill / "SKILL.md", *sorted((skill / "references").glob("*.md"))]
     refs = [p.name for p in docs if ("`" + method + "`") in p.read_text(encoding="utf-8")]
-    cases = (json.loads(p.read_bytes()) for p in (skill.parents[1] / "zstack/experiences").glob("*.json"))
-    refs.extend(sorted({case["id"] for case in cases if method in case.get("on", [])}))
+    refs.extend(c["id"] for c in cases if method in c.get("on", []) and not c.get("archived"))
     return "、".join(refs) or "未找到直接引用，按实际用途判断"
 
 
-def review(folder, accepted=None, include=()):
+def review(folder, accepted=None, include=(), cases=()):
     path = folder / "source.json"
     pin = json.loads(path.read_text(encoding="utf-8"))
     selected = pin["blobs"]
@@ -129,7 +128,7 @@ def review(folder, accepted=None, include=()):
             continue
         data = download(after[name])
         updates[name] = data
-        print(f"复核 {name}  影响范围  {'许可与分发' if name == 'LICENSE' else impact(name)}")
+        print(f"复核 {name}  影响范围  {'许可与分发' if name == 'LICENSE' else impact(name, cases)}")
         old = [] if name in additions else (folder / name).read_text(encoding="utf-8").splitlines()
         new = data.decode("utf-8").splitlines()
         print("\n".join(difflib.unified_diff(old, new, name, name, n=2, lineterm="")))

@@ -1,4 +1,4 @@
-"""Immutable case snapshots. Only explicit parent links retire earlier revisions."""
+"""Local, project-scoped cases and evidence of their use. No network access."""
 import hashlib
 import json
 from pathlib import Path
@@ -8,119 +8,75 @@ from tempfile import NamedTemporaryFile
 FIELDS = {"summary", "scope", "evidence", "decision", "limit", "source"}
 SECRET = re.compile(r"(?i)github_pat_|gh[pousr]_[a-z0-9]{16,}|sk-[\w-]{16,}|-----BEGIN .*PRIVATE KEY|"
                     r"\b(?:password|api[_-]?key|token|secret)\s*[:=]\s*\S+|bearer\s+\S+")
-PERSONAL = re.compile(r"(?i)(?<![a-z])[a-z]:[\\/]|\\\\|~/|/(?:Users|home|mnt|tmp|private|var)/|"
-                      r"\b[\w.+-]+@[\w.-]+\.\w+|https?://\S+@")
-VERSION = re.compile(r"(?:E\d+|[XL][0-9a-f]{24})")
 
 
-def encode(case):
-    return (json.dumps(case, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode()
+def encode(obj):
+    return (json.dumps(obj, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode()
 
 
-def key(case, private=False):
-    # Identical observations converge. Different evidence or parents get different IDs.
+def key(case):
     body = {k: v for k, v in case.items() if k != "id"}
-    return ("L" if private else "X") + hashlib.sha256(encode(body)).hexdigest()[:24]
+    return "L" + hashlib.sha256(encode(body)).hexdigest()[:24]
 
 
-def write_once(path, raw):
+def write(path, obj):
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        if json.loads(path.read_bytes()) != json.loads(raw):
-            raise ValueError(f"同版本内容不同，已保留原件 {path.name}")
-        return
     with NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        f.write(raw)
+        f.write(encode(obj))
     Path(f.name).replace(path)
 
 
-def validate(case, private=False):
-    if not isinstance(case, dict) or set(case) - FIELDS - {"archived", "on"}:
-        raise ValueError("只接收案例字段，编号和版本由工具生成")
-    if not all(isinstance(case.get(k), str) and case[k].strip() for k in FIELDS | ({"archived"} & case.keys())):
-        raise ValueError("需填写 summary、scope、evidence、decision、limit、source，归档须写原因")
-    tags = case.get("on", [])
-    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
-        raise ValueError("on 应为方法名列表")
-    text = "\n".join([*tags, *(v for v in case.values() if isinstance(v, str))])
-    if SECRET.search(text):
-        raise ValueError("含疑似凭据，请去掉后再记录")
-    if not private and (PERSONAL.search(text) or not re.fullmatch(r"\*|[\w.-]+", case["scope"])):
-        raise ValueError("请先移除个人信息和本机路径，或用 --local 仅在本机保存")
+def check(obj, required, allowed):
+    if not isinstance(obj, dict) or set(obj) - allowed or not required.issubset(obj):
+        raise ValueError("检查字段，必填 " + ", ".join(sorted(required)))
+    if any(not isinstance(v, str) or not v.strip() for k, v in obj.items() if k != "on"):
+        raise ValueError("请使用非空字符串")
+    if SECRET.search(json.dumps(obj, ensure_ascii=False)):
+        raise ValueError("请移除疑似凭据再保存")
 
 
-def decode_shared(rev, raw):
-    case = json.loads(raw)
-    if not isinstance(case, dict):
-        raise ValueError("共享经验应为 JSON 对象")
-    fields = {k: v for k, v in case.items() if k not in ("id", "parents")}
-    validate(fields, private=rev.startswith("E"))
-    parents = case.get("parents", [])
-    if not isinstance(parents, list) or any(not isinstance(p, str) or not VERSION.fullmatch(p) or p.startswith("L") for p in parents):
-        raise ValueError("共享修订必须引用共享版本")
-    if not VERSION.fullmatch(rev) or not isinstance(case["id"], str) or not VERSION.fullmatch(case["id"]):
-        raise ValueError("无效的经验编号")
-    if rev.startswith("E"):
-        if parents or case["id"] != rev:
-            raise ValueError("旧编号只能用作初始案例")
-    elif rev != key(case) or case["id"].startswith("L") or (not parents and case["id"] != rev):
-        raise ValueError("共享经验内容与版本不符")
-    return case
+def projects(data):
+    settings = data / "local.json"
+    return json.loads(settings.read_bytes()).get("projects", {}) if settings.exists() else {}
+
+
+def project_root(data, cwd):
+    cwd = cwd.resolve()
+    mapped = {Path(p).resolve() for p in projects(data).values()}
+    for folder in (cwd, *cwd.parents):
+        if folder in mapped or (folder / ".git").exists():
+            return folder
+    return cwd
 
 
 def records(data):
+    # V6 folders, including undelivered records, are now strictly local inputs.
     result = {}
     for folder in ("outbox", "experiences", "private"):
         for path in sorted((data / folder).glob("*.json")):
-            try:
-                result[path.stem] = json.loads(path.read_bytes())
-            except FileNotFoundError:
-                if folder != "outbox":
-                    raise
-                # Another session delivered it. The shared directory is read next.
-    # Old local notes never enter the outbox, even if an E number was reused elsewhere.
+            result[path.stem] = json.loads(path.read_bytes())
     for old in (data / "cases.json", data / "local-cases.json"):
         if not old.exists():
             continue
         for case in json.loads(old.read_bytes()):
             if case in result.values():
                 continue
-            rev = key(case, private=True)
-            if any(c["id"] == case["id"] for v, c in result.items() if v != rev):
+            rev = key(case)
+            if any(c["id"] == case["id"] and not c.get("parents") for c in result.values()):
                 case["id"] = rev
             result[rev] = case
     return result
 
 
-def save(data, case, parents=(), private=False):
-    validate(case, private)
-    versions = records(data)
-    parents = sorted(set(parents))
-    if parents:
-        base = [versions[p] for p in parents]
-        if any(p.startswith("L") != private for p in parents):
-            raise ValueError("本机经验和共享经验分开修订。跨范围复用时另存脱敏案例")
-        if any(b["scope"] != case["scope"] or b["id"] != base[0]["id"] for b in base):
-            raise ValueError("仅合并同一案例、同一范围的版本。不同场景请另存")
-        case = {**case, "parents": parents, "id": base[0]["id"]}
-    rev = key(case, private)
-    case = {"id": rev, **case}
-    folder = "private" if private else "outbox"
-    if rev not in versions:
-        write_once(data / folder / (rev + ".json"), encode(case))
-    return rev
-
-
 def visible(data, cwd, *, history=False):
-    settings = data / "local.json"
-    projects = json.loads(settings.read_bytes())["projects"] if settings.exists() else {}
+    mapping = projects(data)
     groups = {}
     for rev, case in records(data).items():
         scope = case["scope"]
-        root = Path(projects.get(scope, scope))
+        root = Path(mapping.get(scope, scope))
         if scope != "*" and not (root.is_absolute() and cwd.is_relative_to(root.resolve())):
             continue
-        if not history and scope in projects and case["source"].startswith(scope + "/"):
+        if not history and scope in mapping and case["source"].startswith(scope + "/"):
             case["source"] = root.as_posix() + case["source"][len(scope):]
         groups.setdefault(case["id"], {})[rev] = case
     for versions in groups.values():
@@ -128,5 +84,69 @@ def visible(data, cwd, *, history=False):
         heads = versions.keys() - replaced
         for rev, case in versions.items():
             if history or rev in heads:
-                yield {**case, "version": rev, "local": rev.startswith("L"),
-                       "conflict": len(heads) > 1 and rev in heads, "current": rev in heads}
+                yield {**case, "version": rev, "conflict": len(heads) > 1 and rev in heads, "current": rev in heads}
+
+
+def save(data, cwd, case, parents=()):
+    if not isinstance(case, dict):
+        raise ValueError("需要一条 JSON 对象")
+    parents = sorted(set(parents))
+    current = {c["version"]: c for c in visible(data, cwd, history=True)}
+    scope = current[parents[0]]["scope"] if parents else project_root(data, cwd).as_posix()
+    case = {"scope": scope, **case}
+    check(case, FIELDS, FIELDS | {"archived", "on"})
+    tags = case.get("on", [])
+    if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+        raise ValueError("on 应为方法名列表")
+    root = Path(projects(data).get(case["scope"], case["scope"]))
+    if case["scope"] != "*" and not (root.is_absolute() and cwd.is_relative_to(root.resolve())):
+        raise ValueError("请选择当前项目范围，省略 scope 可自动识别")
+    if parents:
+        first = current[parents[0]]
+        if any(current[p]["scope"] != case["scope"] or current[p]["id"] != first["id"] for p in parents):
+            raise ValueError("只合并同一范围下同一条经验的版本")
+        case.update(parents=parents, id=first["id"])
+    rev = key(case)
+    case.setdefault("id", rev)
+    if rev not in current:
+        write(data / "experiences" / (rev + ".json"), case)
+    return case["id"], rev
+
+
+def effect(data, cwd, rev, item):
+    fields = {"action", "result", "source", "verdict"}
+    check(item, fields, fields)
+    if item["verdict"] not in ("有效", "失效", "未决"):
+        raise ValueError("verdict 取 有效、失效 或 未决")
+    if not any(c["version"] == rev for c in visible(data, cwd, history=True)):
+        raise ValueError("当前项目没有该经验版本")
+    item = {**item, "scope": project_root(data, cwd).as_posix()}
+    write(data / "effects" / rev / (key(item) + ".json"), item)
+
+
+def effects(data, cwd, rev):
+    root = project_root(data, cwd).as_posix()
+    for path in sorted((data / "effects" / rev).glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+        item = json.loads(path.read_bytes())
+        if item["scope"] == root:
+            yield item
+
+
+def terms(text):
+    words = re.findall(r"[a-z0-9][a-z0-9_-]*|[\u3400-\u9fff]+", text.lower())
+    return {token for word in words for token in (
+        [word] if word.isascii() or len(word) < 2 else [word[i:i+2] for i in range(len(word)-1)])}
+
+
+def ranked(cases, query, methods, show_all=False):
+    wanted = terms(query)
+    scored = []
+    for case in cases:
+        if case.get("archived") and not case["conflict"]:
+            continue
+        tags = set(case.get("on", []))
+        words = terms(" ".join([case["summary"], case["decision"], case["limit"], *tags]))
+        matches = len(words & wanted), bool(tags & methods)
+        if show_all or not (wanted or methods) or any(matches):
+            scored.append(((*matches, case["conflict"], case["scope"] != "*"), case))
+    return [c for _, c in sorted(scored, key=lambda pair: pair[0], reverse=True)]

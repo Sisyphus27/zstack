@@ -1,0 +1,61 @@
+"""Exercise the local learning and checkpoint paths with synthetic data only."""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from skills.zstack.scripts import experiences as exp, guide, workflow
+
+CASE = dict(summary="迁移旧格式", evidence="两种格式", decision="先对照读取", limit="只读", source="fixture")
+
+
+class LocalWorkflow(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.data, self.project, self.other = root / "data", root / "project", root / "other"
+        for project in (self.project, self.other):
+            (project / ".git").mkdir(parents=True)
+        exp.write(self.data / "local.json", {"projects": {"demo": self.project.as_posix()}})
+
+    def test_upgrade_and_project_feedback(self):
+        exp.write(self.data / "experiences/E01.json", dict(CASE, id="E01", scope="*"))
+        exp.write(self.data / "outbox/X01.json", dict(CASE, id="X01", scope="demo"))
+        exp.write(self.data / "local-cases.json", [dict(CASE, id="E01", summary="旧版差异", scope="demo")])
+        local, rev = exp.save(self.data, self.project / "src", dict(CASE, summary="新格式"))
+        exp.effect(self.data, self.project, "E01", dict(action="对照", result="漏项", source="test", verdict="失效"))
+        with patch.object(guide, "DATA", self.data):
+            report = guide.read_guides([], self.project)
+            self.assertTrue(all(t in report for t in ("旧版差异", "X01", local, "本项目有反例")))
+            self.assertNotIn("旧版差异", guide.read_guides([], self.project, "新格式"))
+            self.assertIn("漏项", guide.read_guides(["E01"], self.project))
+            self.assertNotIn("漏项", guide.read_guides(["E01"], self.other))
+            self.assertEqual([c["id"] for c in exp.visible(self.data, self.other)], ["E01"])
+            exp.save(self.data, self.project, dict(CASE, archived="已解决"), [rev])
+            self.assertNotIn(local, guide.read_guides([], self.project, show_all=True))
+            self.assertIn("已解决", guide.read_guides([local], self.project))
+
+    def test_handoff_and_recovery(self):
+        def event(name, **fields):
+            payload = dict(hook_event_name=name, session_id="one", cwd=str(self.project))
+            return workflow.handle({**payload, **fields}, self.data)
+
+        path = workflow.task_path(self.data, self.project, "one")
+        self.assertFalse(event("UserPromptSubmit"))
+        task = dict(goal="交付转换器", boundary="仅样本", done="可读取")
+        workflow.checkpoint(path, dict(task, correction="沿用旧字段", step="定位失败", return_when="可复现"))
+        self.assertFalse(event("UserPromptSubmit", session_id="two"))
+        self.assertFalse(event("UserPromptSubmit", cwd=str(self.other)))
+        self.assertIn("仅样本", event("SubagentStart"))
+        tool = dict(tool_input={"command": "sensitive"}, tool_response="Exit code: 1\nOutput: example")
+        self.assertFalse(event("PostToolUse", **tool))
+        self.assertIn("非零", event("PostToolUse", **tool))
+        self.assertFalse(event("PostToolUse", **tool))
+        event("SubagentStop", last_assistant_message="经验候选 sensitive")
+        workflow.checkpoint(path, dict(task, step="交付"))
+        self.assertFalse(event("Stop"))
+        context = event("SessionStart")
+        self.assertTrue(all(x in context for x in ("上轮未决", "沿用旧字段", "非零", "经验候选")))
+        self.assertNotIn("可复现", context)
+        self.assertNotIn("sensitive", path.read_text(encoding="utf-8"))

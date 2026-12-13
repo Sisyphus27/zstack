@@ -52,30 +52,66 @@ def merge_trigger(codex, skill, config):
     return path, text.encode()
 
 
+def configure_hooks(codex, skill, enabled):
+    # Never change hook trust. Only update handlers installed by ZStack.
+    path = codex / "hooks.json"
+    previous = path.read_bytes() if path.exists() else b"{}"
+    config = json.loads(previous)
+    hooks = config.setdefault("hooks", {})
+    args = [sys.executable, "-B", str(skill / "scripts/workflow.py"), "--zstack-v7"]
+    cmd = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
+    for name, matcher in {"SessionStart": "^(compact|resume)$", "UserPromptSubmit": "",
+                          "PostToolUse": "^Bash$", "SubagentStart": "",
+                          "SubagentStop": "", "Stop": ""}.items():
+        groups = []
+        for group in hooks.get(name, []):
+            others = [h for h in group["hooks"] if not h.get("command", "").endswith(" --zstack-v7")]
+            if others:
+                groups.append({**group, "hooks": others})
+        if enabled:
+            group = {"hooks": [{"type": "command", "command": cmd, "timeout": 5}]}
+            if matcher:
+                group["matcher"] = matcher
+            groups.append(group)
+        if groups:
+            hooks[name] = groups
+        else:
+            hooks.pop(name, None)
+    if config == json.loads(previous) or (not path.exists() and not enabled):
+        return {}
+    return {path: encode(config)}
+
+
 def legacy_cases(path, projects):
     if not path.exists():
         return []
-    shared = list(experiences.records(DATA).values())
     entries = json.loads(path.read_bytes())
     for case in entries:
         for name, root in projects.items():
             if case["scope"] == root:
                 case["scope"] = name
                 case["source"] = case["source"].replace(root + "/", name + "/")
-    return [case for case in entries if case not in shared]
+    return entries
 
 
-def install(projects, offline):
+def locations():
     codex = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
     # Keep an existing Codex install in place. Use the user skill directory for new installs.
     home = codex if os.getenv("CODEX_HOME") or (codex / "skills/zstack").exists() else Path.home() / ".agents"
+    return codex, home
+
+
+def install(projects, offline, hooks=None):
+    codex, home = locations()
     skill = home / "skills/zstack"
     data = home / "zstack"
     if skill.resolve() == SOURCE or data.resolve() == DATA:
         raise ValueError("请将仓库克隆到独立目录，避免在源码里写入本机设置")
     settings = data / "local.json"
     config = json.loads(settings.read_bytes()) if settings.exists() else {"projects": {}}
-    config["repo"] = str(ROOT)
+    config.pop("repo", None)
+    if hooks is not None:
+        config["hooks"] = hooks
     for item in projects:
         name, sep, directory = item.partition("=")
         root = Path(directory).expanduser().resolve()
@@ -85,13 +121,8 @@ def install(projects, offline):
 
     rules, text = merge_trigger(codex, skill, config)
     files = {settings: encode(config)}
-    for source in (DATA / "experiences").glob("*.json"):
-        raw = source.read_bytes()
-        experiences.decode_shared(source.stem, raw)
-        target = data / "experiences" / source.name
-        if target.exists() and json.loads(target.read_bytes()) != json.loads(raw):
-            raise ValueError(f"发现同版本不同内容，停止覆盖 {target}")
-        files[target] = raw
+    use_hooks = config.get("hooks", True)
+    files.update(configure_hooks(codex, skill, use_hooks))
     local = data / "local-cases.json"
     if not local.exists():
         old = codex / "reports/zstack/cases.json"
@@ -114,6 +145,9 @@ def install(projects, offline):
                     content = content.replace("python3 -B " + short, command(target))
             files[skill / source.relative_to(SOURCE)] = content.encode()
     files[rules] = text
+    retired = skill / "scripts/sync.py"
+    if retired.is_file() and b"Exchange only immutable experience files" in retired.read_bytes():
+        files[retired] = None
 
     backup = data / "backups" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     changed = 0
@@ -121,15 +155,20 @@ def install(projects, offline):
         if target.exists():
             if target.read_bytes() == content:
                 continue
-            saved = backup / (target.name if target == rules else target.relative_to(home))
+            saved = backup / (target.name if target.parent == codex else target.relative_to(home))
             saved.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(target, saved)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content)
+        if content is None:
+            target.unlink()
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
         changed += 1
     print(f"ZStack 已就绪，写入 {changed} 个文件。\n技能 {skill}\n规则 {rules}\n本机数据 {data}")
     if backup.exists():
         print(f"旧文件备份 {backup}")
+    if use_hooks and codex / "hooks.json" in files:
+        print("请在 Codex /hooks 中审核并信任 ZStack 的事件处理器。未信任时仍可使用技能和本机案例。")
     if not offline:
         upstream.notice(data, installing=True)
 
@@ -143,6 +182,7 @@ def main():
     parser.add_argument("--include", action="append", default=[], metavar="PATH", help="额外评估或纳入指定方法")
     parser.add_argument("--project", action="append", default=[], metavar="NAME=PATH", help="绑定本机项目")
     parser.add_argument("--offline", action="store_true", help="只安装本地文件")
+    parser.add_argument("--hooks", action=argparse.BooleanOptionalAction, help="注册或移除本机 ZStack 事件处理器")
     args = parser.parse_args()
     offline = args.offline or os.getenv("ZSTACK_OFFLINE") == "1"
     if offline and (args.update or args.check or args.accept is not None):
@@ -150,7 +190,9 @@ def main():
     if args.check or args.accept is not None:
         if args.accept is not None and not re.fullmatch("[0-9a-f]{40}", args.accept):
             parser.error("请使用 --check 显示的完整提交 SHA")
-        upstream.review(DATA / "pstack", args.accept, args.include)
+        _, home = locations()
+        cases = list(experiences.visible(home / "zstack", Path.cwd().resolve()))
+        upstream.review(DATA / "pstack", args.accept, args.include, cases)
     elif args.include:
         parser.error("--include 需配合 --check 或 --accept 使用")
     elif args.update:
@@ -158,7 +200,7 @@ def main():
         flags = [flag for flag in sys.argv[1:] if flag != "--update"]
         subprocess.run([sys.executable, "-B", str(ROOT / "install.py"), *flags], check=True)
     else:
-        install(args.project, offline)
+        install(args.project, offline, args.hooks)
 
 
 if __name__ == "__main__":

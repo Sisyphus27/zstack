@@ -1,4 +1,3 @@
 * text=auto eol=lf
 zstack/pstack/** -text
 zstack/pstack/source.json text eol=lf
-zstack/experiences/*.json text eol=lf
