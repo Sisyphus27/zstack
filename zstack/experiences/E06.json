@@ -1,0 +1,16 @@
+{
+  "id": "E06",
+  "summary": "策略和信息一起变化时，整体收益不能直接归给新增信息。",
+  "on": [
+    "explore",
+    "explain-the-number",
+    "hillclimb",
+    "attack-the-premise",
+    "reframe"
+  ],
+  "scope": "Ex_TAMP",
+  "evidence": "一次对比同时换了派单策略和信息，整套方案的效果与只换信息的效果方向不同。",
+  "decision": "先找真正要估计的增量。评价信息贡献时，固定场景、方法和评价范围，只换信息。",
+  "limit": "只评价预测本身时按预测口径比较，保留独立的派单成果。",
+  "source": "Ex_TAMP/.aris/meta/analysis-20261113/REPORT.md · 配对复测"
+}

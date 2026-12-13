@@ -1,0 +1,15 @@
+{
+  "id": "E02",
+  "summary": "后台结果先交代原问题和实际影响，别让读者先解内部代号。",
+  "on": [
+    "resume",
+    "session-pickup",
+    "teach",
+    "show-me-your-work"
+  ],
+  "scope": "*",
+  "evidence": "Z09 回放里两边都先报内部代号，后文才交代改派后有没有多送单。",
+  "decision": "刚回来的人只读第一段，能否知道原问题、相对谁变好或变坏、结论适用到哪里？",
+  "limit": "单纯查询进程或进度直接回答。给已知上下文的技术定位可以保留代号。",
+  "source": "~/.codex/reports/zstack/20261213-165716/REPORT.md · Z09、H09"
+}

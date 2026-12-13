@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-from skills.zstack.scripts import upstream
+from skills.zstack.scripts import experiences, upstream
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = ROOT / "skills/zstack"
@@ -55,7 +55,7 @@ def merge_trigger(codex, skill, config):
 def legacy_cases(path, projects):
     if not path.exists():
         return []
-    shared = json.loads((DATA / "cases.json").read_bytes())
+    shared = list(experiences.records(DATA).values())
     entries = json.loads(path.read_bytes())
     for case in entries:
         for name, root in projects.items():
@@ -75,6 +75,7 @@ def install(projects, offline):
         raise ValueError("请将仓库克隆到独立目录，避免在源码里写入本机设置")
     settings = data / "local.json"
     config = json.loads(settings.read_bytes()) if settings.exists() else {"projects": {}}
+    config["repo"] = str(ROOT)
     for item in projects:
         name, sep, directory = item.partition("=")
         root = Path(directory).expanduser().resolve()
@@ -83,7 +84,14 @@ def install(projects, offline):
         config["projects"][name] = root.as_posix()
 
     rules, text = merge_trigger(codex, skill, config)
-    files = {settings: encode(config), data / "cases.json": (DATA / "cases.json").read_bytes()}
+    files = {settings: encode(config)}
+    for source in (DATA / "experiences").glob("*.json"):
+        raw = source.read_bytes()
+        experiences.decode_shared(source.stem, raw)
+        target = data / "experiences" / source.name
+        if target.exists() and json.loads(target.read_bytes()) != json.loads(raw):
+            raise ValueError(f"发现同版本不同内容，停止覆盖 {target}")
+        files[target] = raw
     local = data / "local-cases.json"
     if not local.exists():
         old = codex / "reports/zstack/cases.json"
@@ -119,7 +127,7 @@ def install(projects, offline):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
         changed += 1
-    print(f"ZStack 已就绪，写入 {changed} 个文件。\n技能 {skill}\n规则 {rules}\n本机案例 {local}")
+    print(f"ZStack 已就绪，写入 {changed} 个文件。\n技能 {skill}\n规则 {rules}\n本机数据 {data}")
     if backup.exists():
         print(f"旧文件备份 {backup}")
     if not offline:

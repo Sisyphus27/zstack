@@ -1,0 +1,17 @@
+{
+  "id": "E04",
+  "summary": "两版都答对同一题，不能据此认定工作流有所改善。",
+  "on": [
+    "learn",
+    "eval",
+    "reflect",
+    "no-prose",
+    "improve",
+    "encode-lessons-in-structure"
+  ],
+  "scope": "*",
+  "evidence": "V1 两组同样有 11 项达标、1 项部分达标，V2 的两次回放也用了相同全局规则。",
+  "decision": "比较工作流先找真实分歧点。看有没有改变操作、产物和用户干预，再决定是否值得扩大验证。",
+  "limit": "相同结果不能分离改进效果。已知答案的复盘只能说明如何应用。",
+  "source": "~/.codex/reports/zstack/20261213-165716/REPORT.md · ~/.codex/reports/zstack/20261213-175446-v2.json"
+}

@@ -2,3 +2,8 @@ __pycache__/
 .DS_Store
 zstack/local*.json
 zstack/check.json
+zstack/outbox/
+zstack/private/
+zstack/.last-sync
+zstack/backups/
+zstack/cases.json

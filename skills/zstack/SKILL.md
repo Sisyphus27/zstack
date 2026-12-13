@@ -30,7 +30,9 @@ python3 -B scripts/guide.py
 
 在命令末尾加案例编号取证据、边界和出处，加方法名取原文。可单用或组合，例如 `E07 change`。只传方法名也能看到全部适用摘要，标签仅影响顺序。案例不授予操作权限。
 
-只读、离线或禁止联网时加 `--offline`。普通索引查询会按缓存检查 pstack。发现更新时简短告知，继续原任务。仅在维护 ZStack 时用 `python3 -B install.py --check`，结合实际差异说明对现有方法、授权和新能力的影响，给出取舍。确认具体版本后才升级。
+只读、离线或禁止外部操作时加 `--offline`。普通查询自动收发允许共享的经验，短时间复用结果。遇到“待合并”时按编号取所有版本，先区分适用条件，不把冲突当成已确认的规则。按 [经验反馈](references/learn.md) 记录有迁移价值的经验，敏感或仅适用于本机的内容留在本机。
+
+普通索引会按缓存检查 pstack。发现更新时简短告知，继续原任务。仅在维护 ZStack 时用 `python3 -B install.py --check`，结合实际差异说明对现有方法、授权和新能力的影响，给出取舍。确认具体版本后才升级。
 
 - [理解问题](references/understand.md)　`understand`、`sharpen`、`reframe`。按需借 `how`、`why`、`teach` 解释。
 - [工程改动](references/change.md)　`change`、`bug-fix`、`refactoring`、`perf-issue`。
@@ -40,5 +42,3 @@ python3 -B scripts/guide.py
 [上游原件](../../zstack/pstack/source.json)只供取用相关方法。原文提到的其他技能不自动触发。模型、工作树、派发、外部操作和验证沿用本地授权与约定。用户指定完整流程时保留其必要交付。
 
 没有合适方法就自行设计，可借 `figure-it-out`。新证据推翻前提时，撤下依赖它的工作，保留有效成果。支线结束回到主问题。
-
-发现工作流失误或值得迁移的做法时，先纠正当前行动，再用 [learn](references/learn.md) 判断如何复用、修正或归档。

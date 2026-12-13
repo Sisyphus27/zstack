@@ -1,0 +1,18 @@
+{
+  "id": "E01",
+  "summary": "准备追加验证时，先找已有检查会漏掉的具体错误。",
+  "on": [
+    "change",
+    "bug-fix",
+    "refactoring",
+    "test-behavior-not-implementation",
+    "laziness-protocol",
+    "subtract-before-you-add",
+    "prove-it-works"
+  ],
+  "scope": "*",
+  "evidence": "Z02 回放只改日报标签，看实际输出即可。Z05 两组都额外核对了未改脚本的哈希，没发现这一步改变验收的证据。",
+  "decision": "多做一项前，指出删掉它会漏掉的具体错误。只改展示就看展示，统计逻辑变了才独立复算。",
+  "limit": "外部字段、共享分母和用户指定的完整性检查仍按合同验证。回放没有复现大规模过度测试。",
+  "source": "~/.codex/reports/zstack/20261213-165716/REPORT.md · Z02、Z05"
+}

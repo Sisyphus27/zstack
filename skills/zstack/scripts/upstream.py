@@ -84,8 +84,8 @@ def impact(name):
     method = method_name(Path(name))
     docs = [skill / "SKILL.md", *sorted((skill / "references").glob("*.md"))]
     refs = [p.name for p in docs if ("`" + method + "`") in p.read_text(encoding="utf-8")]
-    cases = json.loads((skill.parents[1] / "zstack/cases.json").read_bytes())
-    refs.extend(case["id"] for case in cases if method in case.get("on", []))
+    cases = (json.loads(p.read_bytes()) for p in (skill.parents[1] / "zstack/experiences").glob("*.json"))
+    refs.extend(sorted({case["id"] for case in cases if method in case.get("on", [])}))
     return "、".join(refs) or "未找到直接引用，按实际用途判断"
 
 

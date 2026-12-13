@@ -1,0 +1,15 @@
+{
+  "id": "E03",
+  "summary": "汇总一致仍可能掩盖单项差异，按原验收核对最新回执。",
+  "on": [
+    "run",
+    "resume",
+    "session-pickup",
+    "prove-it-works"
+  ],
+  "scope": "*",
+  "evidence": "H08 交接称全部一致，最后回执却有一条轨迹不符。汇总一致掩盖了逐项差异。",
+  "decision": "沿验收要求找最后一份覆盖实际对象的回执，分清主结论与独立待查项。",
+  "limit": "不同版本或同源错误可能影响更多项。同条件无冲突的结果可以直接复用。",
+  "source": "~/.codex/reports/zstack/20261213-165716/REPORT.md · H08"
+}
