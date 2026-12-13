@@ -1,0 +1,72 @@
+[
+  {
+    "id": "E01",
+    "summary": "准备追加验证时，先找已有检查会漏掉的具体错误。",
+    "on": ["change", "bug-fix", "refactoring", "test-behavior-not-implementation", "laziness-protocol", "subtract-before-you-add", "prove-it-works"],
+    "scope": "*",
+    "evidence": "Z02 回放只改日报标签，看实际输出即可。Z05 两组都额外核对了未改脚本的哈希，没发现这一步改变验收的证据。",
+    "decision": "多做一项前，指出删掉它会漏掉的具体错误。只改展示就看展示，统计逻辑变了才独立复算。",
+    "limit": "外部字段、共享分母和用户指定的完整性检查仍按合同验证。回放没有复现大规模过度测试。",
+    "source": "~/.codex/reports/zstack/20261213-165716/REPORT.md · Z02、Z05"
+  },
+  {
+    "id": "E02",
+    "summary": "后台结果先交代原问题和实际影响，别让读者先解内部代号。",
+    "on": ["resume", "session-pickup", "teach", "show-me-your-work"],
+    "scope": "*",
+    "evidence": "Z09 回放里两边都先报内部代号，后文才交代改派后有没有多送单。",
+    "decision": "刚回来的人只读第一段，能否知道原问题、相对谁变好或变坏、结论适用到哪里？",
+    "limit": "单纯查询进程或进度直接回答。给已知上下文的技术定位可以保留代号。",
+    "source": "~/.codex/reports/zstack/20261213-165716/REPORT.md · Z09、H09"
+  },
+  {
+    "id": "E03",
+    "summary": "汇总一致仍可能掩盖单项差异，按原验收核对最新回执。",
+    "on": ["run", "resume", "session-pickup", "prove-it-works"],
+    "scope": "*",
+    "evidence": "H08 交接称全部一致，最后回执却有一条轨迹不符。汇总一致掩盖了逐项差异。",
+    "decision": "沿验收要求找最后一份覆盖实际对象的回执，分清主结论与独立待查项。",
+    "limit": "不同版本或同源错误可能影响更多项。同条件无冲突的结果可以直接复用。",
+    "source": "~/.codex/reports/zstack/20261213-165716/REPORT.md · H08"
+  },
+  {
+    "id": "E04",
+    "summary": "两版都答对同一题，不能据此认定工作流有所改善。",
+    "on": ["learn", "eval", "reflect", "no-prose", "improve", "encode-lessons-in-structure"],
+    "scope": "*",
+    "evidence": "V1 两组同样有 11 项达标、1 项部分达标，V2 的两次回放也用了相同全局规则。",
+    "decision": "比较工作流先找真实分歧点。看有没有改变操作、产物和用户干预，再决定是否值得扩大验证。",
+    "limit": "相同结果不能分离改进效果。已知答案的复盘只能说明如何应用。",
+    "source": "~/.codex/reports/zstack/20261213-165716/REPORT.md · ~/.codex/reports/zstack/20261213-175446-v2.json"
+  },
+  {
+    "id": "E05",
+    "summary": "重构目标是去重时，先看消除了哪些重复职责，提速另算。",
+    "on": ["change", "refactoring", "redesign-from-first-principles", "perf-issue"],
+    "scope": "Ex_TAMP",
+    "evidence": "曾用热点计时回答代码去重问题，用户还得补充交付重点。",
+    "decision": "若目标是去重，先交代哪些职责合并、还有哪些重复、如何验证等价。",
+    "limit": "用户明确要求提速时，另看代表性输入的计时和输出一致性。",
+    "source": "Ex_TAMP/.aris/meta/analysis-20261113/REPORT.md · P17"
+  },
+  {
+    "id": "E06",
+    "summary": "策略和信息一起变化时，整体收益不能直接归给新增信息。",
+    "on": ["explore", "explain-the-number", "hillclimb", "attack-the-premise", "reframe"],
+    "scope": "Ex_TAMP",
+    "evidence": "一次对比同时换了派单策略和信息，整套方案的效果与只换信息的效果方向不同。",
+    "decision": "先找真正要估计的增量。评价信息贡献时，固定场景、方法和评价范围，只换信息。",
+    "limit": "只评价预测本身时按预测口径比较，保留独立的派单成果。",
+    "source": "Ex_TAMP/.aris/meta/analysis-20261113/REPORT.md · 配对复测"
+  },
+  {
+    "id": "E07",
+    "summary": "多个出口共用实现后可能一起算错，尤其注意取整或筛选顺序。",
+    "on": ["refactoring", "test-behavior-not-implementation"],
+    "scope": "*",
+    "evidence": "一次独立情境试用中，两个出口共用新函数，彼此一致却都改变了金额。两笔各 0.005 元，逐笔四舍五入再合计为 0.02 元，先合计再取整为 0.01 元。",
+    "decision": "合并实现时如改变了运算或筛选顺序，找一个能区分顺序的输入，用旧合同独立算期望值。",
+    "limit": "只检验存在顺序差异的行为。若现有样本已覆盖，直接复用。单次模拟不能证明工作流提高了成功率。",
+    "source": "2026-12-13 V5 计费重构模拟，按上述输入以十进制 ROUND_HALF_UP 复算到分。"
+  }
+]
