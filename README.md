@@ -1,4 +1,4 @@
-# ZStack V7
+# ZStack V8
 
 给 Codex 用的科研与工程工作流。仓库分发[技能](skills/zstack/SKILL.md)、工具和选定的 [pstack 方法](https://github.com/cursor/plugins/tree/main/pstack)。**任务、经验和使用反馈都留在本机。** 日常使用直接说需求即可。简单问题直接处理，复杂任务由主控按当前决定选方法。
 
@@ -20,20 +20,20 @@ git clone --depth 1 https://github.com/Sisyphus27/zstack.git
 python3 ./zstack/install.py
 ```
 
-**已有 V6 的每台电脑请先升级。** 在原仓库目录运行 `py -3 install.py --update`（Windows）或 `python3 install.py --update`（macOS / Linux）。它快进拉取当前跟踪分支并重新部署。V6 客户端在更新前仍可能发送待发记录。V7 只在本机读取已有案例、旧版待发目录和本机修订，保留原来的适用范围。V7 已从当前版本移除案例，既往 Git 提交仍保留历史。新装默认从空库开始，已有本机旧报告时会沿用。
+**已有安装**　在原仓库目录运行 `py -3 install.py --update`（Windows）或 `python3 install.py --update`（macOS / Linux）。它快进拉取并重新部署。V8 沿用本机的任务和经验，关闭过 Hook 的电脑仍保持关闭。新装没有个人案例，有旧报告时会沿用。V6 的经验同步在升级后停止，早期 Git 提交中已有的记录仍然保留。
 
-安装后在 Codex CLI 输入 `/hooks`，核对并信任命令指向本机 `workflow.py --zstack-v7` 的 ZStack 处理器。[Codex 要求用户确认信任](https://learn.chatgpt.com/docs/hooks)。安装器不代为批准。随后打开新会话。使用同一 Codex 环境的 T3 可以加载技能，事件是否触发取决于该入口。要确认加载，可问 `$zstack 只读查看本机索引和 refactoring 原文`。
+V8 沿用 `--zstack-v7` 作为已有 Hook 的安装标记，避免仅因发布版本变化而重置信任。首次安装或处理器变化后，在 Codex CLI 输入 `/hooks`，核对并信任命令指向本机 `workflow.py --zstack-v7` 的 ZStack 处理器。[Codex 要求用户确认信任](https://learn.chatgpt.com/docs/hooks)。安装器不代为批准。随后打开新会话。使用同一 Codex 环境的 T3 可以加载技能，事件是否触发取决于该入口。要确认加载，可问 `$zstack 只读查看本机索引和 refactoring 原文`。
 
 安装器打印生效路径。新安装默认使用 `~/.agents/skills/zstack`，原有 Codex 安装沿用 `~/.codex/skills/zstack`，设置了 `CODEX_HOME` 时使用其下的 `skills/zstack`。安装只合并[触发规则](trigger.md)和自有事件处理器，替换前的文件备份到本机数据目录的 `backups/`。运行 `python3 install.py --no-hooks` 可移除自有处理器并记住选择，用 `--hooks` 恢复。Windows 下把 `python3` 换成 `py -3`。
 
 ## 日常如何运行
 
-- **有多阶段任务时**，主控记录原问题、边界和验收。在转向、分工、接续和交付时回看。使用已有计划和证据，支线结束就回到主任务。
-- **事件提醒**仅使用 5 个 Hook。已有任务记录时，`SessionStart` 和 `UserPromptSubmit` 在恢复、压缩或继续提问时提示目标，`SubagentStart` 和 `SubagentStop` 负责原生子代理的交接与经验候选，`Stop` 保留未决信号。处理器不读取会话历史，不保存回传原文，不追加模型轮次。T3 委派由主控提供任务书。
+- **多阶段任务**从原问题和可观察的完成条件出发。转向前先确定新证据会改变哪个决定，支线目标达到就回主线。恢复时先说实际变化和影响，未完成的工作保留恢复点。按需参考上游的 [autonomous-run](zstack/pstack/skills/poteto-mode/playbooks/autonomous-run.md)、[recall](zstack/pstack/skills/recall/SKILL.md) 和 [ketchup](zstack/pstack/skills/ketchup/SKILL.md)。
+- **事件提醒**仅使用 5 个 Hook。已有任务记录时，`SessionStart` 和 `UserPromptSubmit` 在恢复、压缩或继续提问时提示目标，`SubagentStart` 和 `SubagentStop` 负责原生子代理的交接与经验候选，`Stop` 保留未决信号。在活动任务中，按当前消息或任务描述从本机检索，最多带回一条历史提示。处理器不读取会话历史，不保存提问和回传原文，不追加模型轮次。T3 委派由主控提供任务书。
 - **操作反复失败时**，主控直接看输出和退出码。升级会移除旧的 ZStack `PostToolUse`，保留其他工具注册的处理器。
 - **有真实反馈时**，按[经验反馈](skills/zstack/references/learn.md)判断改变了哪项行动、产生了什么后果。仅阅读案例不记功。保留反例和适用条件，修改通用规则仍需相应授权。思路参考 [reflect](https://github.com/cursor/plugins/blob/main/pstack/skills/reflect/SKILL.md) 和 [show-me-your-work](https://github.com/cursor/plugins/blob/main/pstack/skills/show-me-your-work/SKILL.md)。
 
-新经验默认适用于最近的项目目录，以绑定目录或 Git 根目录识别。两者都没有时按当前目录区分。需要固定名称时运行 `python3 install.py --project "Demo=/实际项目目录"`。明确可跨项目复用的经验可指定 `scope` 为 `*`，使用反馈仍按项目区分。请勿写入凭据、隐私或原始聊天。
+案例可补充 `cues` 字段记录情境和旧称。工具只做本地词语匹配，主控根据实际问题判断是否适用，并按需核对项目记录。新经验默认适用于最近的项目目录，以绑定目录或 Git 根目录识别。两者都没有时按当前目录区分。需要固定名称时运行 `python3 install.py --project "Demo=/实际项目目录"`。明确可跨项目复用的经验可指定 `scope` 为 `*`，使用反馈仍按项目区分。请勿写入凭据、隐私或原始聊天。
 
 ## 手动查看
 
@@ -46,14 +46,15 @@ python3 /path/to/skills/zstack/scripts/guide.py refactoring
 
 | 参数 | 用途 |
 |---|---|
-| `--task`、`--brief`、`--finish` | 记录或更新目标、读取交接摘要、完成后移除当前任务。字段见[技能](skills/zstack/SKILL.md) |
+| `--task`、`--brief` | 开始时传入 `goal`、`boundary`、`done`。后续只传变化，支线结束传 `return_when: null`。读取交接摘要用 `--brief`。字段见[技能](skills/zstack/SKILL.md) |
+| `--finish "实际结果" --evidence "依据"`、`--cancel` | 完成后清理本轮状态，缺少结果或依据时保留。工具只检查输入，主控负责核实。仅在用户取消时使用 `--cancel` |
 | `--find 关键词`、`--all` | 按情境检索或列出当前范围的全部活跃摘要。用编号取详情 |
 | `--save`、`--save --based-on 版本号` | 本机新增、修订、合并或归档经验 |
 | `--effect 版本号`、`--history 编号` | 记录实际影响，查看各版本及本项目的反馈 |
 
 ## 跟踪 pstack
 
-[版本清单](zstack/pstack/source.json)固定上游提交、目录和每份原件的 Git 哈希。当前包含 28 份方法和 [MIT 许可](zstack/pstack/LICENSE)。上游原文仅供参考。
+[版本清单](zstack/pstack/source.json)固定上游提交、目录和每份原件的 Git 哈希。当前包含 31 份方法和 [MIT 许可](zstack/pstack/LICENSE)。上游原文仅供参考。
 
 安装和日常无参数查询会检查公开目录，日常检查缓存 24 小时。只请求上游公开版本和文件，案例和路径不随检查发送。可加 `--offline` 或设置 `ZSTACK_OFFLINE=1`。断网时继续使用已安装的原件。
 

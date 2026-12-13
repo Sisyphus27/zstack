@@ -94,7 +94,7 @@ def save(data, cwd, case, parents=()):
     current = {c["version"]: c for c in visible(data, cwd, history=True)}
     scope = current[parents[0]]["scope"] if parents else project_root(data, cwd).as_posix()
     case = {"scope": scope, **case}
-    check(case, FIELDS, FIELDS | {"archived", "on"})
+    check(case, FIELDS, FIELDS | {"archived", "on", "cues"})
     tags = case.get("on", [])
     if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
         raise ValueError("on 应为方法名列表")
@@ -139,14 +139,19 @@ def terms(text):
 
 
 def ranked(cases, query, methods, show_all=False):
-    wanted = terms(query)
+    # Cues are alternative descriptions of a situation, never routing rules.
+    wanted = terms(query) - terms("没有 为什么 怎么 如何 一下 这个 需要 可以 之前 我们 问题")
     scored = []
     for case in cases:
         if case.get("archived") and not case["conflict"]:
             continue
         tags = set(case.get("on", []))
-        words = terms(" ".join([case["summary"], case["decision"], case["limit"], *tags]))
-        matches = len(words & wanted), bool(tags & methods)
-        if show_all or not (wanted or methods) or any(matches):
-            scored.append(((*matches, case["conflict"], case["scope"] != "*"), case))
+        main = terms(" ".join([case["summary"], case.get("cues", ""), case["decision"], *tags]))
+        other = terms(case["evidence"] + " " + case["limit"])
+        hits = (main | other) & wanted
+        # One shared pair in a whole sentence is often incidental. Keep exact short searches.
+        related = len(hits) >= 2 or (len(hits) == 1 and (len(wanted) == 1 or any(t.isascii() for t in hits)))
+        if show_all or not (query.strip() or methods) or tags & methods or related:
+            score = 2 * len(hits & main) + len(hits)
+            scored.append(((score, bool(tags & methods), case["conflict"], case["scope"] != "*"), case))
     return [c for _, c in sorted(scored, key=lambda pair: pair[0], reverse=True)]
