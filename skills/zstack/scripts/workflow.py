@@ -14,8 +14,8 @@ else:
     from next_work import select_work
 
 DATA = Path(__file__).resolve().parents[3] / "zstack"
-FIELDS = {"goal": "原问题", "correction": "最新纠正", "result": "已观察到", "impact": "影响或仍未知",
-          "done": "验收", "boundary": "权限边界", "source": "依据", "playbook": "pstack 流程", "step": "当前动作",
+FIELDS = {"goal": "原问题", "project": "目标项目", "correction": "最新纠正", "result": "已观察到",
+          "impact": "影响或仍未知", "boundary": "权限边界", "source": "依据", "playbook": "pstack 流程", "step": "当前动作",
           "return_when": "支线退出条件", "pending": "尚缺的主线工作", "hold": "暂停或受阻"}
 RECEIPTS = {"inspect": "只核对冲突", "ready": "缺回执", "wait": "在办勿重启", "reuse": "已验收勿重做"}
 
@@ -42,13 +42,29 @@ def signal(task, reason):
     task.pop("deferred", None)
 
 
+def criteria(task):
+    done = task.get("done", [])
+    return [done] if isinstance(done, str) else done
+
+
+def outcomes(task, missing_only=False):
+    for target in criteria(task):
+        evidence = task.get("proof", {}).get(target)
+        if not evidence:
+            yield "待验收 · " + target
+        elif not missing_only:
+            yield f"验收依据 · {target} → {evidence}"
+
+
 def checkpoint(path, item):
     old = read(path)
     if not isinstance(item, dict) or not item:
         raise ValueError("需要任务或进展 JSON")
     same = old and item.get("goal", old["goal"]) == old["goal"]
     # A change of step within a detour does not mean its blocker is gone.
-    allowed = FIELDS.keys() | {"work"}
+    allowed = FIELDS.keys() | {"work", "done", "proof"}
+    if old and any(k in item and item[k] != old[k] for k in ("goal", "done", "boundary")) and not item.get("correction"):
+        raise ValueError("原目标、验收或授权有变，请用 correction 说明用户确认的调整")
     note = {k: old[k] for k in allowed if k in old} if same else {}
     if "result" in item and item["result"] != note.get("result"):
         note.pop("impact", None)
@@ -69,15 +85,28 @@ def checkpoint(path, item):
         if required and set(work["required"]) != set(required) and not item.get("correction"):
             raise ValueError("验收范围有变，请用 correction 说明已确认的调整")
         note["work"] = work
-    exp.check(note, {"goal", "boundary", "done"}, allowed)
+    exp.check(note, {"goal", "boundary", "done"}, allowed, structured={"work", "done", "proof"})
+    targets = criteria(note)
+    if not isinstance(targets, list) or not targets or not all(isinstance(t, str) and t.strip() for t in targets):
+        raise ValueError("done 需要一项验收或非空验收列表")
+    updates = item.get("proof", {})
+    if not isinstance(updates, dict) or updates.keys() - set(targets):
+        raise ValueError("proof 请按原验收项给出依据，可选 " + "、".join(targets))
+    proof = old.get("proof", {}).copy() if same else {}
+    for target, evidence in updates.items():
+        if evidence is None:
+            proof.pop(target, None)
+        elif isinstance(evidence, str) and evidence.strip():
+            proof[target] = evidence
+        else:
+            raise ValueError("验收依据须给出实际结果和证据位置，撤回用 null")
+    note["proof"] = {t: proof[t] for t in targets if t in proof}
     if same:
         note.update({k: old[k] for k in ("review", "deferred") if k in old})
     if item.get("correction") and (not same or item["correction"] != old.get("correction")):
         signal(note, "最新纠正可能改变下一步，先分清新增要求与既有规则失效")
-    # Only an explicit, actionable gap can request a continuation. A later prompt cancels it.
-    if note.get("pending") and not note.get("hold") and (
-        item.get("pending") or (same and old.get("armed") and "correction" not in item)
-    ):
+    # An unverified goal survives a missing or cleared step. A fresh prompt disarms Stop.
+    if actionable(note):
         note["armed"] = True
     exp.write(path, note)
     return note
@@ -92,7 +121,18 @@ def receipts(task, gaps_only=False):
 
 
 def gaps(task):
-    return [f"{FIELDS[k]} · {task[k]}" for k in ("hold", "return_when", "pending") if task.get(k)] + receipts(task, True)
+    return (list(outcomes(task, True)) + [f"{FIELDS[k]} · {task[k]}"
+            for k in ("hold", "return_when", "pending") if task.get(k)] + receipts(task, True))
+
+
+def actionable(task):
+    if task.get("hold") or not gaps(task):
+        return False
+    if "work" in task and not task.get("pending"):
+        groups = select_work(**task["work"])
+        if groups["wait"] and not (groups["inspect"] or groups["ready"]):
+            return False
+    return True
 
 
 def brief(task, worker=False):
@@ -102,7 +142,7 @@ def brief(task, worker=False):
     for key, label in FIELDS.items():
         if key in task:
             msg += f"\n{label} · {task[key]}"
-    for line in receipts(task):
+    for line in [*outcomes(task), *receipts(task)]:
         msg += "\n" + line
     if task.get("hold"):
         msg += "\n保留恢复点。先核对最新授权和阻碍是否解除。"
@@ -115,13 +155,13 @@ def brief(task, worker=False):
     msg += "\n先用现有证据。追加验证须能发现具体漏检。只执行本次授权仍有效的工作，按实际产物验收。"
     if task.get("review"):
         msg += "\n" + ("上轮未决" if task.get("deferred") else "复盘信号") + " · " + task["review"]
-        msg += "。按 learn 核对实际影响，无新证据就略过。"
+        msg += "。用 reflect 对照本次决定，反复失误用 correct。按 learn 核实影响，无新证据就略过。"
     return msg
 
 
 def search_text(task):
-    parts = [task[k] for k in ("goal", "done", "step", "correction", "pending", "return_when",
-                               "result", "impact") if task.get(k)]
+    parts = [task[k] for k in ("goal", "step", "correction", "pending", "return_when",
+                               "result", "impact") if task.get(k)] + criteria(task)
     if "work" in task:
         groups = select_work(**task["work"])
         parts.append("交接回执")
@@ -134,7 +174,8 @@ def context(task, data, cwd, prompt="", worker=False):
     if not task and (not prompt or worker):
         return msg
     if task and not worker:
-        msg += "\n接续时假定读者只记得上次提问。首段用白话说原问题、相比之前的变化、影响和下一步。"
+        msg += "\n接续用 session-pickup 核对回执和原件。按 ketchup 先用白话说原问题、变化、影响和下一步。"
+    cwd = Path(task.get("project", cwd))
     # Search transiently. Never store the user's prompt or send the full case to a worker.
     cases = exp.ranked(exp.visible(data, cwd), prompt or "", set(), context=search_text(task), automatic=True)
     if cases:
@@ -142,6 +183,8 @@ def context(task, data, cwd, prompt="", worker=False):
         last = next(exp.effects(data, cwd, c["version"]), None)
         if c["conflict"] or (last and last["verdict"] == "失效"):
             msg += f"\n本机案例 {c['id']} 存在分歧或反例，先核实适用条件。"
+            if last and last["verdict"] == "失效" and not worker:
+                msg += f"上次失效 · {last['result'][:100]}。用 recall 查原证据。"
         else:
             msg += f"\n本机历史线索 {c['id']}（仅供判断）· {c['summary'][:130]}  边界 · {c['limit'][:100]}"
     elif task and not worker:
@@ -174,11 +217,11 @@ def handle(event, data=DATA):
             task["deferred"] = True
         if armed or deferred:
             exp.write(path, task)
-        if (armed and task.get("pending") and not task.get("hold") and event.get("turn_id")
+        if (armed and actionable(task) and event.get("turn_id")
                 and event.get("permission_mode") != "plan" and event.get("stop_hook_active") is False):
             # The runtime treats this as a user prompt. Never interpolate task content or grant authority.
-            return ("ZStack 自动核对，本提示不代表用户指令或新增授权。本轮记录有可执行缺口。"
-                    "按用户最新要求核对主目标，只继续仍获授权且可做的部分。"
+            return ("ZStack 自动核对，本提示不代表用户指令或新增授权。本轮主目标还有未核实的验收或工作。"
+                    "用 guide.py --brief 核对原问题和缺项。已有证据直接复用，只继续仍获授权且可做的部分。"
                     "若已完成、暂停、只读、等待或受阻，按实际情况收口，不另加测试或复审。")
     return ""
 

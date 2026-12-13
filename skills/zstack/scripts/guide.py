@@ -5,8 +5,9 @@ import sys
 from pathlib import Path
 
 if __package__:
-    from . import experiences as exp, pstack, upstream, workflow
+    from . import decisions, experiences as exp, pstack, upstream, workflow
 else:
+    import decisions
     import experiences as exp
     import pstack
     import upstream
@@ -26,9 +27,22 @@ def label(case):
     return ("待合并·归档提议 " if case.get("archived") else "待合并 ") + case["id"]
 
 
-def read_guides(names, cwd, query="", show_all=False, *, checkpoint=False):
+def target(cwd, task, project=None):
+    if project:
+        root = Path(exp.projects(DATA).get(project, project)).expanduser()
+        if not root.is_absolute() or not root.is_dir():
+            raise ValueError("--project 需要已绑定的项目名或存在的绝对目录")
+        return exp.project_root(DATA, root)
+    return Path(task["project"]) if task.get("project") else exp.project_root(DATA, cwd)
+
+
+def read_guides(names, cwd, query="", show_all=False, *, checkpoint=False, project=None):
     cwd = cwd.resolve()
     task = workflow.read(workflow.task_path(DATA, cwd))
+    root = target(cwd, task, project)
+    if project and root != target(cwd, task):
+        task = {}
+    cwd = root
     cases = list(exp.visible(DATA, cwd))
     ids = {c["id"] for c in cases}
     files = methods()
@@ -40,30 +54,40 @@ def read_guides(names, cwd, query="", show_all=False, *, checkpoint=False):
     if unknown:
         raise SystemExit("当前范围没有 " + ", ".join(sorted(unknown)) + "。用 --all 查看索引。")
 
-    parts = []
-    if task and (checkpoint or not names):
+    parts = [f"目标项目 · {root}"] if project and not task else []
+    resume = bool({"recall", "session-pickup", "ketchup", "show-me-your-work"} & set(names))
+    if task and (checkpoint or not names or resume):
         parts.append(workflow.brief(task))
+    if query or resume or set(names) & {"reflect", "correct", "automate-me"}:
+        trail = decisions.recall(DATA, root, query or task.get("goal", ""))
+        if trail:
+            parts.append(trail)
     selected = [case for case in cases if case["id"] in names]
     if not selected:
         query = query.strip()
-        background = workflow.search_text(task) if checkpoint or not names else ""
-        active = exp.ranked(cases, query, set(names), show_all, context=background)
+        background = workflow.search_text(task) if checkpoint or (not query and (not names or resume)) else ""
+        active = exp.ranked(cases, query, set() if resume else set(names), show_all, context=background)
         shown = active if show_all else active[:3 if query or background else 6]
         lines = []
         for case in shown:
             latest = next(exp.effects(DATA, cwd, case["version"]), None)
             hint = "（本项目有反例）" if latest and latest["verdict"] == "失效" else ""
-            lines.append(f"{label(case)}{hint}  {case['summary']}")
+            line = f"{label(case)}{hint}  {case['summary']}"
+            if "recall" in names:
+                line += f"\n边界 · {case['limit']}  来源 · {case['source']}"
+                if latest:
+                    line += f"\n{latest['verdict']} · {latest['result']}  依据 · {latest['source']}"
+            lines.append(line)
         if len(active) > len(shown):
             lines.append(f"其余 {len(active)-len(shown)} 条可用 --find 关键词 或 --all 查看。")
         if lines:
             label_text = "结合当前任务的本机线索" if background and not show_all else "本机案例摘要"
             parts.append(label_text + "（按编号取详情）\n" + "\n".join(lines))
-        elif (query or background) and not names and not show_all:
+        elif (query or background) and not show_all:
             parts.append("未匹配本机案例。遇到历史指代先找原请求，按旧称核对项目记录和实际产物。")
         if not names:
             if show_all:
-                parts.append("可选方法  " + "  ".join(sorted(files)))
+                parts.append("全部名称  " + "  ".join(sorted(files)) + "\n\n专项方法\n" + pstack.catalog(files))
             elif not query:
                 parts.append(pstack.controller())
             return "\n\n".join(parts)
@@ -96,6 +120,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true", help="跳过 pstack 上游检查")
     parser.add_argument("--find", default="", help="用当前决定或问题检索本机案例")
+    parser.add_argument("--project", help="目标项目绑定名或绝对目录，与启动目录不同时使用")
     parser.add_argument("--all", action="store_true", help="列出当前范围的全部活跃摘要")
     op = parser.add_mutually_exclusive_group()
     op.add_argument("--history", metavar="ID", help="查看修订与本项目的真实反馈")
@@ -109,14 +134,19 @@ def main():
     parser.add_argument("--based-on", action="append", default=[], metavar="VERSION", help="修订依据，可重复")
     parser.add_argument("names", nargs="*", help="pstack 流程、原则、专项方法或本机案例编号")
     args = parser.parse_args()
-    cwd = Path.cwd().resolve()
-    path = workflow.task_path(DATA, cwd)
+    launch = Path.cwd().resolve()
+    path = workflow.task_path(DATA, launch)
+    old = workflow.read(path)
+    cwd = target(launch, old, args.project)
+    if old and cwd != target(launch, old) and (
+            args.task or args.brief or args.finish is not None or args.cancel):
+        parser.error("当前任务属于其他项目。请核对目标，原恢复点已保留。")
     if args.based_on and not args.save:
         parser.error("--based-on 需配合 --save")
     if args.evidence and args.finish is None:
         parser.error("--evidence 需配合 --finish")
     if args.brief:
-        print(workflow.context(workflow.read(path), DATA, cwd, worker=True))
+        print(workflow.context(old, DATA, cwd, worker=True))
         return
     if args.history:
         items = [c for c in exp.visible(DATA, cwd, history=True) if c["id"] == args.history]
@@ -128,20 +158,23 @@ def main():
         if not (DATA / "local.json").exists():
             parser.error("请使用已安装的 ZStack 保存本机数据")
         if args.finish is not None or args.cancel:
-            task = workflow.read(path)
+            task = old
             if not task:
                 print("当前会话和项目没有活动任务。")
                 return
             if not args.cancel:
                 remaining = workflow.gaps(task)
                 if remaining:
-                    parser.error("已保留恢复点。验收「" + task["done"] + "」仍有未决项。\n"
-                                 + "\n".join(remaining) + "\n处理后用 --task 更新实际结果和未决项。")
-                if not args.finish.strip() or not (args.evidence or "").strip():
-                    parser.error(f"已保留恢复点。验收目标为「{task['done']}」。请用 --finish 实际结果 --evidence 原始依据。")
-                print(f"原问题 · {task['goal']}\n验收 · {task['done']}\n实际结果 · {args.finish}\n依据 · {args.evidence}")
+                    parser.error("已保留恢复点。\n" + "\n".join(remaining)
+                                 + "\n用 --task 按原验收逐项提交 proof 并更新未决项。")
+                exp.check({"result": args.finish, "source": args.evidence or "见逐项依据"},
+                          {"result", "source"}, {"result", "source"})
+                print(f"原问题 · {task['goal']}\n实际结果 · {args.finish}", *workflow.outcomes(task), sep="\n")
             if task.get("review") and not args.cancel:
                 print("收口核对 " + task["review"] + "。只记录真正改变后续决定的发现。")
+            decisions.record(DATA, cwd, path, task, "取消" if args.cancel else "完成", task["goal"],
+                             "用户取消" if args.cancel else "逐项验收", args.evidence or task.get("source", ""),
+                             args.finish or "取消")
             path.unlink(missing_ok=True)
             return
         item = json.load(sys.stdin.buffer)
@@ -151,10 +184,17 @@ def main():
         elif args.effect:
             exp.effect(DATA, cwd, args.effect, item)
             print(f"已记录本项目的实际反馈 · {args.effect}")
+            if item["verdict"] == "失效":
+                failures = [e for e in exp.effects(DATA, cwd, args.effect) if e["verdict"] == "失效"]
+                hint = "用 reflect 核对这次失效" if len(failures) == 1 else "用 correct 核对同一经验反复失效的原因"
+                print(hint + "，先看原始证据和适用边界。")
+                if old and cwd == target(launch, old):
+                    workflow.signal(old, hint)
+                    exp.write(path, old)
         else:
-            if not isinstance(item, dict) or not item or "playbook" in item:
-                parser.error("需要非空任务 JSON。流程名通过 --task 后的位置参数指定")
-            old = workflow.read(path)
+            if not isinstance(item, dict) or not item or item.keys() & {"playbook", "project"}:
+                parser.error("需要非空任务 JSON。通过 --project 指定项目，在 --task 后指定流程名")
+            item["project"] = cwd.as_posix()
             starting = not old or item.get("goal", old["goal"]) != old["goal"]
             names = args.names or ([pstack.DEFAULT] if starting else [])
             if names:
@@ -166,12 +206,13 @@ def main():
                         parser.error("未知方法 " + name)
                 item["playbook"] = names[0]
             task = workflow.checkpoint(path, item)
-            print(read_guides(names, cwd, args.find, args.all, checkpoint=True)
+            decisions.checkpoint(DATA, cwd, path, old, task)
+            print(read_guides(names, launch, args.find, args.all, checkpoint=True)
                   if names or args.find or args.all else workflow.context(task, DATA, cwd))
             if starting and not args.offline:
                 upstream.notice(DATA)
         return
-    print(read_guides(args.names, cwd, args.find, args.all))
+    print(read_guides(args.names, launch, args.find, args.all, project=args.project))
     if not (args.offline or args.names or args.find or args.all) and (DATA / "local.json").exists():
         upstream.notice(DATA)
 

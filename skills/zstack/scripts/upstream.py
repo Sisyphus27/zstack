@@ -94,6 +94,10 @@ def impact(name, cases):
         refs.append("任务执行和恢复")
     if method == "worker":
         refs.append("子代理交接")
+    if method == "decision-log-template":
+        refs.append("本机决策记录的列定义")
+    if name.endswith("/SKILL.md") and not name.startswith(("skills/principle-", "skills/poteto-mode/")):
+        refs.append("专项方法索引")
     refs.extend(c["id"] for c in cases if method in c.get("on", []) and not c.get("archived"))
     return "、".join(refs) or "未找到直接引用，按实际用途判断"
 

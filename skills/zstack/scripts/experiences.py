@@ -26,10 +26,10 @@ def write(path, obj):
     Path(f.name).replace(path)
 
 
-def check(obj, required, allowed):
+def check(obj, required, allowed, *, structured=("on",)):
     if not isinstance(obj, dict) or set(obj) - allowed or not required.issubset(obj):
         raise ValueError("检查字段，必填 " + ", ".join(sorted(required)))
-    if any(not isinstance(v, str) or not v.strip() for k, v in obj.items() if k not in ("on", "work")):
+    if any(not isinstance(v, str) or not v.strip() for k, v in obj.items() if k not in structured):
         raise ValueError("请使用非空字符串")
     if SECRET.search(json.dumps(obj, ensure_ascii=False)):
         raise ValueError("请移除疑似凭据再保存")

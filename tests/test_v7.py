@@ -31,18 +31,20 @@ class LocalWorkflow(unittest.TestCase):
 
         def run(script, *args, payload=None):
             output = subprocess.check_output(
-                [sys.executable, "-B", str(script), *args], cwd=self.project, env=env,
+                [sys.executable, "-B", str(script), *args], cwd=self.project, env=env, stderr=subprocess.STDOUT,
                 input=json.dumps(payload).encode() if payload else b"")
             return output.decode("utf-8")
 
         run(Path(__file__).resolve().parents[1] / "install.py", "--offline")
         entry = (skill / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("`refactoring`", entry)
+        self.assertIn("`blast-radius` · Find what a change", entry)
+        self.assertIn("`recall` · Reconstruct", entry)
         self.assertNotIn("claude-opus-", entry)
         guide_path = skill / "scripts/guide.py"
         run(guide_path, "--offline", "investigation")
         self.assertFalse((home / "zstack/tasks").exists())
-        opened = run(guide_path, "--offline", "--task", "refactoring",
+        opened = run(guide_path, "--offline", "--project", str(self.other), "--task", "refactoring",
                      payload=dict(goal="迁移入口", done="输出等价", boundary="样本"))
         run(guide_path, "--offline", "--task", payload=dict(step="对照旧输出"))
         for output in (opened, run(guide_path, "--offline")):
@@ -52,8 +54,21 @@ class LocalWorkflow(unittest.TestCase):
         hook = json.loads(run(skill / "scripts/workflow.py", payload=event))
         brief = hook["hookSpecificOutput"]["additionalContext"]
         self.assertIn("对照旧输出", brief)
+        self.assertIn(self.other.as_posix(), brief)
         self.assertIn("Add no check", brief)
         self.assertNotIn("Open every PR", brief)
+        # A local performance win without pending tasks still cannot close the original contract.
+        run(guide_path, "--offline", "--task", payload=dict(result="导入提速", source="timings.csv"))
+        with self.assertRaises(subprocess.CalledProcessError) as err:
+            run(guide_path, "--finish", "导入提速", "--evidence", "timings.csv")
+        self.assertIn("待验收 · 输出等价", err.exception.output.decode())
+        run(guide_path, "--offline", "--task", payload={"proof": {"输出等价": "diff.txt 两份输出一致"}})
+        run(guide_path, "--finish", "迁移完成")
+        env["CODEX_SESSION_ID"] = "next"
+        self.assertNotIn("diff.txt", run(guide_path, "--find", "输出等价", "recall"))
+        recalled = run(guide_path, "--project", str(self.other), "--find", "迁移入口", "recall")
+        self.assertIn("diff.txt", recalled)
+        self.assertIn("迁移完成", recalled)
 
     def test_upgrade_and_project_feedback(self):
         exp.write(self.data / "experiences/E01.json", dict(CASE, id="E01", scope="*"))
@@ -113,12 +128,13 @@ class LocalWorkflow(unittest.TestCase):
         exp.save(self.data, self.project, dict(CASE, summary="估计信息增量"))
         event = dict(hook_event_name="UserPromptSubmit", session_id="one", cwd=str(self.project))
         self.assertFalse(workflow.handle(dict(event, session_id="new", prompt="电脑唤醒后鼠标失灵"), self.data))
-        before = path.read_bytes()
+        before = workflow.read(path)
+        before.pop("armed", None)  # New user input disarms a prior continuation.
         hint = workflow.handle(dict(event, prompt="我听不懂，背景信息也没有"), self.data)
         self.assertIn("汇报实际变化", hint)
         self.assertNotIn("估计信息增量", hint)
         self.assertNotIn("汇报实际变化", workflow.handle(dict(event, prompt="没有更新吗"), self.data))
-        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(workflow.read(path), before)
 
     def test_followup_recall_and_changed_subject(self):
         event = dict(hook_event_name="UserPromptSubmit", session_id="one", cwd=str(self.project))
@@ -142,19 +158,26 @@ class LocalWorkflow(unittest.TestCase):
         note = workflow.checkpoint(path, dict(return_when=None, work=dict(
             required=["a", "b", "c"], done=["a", "b"], issues=["b"], active=["c"])))
         self.assertIn("已验收勿重做（1）· a", workflow.brief(note, worker=True))
-        self.assertEqual(workflow.gaps(note), ["只核对冲突（1）· b", "在办勿重启（1）· c"])
+        self.assertEqual(workflow.gaps(note), ["待验收 · 同批对照", "只核对冲突（1）· b", "在办勿重启（1）· c"])
         with self.assertRaises(ValueError):
             workflow.checkpoint(path, {"work": {"required": ["a"], "done": ["a"]}})
-        self.assertFalse(workflow.gaps(workflow.checkpoint(path, {"work": {"done": ["a", "b", "c"]}})))
+        with self.assertRaises(ValueError):
+            workflow.checkpoint(path, {"done": "程序提速"})
+        note = workflow.checkpoint(path, {"work": {"done": ["a", "b", "c"]}})
+        self.assertEqual(workflow.gaps(note), ["待验收 · 同批对照"])
+        self.assertFalse(workflow.gaps(workflow.checkpoint(path, {"proof": {"同批对照": "汇总表，漏发未下降"}})))
 
-    def test_stop_only_for_an_explicit_current_gap(self):
+    def test_stop_only_for_a_current_actionable_gap(self):
         path = workflow.task_path(self.data, self.project, "one")
         event = dict(session_id="one", cwd=str(self.project), hook_event_name="Stop",
                      permission_mode="default", turn_id="t", stop_hook_active=False)
-        task = dict(goal="核收", done="实际回执", boundary="样本", pending="取回执")
+        task = dict(goal="核收", done=["实际回执", "同批对照"], boundary="样本", proof={"实际回执": "已签收"})
         workflow.checkpoint(path, task)
         self.assertTrue(workflow.handle(event, self.data))
         self.assertFalse(workflow.handle(event, self.data))
+        workflow.checkpoint(path, {"work": {"required": ["b"], "active": ["b"]}})
+        self.assertFalse(workflow.handle(event, self.data))
+        task["work"] = {"done": ["b"]}
         for override in (dict(stop_hook_active=True), dict(permission_mode="plan")):
             workflow.checkpoint(path, task)
             self.assertFalse(workflow.handle({**event, **override}, self.data))
