@@ -157,9 +157,13 @@ def ranked(cases, query, methods, show_all=False, *, context="", automatic=False
         tags = set(case.get("on", []))
         symptoms = terms(case["summary"] + " " + case.get("cues", ""))
         evidence = terms(case["evidence"])
-        # Do not volunteer a first-turn hint based on wording in the remedy or exceptions.
-        if automatic and not context and len(wanted & symptoms) < 2 and len(wanted & evidence) < 3:
-            continue
+        if automatic and not context:
+            # Two overlapping Chinese pairs may be one short word. Require more context
+            # or a named term plus another match, without counting the remedy or exceptions.
+            hits = wanted & (symptoms | evidence)
+            named = any(t.isascii() and not t.isdigit() for t in hits)
+            if len(hits) < (2 if named else 3):
+                continue
         main = symptoms | terms(" ".join([case["decision"], *tags]))
         other = evidence | terms(case["limit"])
         # A specific new request wins. A short follow-up should not erase the original problem.

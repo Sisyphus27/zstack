@@ -75,9 +75,10 @@ class LocalWorkflow(unittest.TestCase):
     def test_local_recall_uses_context_without_recording_the_prompt(self):
         path = workflow.task_path(self.data, self.project, "one")
         workflow.checkpoint(path, dict(goal="更新", boundary="样本", done="成功"))
-        exp.save(self.data, self.project, dict(CASE, summary="汇报实际变化", cues="离开后听不懂代号"))
+        exp.save(self.data, self.project, dict(CASE, summary="汇报实际变化", cues="唤醒后听不懂代号"))
         exp.save(self.data, self.project, dict(CASE, summary="估计信息增量"))
         event = dict(hook_event_name="UserPromptSubmit", session_id="one", cwd=str(self.project))
+        self.assertFalse(workflow.handle(dict(event, session_id="new", prompt="电脑唤醒后鼠标失灵"), self.data))
         before = path.read_bytes()
         hint = workflow.handle(dict(event, prompt="我听不懂，背景信息也没有"), self.data)
         self.assertIn("汇报实际变化", hint)
