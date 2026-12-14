@@ -47,7 +47,7 @@ class InstallTests(unittest.TestCase):
 
     def test_manual_shortcuts_on_both_clients(self):
         names = {"reflect", "correct", "no-prose", "sharpen", "reframe", "interrogate",
-                 "in-your-own-words", "ketchup", "bro", "automate-me",
+                 "in-your-own-words", "ketchup", "bro", "automate-me", "arena",
                  "create-verification-skill", "maintain-verification-skill"}
         self.install()
         for skills in (self.codex / "skills", self.gemini / "config/skills"):
@@ -65,6 +65,9 @@ class InstallTests(unittest.TestCase):
                     if name == "automate-me":
                         self.assertIn(f"`{(self.home / '.pstack/skills/poteto-mode/playbooks/authoring-a-skill.md').as_posix()}`", text)
                         self.assertIn("t3_thread_read", text)
+                    if name == "arena":
+                        self.assertIn("delegate_task", text)
+                        self.assertIn("linked git worktree", text)
                     self.assertIn("disable-model-invocation: true\n---\n<!-- z-mode:shortcut -->", text)
                     self.assertIn("../z-mode/harness-t3.md", text)
                     self.assertIn(f"`{original.as_posix()}`", text)

@@ -25,6 +25,7 @@ SHORTCUTS = {
     "ketchup": "用白话汇报进展和待决事项，不做修改",
     "bro": "把上一条回答讲得更简单，保留关键事实、限制和不确定性",
     "automate-me": "把个人工作习惯整理成技能",
+    "arena": "用多路独立候选方案盲打、跨模型裁判与嫁接，选出最强开局或破局方案",
     "create-verification-skill": "为项目创建验证技能",
     "maintain-verification-skill": "核查并更新项目的验证技能",
 }
@@ -53,6 +54,12 @@ SHORTCUT_OVERRIDES = {
 1. **默认目标**：本机个人模式默认指向 `z-mode`（源码在 `zstack` 仓库，部署在双端技能目录），不查找或写入 `.cursor/skills/*-mode/`；重复运行优先增量修订。
 2. **替代 `agent-transcripts/`**：仅在授权范围内结合当前线程、交接链路或用户点名的近期 T3 线程（`t3_thread_read`）与既有记录，仅沉淀真实出现至少 2 次的习惯，不跨项目遍历无关私聊。
 3. **替代 `create-skill` 与发布流**：本机无 `create-skill`，改读 `<PSTACK_DIR>/skills/poteto-mode/playbooks/authoring-a-skill.md` 并配合 `<PSTACK_DIR>/skills/unslop/SKILL.md` 精简；草案获批后优先回流 `zstack` 并用 `install.py` 同步，跳过上游 `worktree`、自动提交与开 PR。
+""",
+    "arena": """
+## 本机覆写（T3 Code / 科研多解竞技）
+1. **适用边界**：用于高杠杆、难逆转的开局定型（立题主线、算法/系统架构、论文故事线或章节大纲）及「思路/方向卡住」破局（先挑破旧前提再竞技）；**不用于**查 bug 根因、数据异常排障或已有明确路径的常规执行。
+2. **替代模型池与跨厂商裁判**：本机无 `~/.cursor/rules/pstack-models.mdc` 及 Cursor 专属模型名；默认从当前可用双端模型组队（如 `gemini-4-neon` + `gpt-6.3-astra`，需 3 路设计方向时加 1 路不同切口或 `gpt-6.2-sol`）。跨厂商只读裁判优先选与主控不同的另一家族，无法跨家族时如实披露同族。
+3. **隔离目录与派发方式**：T3 下跨模型候选走 `delegate_task` 异步并行（同平台才用原生 subagent）；严禁建 linked git worktree 或硬写 `/tmp/`，改用 `isolation: "shared"` + 各自不重叠的独立草稿目录（如会话 scratch 或 `arena-<slug>/candidate-1..N/`），不改动业务代码与分支。
 """,
 }
 
