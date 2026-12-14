@@ -138,6 +138,7 @@ class InstallTests(unittest.TestCase):
             self.assertIn("t3_thread_read", harness)
             self.assertIn("禁止凭记忆手抄实验数字段", harness)
             self.assertIn("只读并行扇出", harness)
+            self.assertIn("项目共享决策记录", harness)
             self.assertIn("zstack", harness)
             rules = path.read_text(encoding="utf-8")
             self.assertEqual(rules.count((skill / "SKILL.md").as_posix()), 1)

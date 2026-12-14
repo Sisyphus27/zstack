@@ -56,7 +56,7 @@ P0/P1 需同时给出威胁模型内可达路径、实质影响和最小修法�
 | 插件、上游链接 | `<pstack>/source.json` 标明版本与范围。读本地原件，未收录的步骤按下表处理。 |
 | `.cursor/skills/`、`~/.cursor/skills/` | 项目 `.agents/skills/`。个人主控与薄封装部署在 `~/.codex/skills/` 与 `~/.gemini/config/skills/`；修改通用底座须改 `zstack` 源码仓并用 `install.py` 同步，禁止只手改部署副本。 |
 | 常驻规则、模型规则 | `~/.codex/AGENTS.md` 或 `~/.gemini/GEMINI.md`，再核对项目 `AGENTS.md` 和适用的客户端补充。 |
-| `recall`、`why`、`session-pickup` | 先查项目 `research-wiki/`、`SPEC.md`、`RESEARCH_BRIEF.md`、计划和 Git。回到原始产物与当前现场核实。 |
+| `recall`、`why`、`session-pickup` | 先查项目共享决策记录（如 `research-decisions.tsv`，如有）、适用 `SPEC.md`、当前计划和 Git，沿替代关系回到原始产物与当前现场核实。`show-me-your-work` 沿用项目运行记录，长期决定按项目约定保存。 |
 | `agent-transcripts/`、历史会话与决定日志 | 本机无 Cursor `agent-transcripts/`。仅在授权范围内使用当前上下文、交接记录明确引用的前序 T3 线程（经 `t3_thread_read` 溯源）、平台提供的当前会话 `transcript.jsonl` 及项目记录（`git log`、进度/实验记录、审计报告、`research-wiki/`）；绝不跨项目遍历无关私聊。 |
 | `create-skill`、`*-mode` | 本机无 `create-skill`，改用 `<pstack>/skills/poteto-mode/playbooks/authoring-a-skill.md` 配合 `<pstack>/skills/unslop/SKILL.md`；个人模式默认指双端 `z-mode`。 |
 | ARIS | 调用前读 `.aris/project-config.md` 与 `.agents/skills/<name>/SKILL.md`。科研协议、数据红线及验收优先。绝不改 ARIS 源码或 junction。 |
