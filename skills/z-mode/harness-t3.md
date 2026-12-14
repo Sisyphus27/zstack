@@ -20,13 +20,13 @@ pstack 原文使用 Cursor 名称。每个会话首次调用时读本页，按�
 
 | Cursor | 本机 |
 | --- | --- |
-| `generalPurpose`、`poteto-agent` | 获准委派时默认 fresh subagent。ARIS 或已有跨端/项目派单协议（如 `codex-orchestration`）的科研委派以该协议为单一契约，首行按其要求点名技能，不强挂含 PR 模板的 `worker.md`；非 ARIS 工程委派可附 `<pstack>/skills/poteto-mode/worker.md`（展开为绝对路径）并跳过其 PR 条款。 |
+| `generalPurpose`、`poteto-agent` | 获准委派时按相关性选续跑或新开（见下表 `resume`）。ARIS 或已有跨端/项目派单协议（如 `codex-orchestration`）的科研委派以该协议为单一契约，首行按其要求点名技能，不强挂含 PR 模板的 `worker.md`；非 ARIS 工程委派可附 `<pstack>/skills/poteto-mode/worker.md`（展开为绝对路径）并跳过其 PR 条款。 |
 | `readonly: true` | 任务书写明只读和范围。讨论、审查不改业务代码，不编译、不跑实验。 |
 | `readonly: false` | 明确允许写的文件、能跑的命令和禁止项。角色名称不授予权限。 |
 | `environment: local/cloud` | 先查项目隔离规则。项目禁用 linked worktree 时 T3 用 `isolation: "shared"`，并行写入分开文件。 |
 | `cloud_base_branch` | 核对实际仓库、基线与已有改动。复用合适分支，建分支须用户明确同意。 |
 | `run_in_background` | 只按当前平台支持的方式运行和接收完成通知，遵守已有监控约定。短后台收尾未完前不提前发终版大汇报；若已分条发送，末条须含完整结论与待决项。 |
-| `resume` | 默认交给新上下文。依赖活动进程或难以搬移的现场时续用原执行者。 |
+| `resume` | 同主题强关联追问、在已读文献或代码上深挖、按实测续改时，先 `tool_search` 加载 `t3_thread_send` 并传 `freshContext: false` 续跑原 `childThreadId`（反例：同一作者刚读完文献和全仓，追问细节却冷启新 `delegate_task`）。独立冷审、复验、无关新题、盲评或上下文过长重置时新开 `delegate_task`。 |
 | `file_attachments` | 给最小一手依据的文件路径、键名、定位和运行命令。派单与冷审禁止凭记忆手抄实验数字段，一律让下游读原件核实。 |
 
 任务书写原问题、最新纠正、一手证据路径与可核验结果，分开授权内可换的方法与必停红线。

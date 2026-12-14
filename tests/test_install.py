@@ -157,6 +157,20 @@ class InstallTests(unittest.TestCase):
         archived = self.codex / "zstack-v11-archive/local-cases.json"
         self.assertEqual(archived.read_bytes(), b'["previous"]')
 
+    def test_thread_continuity_and_self_correction_guards(self):
+        self.install()
+        for skills in (self.codex / "skills", self.gemini / "config/skills"):
+            skill_text = (skills / "z-mode/SKILL.md").read_text(encoding="utf-8")
+            harness_text = (skills / "z-mode/harness-t3.md").read_text(encoding="utf-8")
+            self.assertNotIn("默认用 fresh subagent", skill_text)
+            self.assertNotIn("默认 fresh subagent", harness_text)
+            self.assertNotIn("默认交给新上下文", harness_text)
+            self.assertIn("t3_thread_send", skill_text)
+            self.assertIn("t3_thread_send", harness_text)
+            self.assertIn("freshContext: false", harness_text)
+            self.assertIn("delegate_task", harness_text)
+            self.assertIn("修改工作流或技能", skill_text)
+
     def copy_checkout(self):
         repo = self.home.parent / "checkout"
         shutil.copytree(VENDOR, repo / "vendor/pstack")
