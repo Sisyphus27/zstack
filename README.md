@@ -46,9 +46,16 @@ python install.py
 
 用 `python install.py --home <临时目录>` 试装。运行 `python -B -m unittest discover -s tests -v` 验证迁移，测试只用临时目录。
 
-## 更新上游
+## 跨设备同步与更新上游
 
-只有以下同步命令访问 GitHub。若已安装 `gh` 则优先使用，否则直接请求公开 API。
+通用底座（`vendor/pstack/`、`skills/z-mode/`、`install.py`）以本仓库为唯一源码真源，不直接手改 `~/.codex/skills/` 或 `~/.gemini/config/skills/` 的部署副本；项目专属规则与校验脚本留在各自项目仓库内。任何机器改完通用底座并推送后，其他机器拉取更新并重跑 `python install.py` 即可双端对齐：
+
+```sh
+git pull --ff-only
+python install.py
+```
+
+只有以下上游同步命令访问 GitHub。若已安装 `gh` 则优先使用，否则直接请求公开 API。
 
 1. `python install.py --check` 只读比较 GitHub 的 `main` 与清单，列出完整提交号和已选文件的变化。
 2. 用 `python install.py --accept <完整提交号> --dry-run` 预览。去掉 `--dry-run` 后只更新仓库中的 `vendor/pstack/`。仅同步清单范围，已选文件缺失会停止。

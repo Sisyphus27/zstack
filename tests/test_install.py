@@ -57,11 +57,19 @@ class InstallTests(unittest.TestCase):
                     entry = skills / name / "SKILL.md"
                     text = entry.read_text(encoding="utf-8")
                     original = self.home / ".pstack/skills" / name / "SKILL.md"
-                    self.assertIn(f"name: {name}\ndescription: 仅在用户点名时，", text)
+                    if name in ("reflect", "correct"):
+                        self.assertIn(f"name: {name}\ndescription: 用户点名时执行（或同类错 ≥ 2 次由主控提议并获批后执行）：", text)
+                        self.assertIn("t3_thread_read", text)
+                    else:
+                        self.assertIn(f"name: {name}\ndescription: 仅在用户点名时，", text)
+                    if name == "automate-me":
+                        self.assertIn(f"`{(self.home / '.pstack/skills/poteto-mode/playbooks/authoring-a-skill.md').as_posix()}`", text)
+                        self.assertIn("t3_thread_read", text)
                     self.assertIn("disable-model-invocation: true\n---\n<!-- z-mode:shortcut -->", text)
                     self.assertIn("../z-mode/harness-t3.md", text)
                     self.assertIn(f"`{original.as_posix()}`", text)
                     self.assertNotIn("<PSTACK_DIR>", text)
+                    self.assertNotIn("Ex_TAMP", text)
                     policy = entry.parent / "agents/openai.yaml"
                     if skills == self.codex / "skills":
                         self.assertEqual(policy.read_bytes(), b"policy:\n  allow_implicit_invocation: false\n")
@@ -119,15 +127,23 @@ class InstallTests(unittest.TestCase):
             for name in ("SKILL.md", "harness-t3.md"):
                 text = (skill / name).read_text(encoding="utf-8")
                 self.assertNotIn("<PSTACK_DIR>", text)
+                self.assertNotIn("Ex_TAMP", text)
                 self.assertIn((self.home / ".pstack").as_posix(), text)
+            harness = (skill / "harness-t3.md").read_text(encoding="utf-8")
+            self.assertIn("t3_thread_read", harness)
+            self.assertIn("禁止凭记忆手抄实验数字段", harness)
+            self.assertIn("zstack", harness)
             rules = path.read_text(encoding="utf-8")
             self.assertEqual(rules.count((skill / "SKILL.md").as_posix()), 1)
+            self.assertIn("T3 聊天禁原生 LaTeX", rules)
         self.assertFalse(fallback.exists())
         self.assertNotIn("旧入口", agents.read_text(encoding="utf-8"))
         self.assertTrue(agents.read_bytes().startswith("保留前文\r\n".encode()))
         self.assertTrue(agents.read_bytes().endswith("保留后文\r\n".encode()))
         self.assertTrue(alias.samefile(gemini))
-        self.assertTrue(alias.read_bytes().startswith(b"# Rules\r\nKeep this line\r\n"))
+        alias_bytes = alias.read_bytes()
+        self.assertTrue(alias_bytes.startswith("# Rules\r\n- **z-mode。**".encode()))
+        self.assertTrue(alias_bytes.endswith(b"\r\nKeep this line"))
         self.assertEqual(json.loads(hooks.read_bytes()), {"version": 1, "hooks": {
             "SessionStart": [{"matcher": "resume", "hooks": [other]}]}})
         self.assertFalse(data.exists())

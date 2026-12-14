@@ -30,6 +30,33 @@ SHORTCUTS = {
 }
 
 
+SHORTCUT_DESCRIPTIONS = {
+    "reflect": "用户点名时执行（或同类错 ≥ 2 次由主控提议并获批后执行）：复盘本次对话，提炼可复用的经验。",
+    "correct": "用户点名时执行（或同类错 ≥ 2 次由主控提议并获批后执行）：找出反复出现的错误并阻止复发。",
+}
+
+SHORTCUT_OVERRIDES = {
+    "reflect": """
+## 本机覆写（T3 Code / 接续会话 / 单一真源）
+1. **接续会话溯源**：若当前为交接或压缩恢复线程，先查交接记录引用的前序 T3 线程 ID（及用户点名的关联线程），用 `t3_thread_read` 补读真实纠正、报错与漏检，并对照项目进度记录与审计报告；不跨项目遍历无关私聊。
+2. **分层落盘路由**：项目专属改进留项目内（优先脚本/测试，其次项目规则）；跨项目通用底座改动回流 `zstack` 源码仓并用 `install.py` 同步，绝不写 `.cursor/skills/`，不改 `<PSTACK_DIR>` 或 ARIS 上游源码，不单改部署副本。
+3. **先批后改**：按 `Accepted（问题 / 提案 / 目标路径）/ Rejected（原因）/ Backlog` 汇报，获批后再改。
+""",
+    "correct": """
+## 本机覆写（T3 Code / 科研与工程仓库）
+1. **取证范围**：除 `git log`、review 意见与代码注释外，一并核查当前及交接前序 T3 线程（`t3_thread_read`）纠偏、项目进度/审计记录与失败日志，确认同类错误真实发生至少两次。
+2. **先提方案、禁擅自提交**：按“架构消除 → 类型/校验脚本/钩子 → 行为测试 → 最后才写规则”汇报错误类、证据与最小方案，获批再动手；跳过上游自动 `one commit each`、开分支与开 PR。
+3. **防规则膨胀**：能用脚本或测试封死的绝不堆散文，不往 `AGENTS.md` 硬加冗余对照表。
+""",
+    "automate-me": """
+## 本机覆写（T3 Code / 双端 z-mode）
+1. **默认目标**：本机个人模式默认指向 `z-mode`（源码在 `zstack` 仓库，部署在双端技能目录），不查找或写入 `.cursor/skills/*-mode/`；重复运行优先增量修订。
+2. **替代 `agent-transcripts/`**：仅在授权范围内结合当前线程、交接链路或用户点名的近期 T3 线程（`t3_thread_read`）与既有记录，仅沉淀真实出现至少 2 次的习惯，不跨项目遍历无关私聊。
+3. **替代 `create-skill` 与发布流**：本机无 `create-skill`，改读 `<PSTACK_DIR>/skills/poteto-mode/playbooks/authoring-a-skill.md` 并配合 `<PSTACK_DIR>/skills/unslop/SKILL.md` 精简；草案获批后优先回流 `zstack` 并用 `install.py` 同步，跳过上游 `worktree`、自动提交与开 PR。
+""",
+}
+
+
 def encode(obj):
     return (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode()
 
@@ -118,7 +145,8 @@ def upstream(pin, accept, dry_run):
 def rules(path, skill):
     text = path.read_bytes().decode() if path.exists() else ""
     link = (skill / "SKILL.md").as_posix()
-    line = (f"- **z-mode。** 科研与工程主控默认读取并遵循 [z-mode](<{link}>)。"
+    line = (f"- **z-mode。** 科研与工程主控开场默认读取并遵循 [z-mode](<{link}>)；"
+            "T3 聊天禁原生 LaTeX（改用 Unicode 算式或代码块），不用内部代码代号作主语。"
             "简单问答、单查进度和明确小改直接处理。被委派者仅按任务书点名加载。")
     marker = re.compile(r"(?m)^- \*\*(?:ZStack|z-mode)。\*\*[^\r\n]*")
     if marker.search(text):
@@ -127,6 +155,10 @@ def rules(path, skill):
     section = re.search(r"(?m)^## 工作范围与授权\r?\n(?:\r?\n)?", text)
     if section:
         pos = section.end()
+        return (text[:pos] + line + newline + text[pos:]).encode()
+    heading = re.search(r"(?m)^# [^\r\n]+\r?\n(?:\r?\n)?", text)
+    if heading:
+        pos = heading.end()
         return (text[:pos] + line + newline + text[pos:]).encode()
     if text and not text.endswith("\n"):
         text += newline
@@ -153,9 +185,11 @@ def clean_hooks(raw):
 
 
 def shortcut(name, target):
+    desc = SHORTCUT_DESCRIPTIONS.get(name, f"仅在用户点名时，{SHORTCUTS[name]}。")
+    override = SHORTCUT_OVERRIDES.get(name, "").replace("<PSTACK_DIR>", target.as_posix())
     return f"""---
 name: {name}
-description: 仅在用户点名时，{SHORTCUTS[name]}。
+description: {desc}
 disable-model-invocation: true
 ---
 {SHORTCUT_MARKER}
@@ -163,7 +197,7 @@ disable-model-invocation: true
 先读 [平台映射](../z-mode/harness-t3.md)。
 再完整读取 `{target.as_posix()}/skills/{name}/SKILL.md`。
 相对引用从原件目录解析。提交、推送、委派与修改仍受当前授权和项目规则约束。
-""".encode()
+{override}""".encode()
 
 
 def install(home, originals, dry_run):

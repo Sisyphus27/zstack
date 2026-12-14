@@ -20,16 +20,16 @@ pstack 原文使用 Cursor 名称。每个会话首次调用时读本页，按�
 
 | Cursor | 本机 |
 | --- | --- |
-| `generalPurpose`、`poteto-agent` | 获准委派时默认 fresh subagent。任务书首行明确读 `<pstack>/skills/poteto-mode/worker.md`，展开为绝对路径。 |
+| `generalPurpose`、`poteto-agent` | 获准委派时默认 fresh subagent。ARIS 或已有跨端/项目派单协议（如 `codex-orchestration`）的科研委派以该协议为单一契约，首行按其要求点名技能，不强挂含 PR 模板的 `worker.md`；非 ARIS 工程委派可附 `<pstack>/skills/poteto-mode/worker.md`（展开为绝对路径）并跳过其 PR 条款。 |
 | `readonly: true` | 任务书写明只读和范围。讨论、审查不改业务代码，不编译、不跑实验。 |
 | `readonly: false` | 明确允许写的文件、能跑的命令和禁止项。角色名称不授予权限。 |
-| `environment: local/cloud` | 先查项目隔离规则。Ex_TAMP 禁用 linked worktree，T3 用 `isolation: "shared"`，并行写入分开文件。 |
+| `environment: local/cloud` | 先查项目隔离规则。项目禁用 linked worktree 时 T3 用 `isolation: "shared"`，并行写入分开文件。 |
 | `cloud_base_branch` | 核对实际仓库、基线与已有改动。复用合适分支，建分支须用户明确同意。 |
-| `run_in_background` | 只按当前平台支持的方式运行和接收完成通知，遵守已有监控约定。 |
+| `run_in_background` | 只按当前平台支持的方式运行和接收完成通知，遵守已有监控约定。短后台收尾未完前不提前发终版大汇报；若已分条发送，末条须含完整结论与待决项。 |
 | `resume` | 默认交给新上下文。依赖活动进程或难以搬移的现场时续用原执行者。 |
-| `file_attachments` | 给最小一手依据的文件路径、定位和运行命令。 |
+| `file_attachments` | 给最小一手依据的文件路径、键名、定位和运行命令。派单与冷审禁止凭记忆手抄实验数字段，一律让下游读原件核实。 |
 
-沿用 `worker.md` 的验收要求。任务书写原问题、最新纠正和可核验结果，分开授权内可换的方法与必停红线。
+任务书写原问题、最新纠正、一手证据路径与可核验结果，分开授权内可换的方法与必停红线。
 子代理只加载任务书点名的材料，不自行转派。主控复用有效证据，核对分歧和缺项，不额外加门槛。
 
 ## Models
@@ -37,10 +37,10 @@ pstack 原文使用 Cursor 名称。每个会话首次调用时读本页，按�
 | Cursor 角色 | 本机角色 |
 | --- | --- |
 | 协调、质疑、白话汇报 | 从 `gemini-4-neon` 进入时由 Neon 协调和把关。从 Codex 进入无需中转。 |
-| 复杂实现、科研分析、实验、回归、长文 | 默认 `gpt-6.3-astra`，`max`，T3 服务档 `default`。耦合的设计、实施和验证由同一执行者完成。 |
+| 复杂实现、科研分析、实验、回归、长文 | 默认 `gpt-6.3-astra`，T3 服务档 `default`；推理强度由本机宪章、当前项目规则或任务复杂度决定。耦合的设计、实施和验证由同一执行者完成。 |
 | 备选执行 | `gpt-6.2-sol` 仅用于用户点名、明确要求加速或错峰分担低风险批跑。 |
 | `interrogate`、第二意见 | 在授权内优先 Neon + Astra 跨模型。用同一问题、原始证据和反例入口，独立判断。 |
-| 正式独立复核 | 按项目指定角色。全局默认用未参与实现的只读 Astra / `max`。同族如实披露。 |
+| 正式独立复核 | 按项目指定角色。全局默认用未参与实现的只读 Astra（推理强度按本机/项目规则）。同族如实披露。 |
 | 固定模型、预算或回退链 | 以用户选择和当前规则为准。委派时明示模型、角色、强度。不可用时说明影响，不静默换模型或服务。 |
 
 先自行验证。规定的独立审查照办，其他复核只针对仍会改变取舍的争议。
@@ -54,11 +54,18 @@ P0/P1 需同时给出威胁模型内可达路径、实质影响和最小修法�
 | Cursor | 本机与项目真相源 |
 | --- | --- |
 | 插件、上游链接 | `<pstack>/source.json` 标明版本与范围。读本地原件，未收录的步骤按下表处理。 |
-| `.cursor/skills/`、`~/.cursor/skills/` | 项目 `.agents/skills/`。个人主控在 `~/.codex/skills/z-mode/` 与 `~/.gemini/config/skills/z-mode/`。 |
+| `.cursor/skills/`、`~/.cursor/skills/` | 项目 `.agents/skills/`。个人主控与薄封装部署在 `~/.codex/skills/` 与 `~/.gemini/config/skills/`；修改通用底座须改 `zstack` 源码仓并用 `install.py` 同步，禁止只手改部署副本。 |
 | 常驻规则、模型规则 | `~/.codex/AGENTS.md` 或 `~/.gemini/GEMINI.md`，再核对项目 `AGENTS.md` 和适用的客户端补充。 |
 | `recall`、`why`、`session-pickup` | 先查项目 `research-wiki/`、`SPEC.md`、`RESEARCH_BRIEF.md`、计划和 Git。回到原始产物与当前现场核实。 |
-| 历史会话、决定日志 | 只用授权的当前上下文和项目记录。复用已有 tracker，不遍历私聊，不另建经验库。 |
+| `agent-transcripts/`、历史会话与决定日志 | 本机无 Cursor `agent-transcripts/`。仅在授权范围内使用当前上下文、交接记录明确引用的前序 T3 线程（经 `t3_thread_read` 溯源）、平台提供的当前会话 `transcript.jsonl` 及项目记录（`git log`、进度/实验记录、审计报告、`research-wiki/`）；绝不跨项目遍历无关私聊。 |
+| `create-skill`、`*-mode` | 本机无 `create-skill`，改用 `<pstack>/skills/poteto-mode/playbooks/authoring-a-skill.md` 配合 `<pstack>/skills/unslop/SKILL.md`；个人模式默认指双端 `z-mode`。 |
 | ARIS | 调用前读 `.aris/project-config.md` 与 `.agents/skills/<name>/SKILL.md`。科研协议、数据红线及验收优先。绝不改 ARIS 源码或 junction。 |
+
+## Handoff & Meta-Skills（reflect / correct / automate-me）
+
+- **接续会话溯源**：当前线程由上一条 T3 线程交接或压缩而来时，运行 `reflect` / `correct` / `automate-me` 先查交接记录引用的来源线程 ID（及用户指定的关联线程），用 `t3_thread_read` 补读真实纠正、报错与决策节点，再结合项目 `git log`、进度记录与审计报告提炼；无可用来源或工具受限时直说覆盖缺口。
+- **单一真源与分层落盘**：永不写 `.cursor/skills/`，不改 `<pstack>` 上游原件或 ARIS 源码/junction。项目专属改进留项目内（优先可执行校验脚本/测试，其次项目 `AGENTS.md` 或环境手册）；机器特有规则留本机宪章；跨项目通用底座改动回流 `zstack` 源码仓后通过 `install.py` 同步各端与各机，不单改部署副本。
+- **授权与提交门禁**：先出结构化提案并获批再改文件；跳过上游原件里的默认 `worktree`、`one commit each`、自动提交与开 PR。
 
 ## Cursor-only features
 
