@@ -58,7 +58,7 @@ SHORTCUT_OVERRIDES = {
     "arena": """
 ## 本机覆写（T3 Code / 科研多解竞技）
 1. **适用边界**：用于高杠杆、难逆转的开局定型（立题主线、算法/系统架构、论文故事线或章节大纲）及「思路/方向卡住」破局（先挑破旧前提再竞技）；**不用于**查 bug 根因、数据异常排障或已有明确路径的常规执行。
-2. **替代模型池与跨厂商裁判**：本机无 `~/.cursor/rules/pstack-models.mdc` 及 Cursor 专属模型名；默认从当前可用双端模型组队（如 `gemini-4-neon` + `gpt-6.3-astra`，需 3 路设计方向时加 1 路不同切口或 `gpt-6.2-sol`）。跨厂商只读裁判优先选与主控不同的另一家族，无法跨家族时如实披露同族。
+2. **统一模型池与裁判**：本机无 `~/.cursor/rules/pstack-models.mdc` 及 Cursor 专属模型名；所有并行候选与独立只读盲评裁判统一默认走 `codex / gpt-6.3-astra`（非用户显式点名不派发 `gemini-4-neon` 或 `gpt-6.2-sol` 子代理）。若当前会话由 Neon 主控，由主控本人在 Phase D/E 承担跨家族复核与嫁接；纯 Codex 入口无 Neon 主控时如实披露同族独立审查。
 3. **隔离目录与派发方式**：T3 下跨模型候选走 `delegate_task` 异步并行（同平台才用原生 subagent）；严禁建 linked git worktree 或硬写 `/tmp/`，改用 `isolation: "shared"` + 各自不重叠的独立草稿目录（如会话 scratch 或 `arena-<slug>/candidate-1..N/`），不改动业务代码与分支。
 """,
 }

@@ -68,6 +68,8 @@ class InstallTests(unittest.TestCase):
                     if name == "arena":
                         self.assertIn("delegate_task", text)
                         self.assertIn("linked git worktree", text)
+                        self.assertIn("codex / gpt-6.3-astra", text)
+                        self.assertIn("非用户显式点名不派发", text)
                     self.assertIn("disable-model-invocation: true\n---\n<!-- z-mode:shortcut -->", text)
                     self.assertIn("../z-mode/harness-t3.md", text)
                     self.assertIn(f"`{original.as_posix()}`", text)
