@@ -13,6 +13,21 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parent
 VENDOR = ROOT / "vendor/pstack"
 SKILL = ROOT / "skills/z-mode"
+SHORTCUT_MARKER = "<!-- z-mode:shortcut -->"
+SHORTCUTS = {
+    "reflect": "复盘本次对话，提炼可复用的经验",
+    "correct": "找出反复出现的错误并阻止复发",
+    "no-prose": "把可自动检查的文字规则改成代码或测试",
+    "sharpen": "在原范围内细化任务要求",
+    "reframe": "借用相关领域的术语重新表述问题",
+    "interrogate": "质疑方案并用实测核实问题",
+    "in-your-own-words": "用自己的话复述用户的目标和问题",
+    "ketchup": "用白话汇报进展和待决事项，不做修改",
+    "bro": "把上一条回答讲得更简单，保留关键事实、限制和不确定性",
+    "automate-me": "把个人工作习惯整理成技能",
+    "create-verification-skill": "为项目创建验证技能",
+    "maintain-verification-skill": "核查并更新项目的验证技能",
+}
 
 
 def encode(obj):
@@ -137,7 +152,24 @@ def clean_hooks(raw):
     return raw if config == json.loads(raw) else encode(config)
 
 
+def shortcut(name, target):
+    return f"""---
+name: {name}
+description: 仅在用户点名时，{SHORTCUTS[name]}。
+disable-model-invocation: true
+---
+{SHORTCUT_MARKER}
+
+先读 [平台映射](../z-mode/harness-t3.md)。
+再完整读取 `{target.as_posix()}/skills/{name}/SKILL.md`。
+相对引用从原件目录解析。提交、推送、委派与修改仍受当前授权和项目规则约束。
+""".encode()
+
+
 def install(home, originals, dry_run):
+    missing = {f"skills/{name}/SKILL.md" for name in SHORTCUTS} - originals.keys()
+    if missing:
+        raise ValueError(f"清单缺少手动技能原件 {sorted(missing)}")
     codex, gemini = home / ".codex", home / ".gemini"
     target = home / ".pstack"
     files = {target / name: data for name, data in originals.items()}
@@ -149,6 +181,14 @@ def install(home, originals, dry_run):
             source = (SKILL / name).read_bytes()
             files[skill / name] = source.replace(b"<PSTACK_DIR>", target.as_posix().encode())
         files[path] = rules(path, skill)
+        for name in SHORTCUTS:
+            entry = skills / name / "SKILL.md"
+            if entry.exists() and SHORTCUT_MARKER.encode() not in entry.read_bytes():
+                print("跳过同名外部技能", entry)
+                continue
+            files[entry] = shortcut(name, target)
+            if skills == codex / "skills":
+                files[entry.parent / "agents/openai.yaml"] = b"policy:\n  allow_implicit_invocation: false\n"
     hooks = codex / "hooks.json"
     if hooks.exists():
         files[hooks] = clean_hooks(hooks.read_bytes())

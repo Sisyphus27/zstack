@@ -27,9 +27,11 @@ class InstallTests(unittest.TestCase):
         return run.stdout if success else run.stderr
 
     def test_clean_install_matches_manifest_and_retires_v11(self):
-        self.assertIn("harness-t3.md", self.install("--dry-run"))
+        preview = self.install("--dry-run")
         self.assertFalse(self.home.exists())
         self.install()
+        planned = {line.removeprefix("写入 ") for line in preview.splitlines() if line.startswith("写入 ")}
+        self.assertEqual(planned, {str(p) for p in self.home.rglob("*") if p.is_file()})
         dest = self.home / ".pstack"
         self.assertEqual((dest / "source.json").read_bytes(), (VENDOR / "source.json").read_bytes())
         blobs = json.loads((dest / "source.json").read_bytes())["blobs"]
@@ -42,6 +44,41 @@ class InstallTests(unittest.TestCase):
         self.assertFalse((self.codex / "hooks.json").exists())
         for path in ("skills/zstack", "trigger.md", "zstack"):
             self.assertFalse((ROOT / path).exists(), path)
+
+    def test_manual_shortcuts_on_both_clients(self):
+        names = {"reflect", "correct", "no-prose", "sharpen", "reframe", "interrogate",
+                 "in-your-own-words", "ketchup", "bro", "automate-me",
+                 "create-verification-skill", "maintain-verification-skill"}
+        self.install()
+        for skills in (self.codex / "skills", self.gemini / "config/skills"):
+            self.assertEqual({p.name for p in skills.iterdir()}, names | {"z-mode"})
+            for name in sorted(names):
+                with self.subTest(client=skills, name=name):
+                    entry = skills / name / "SKILL.md"
+                    text = entry.read_text(encoding="utf-8")
+                    original = self.home / ".pstack/skills" / name / "SKILL.md"
+                    self.assertIn(f"name: {name}\ndescription: 仅在用户点名时，", text)
+                    self.assertIn("disable-model-invocation: true\n---\n<!-- z-mode:shortcut -->", text)
+                    self.assertIn("../z-mode/harness-t3.md", text)
+                    self.assertIn(f"`{original.as_posix()}`", text)
+                    self.assertNotIn("<PSTACK_DIR>", text)
+                    policy = entry.parent / "agents/openai.yaml"
+                    if skills == self.codex / "skills":
+                        self.assertEqual(policy.read_bytes(), b"policy:\n  allow_implicit_invocation: false\n")
+                    else:
+                        self.assertFalse(policy.exists())
+        self.assertIn("写入 0 个文件", self.install())
+
+    def test_external_skill_skips_only_that_client(self):
+        bro = self.codex / "skills/bro/SKILL.md"
+        bro.parent.mkdir(parents=True)
+        bro.write_bytes(b"external skill")
+        for output in (self.install("--dry-run"), self.install()):
+            self.assertIn(f"跳过同名外部技能 {bro}", output)
+        self.assertEqual(bro.read_bytes(), b"external skill")
+        self.assertFalse((bro.parent / "agents/openai.yaml").exists())
+        self.assertTrue((self.gemini / "config/skills/bro/SKILL.md").is_file())
+        self.assertIn("写入 0 个文件", self.install())
 
     def test_migration_preserves_rules_links_hooks_and_data(self):
         clients = [(self.codex / "skills", self.codex / "AGENTS.md"),
@@ -97,11 +134,27 @@ class InstallTests(unittest.TestCase):
         archived = self.codex / "zstack-v11-archive/local-cases.json"
         self.assertEqual(archived.read_bytes(), b'["previous"]')
 
-    def test_corrupt_blob_fails_before_writes(self):
+    def copy_checkout(self):
         repo = self.home.parent / "checkout"
         shutil.copytree(VENDOR, repo / "vendor/pstack")
         shutil.copy2(ROOT / "install.py", repo)
+        return repo
+
+    def test_corrupt_blob_fails_before_writes(self):
+        repo = self.copy_checkout()
         (repo / "vendor/pstack/skills/why/SKILL.md").write_bytes(b"changed")
         error = self.install(root=repo, success=False)
         self.assertIn("skills/why/SKILL.md", error)
+        self.assertFalse(self.home.exists())
+
+    def test_missing_shortcut_in_manifest_fails_before_writes(self):
+        repo = self.copy_checkout()
+        manifest = repo / "vendor/pstack/source.json"
+        pin = json.loads(manifest.read_bytes())
+        name = "skills/bro/SKILL.md"
+        del pin["blobs"][name]
+        (manifest.parent / name).unlink()
+        manifest.write_text(json.dumps(pin), encoding="utf-8")
+        error = self.install(root=repo, success=False)
+        self.assertIn(name, error)
         self.assertFalse(self.home.exists())

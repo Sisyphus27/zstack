@@ -17,6 +17,15 @@
 
 科研由项目协议主导。工程方法用于验证具体风险，探索时不强制测试先行或拆 PR。决定和经验沿用现有项目记录。
 
+## 可选的手动入口
+
+日常直接说目标即可，无需记名字。想指定方法时可以点名，例如在 Codex 输入 `$reflect` 复盘本次对话。
+
+- 高频用法包括 `reflect`、`correct`、`no-prose`、`sharpen`、`reframe`、`interrogate`、`in-your-own-words`。
+- 按需使用 `ketchup`、`bro`、`automate-me`、`create-verification-skill`、`maintain-verification-skill`。
+
+安装器在两端的 `z-mode` 旁生成 12 个薄入口，按需读取同一份 pstack 原件。遇到同名外部技能会提示并跳过。Codex 端设置 `allow_implicit_invocation: false`，默认技能清单新增 0 项。
+
 ## 安装或迁移
 
 在本仓库运行，使用 Python 3.9+ 标准库。Windows 可用 `py -3`，macOS 和 Linux 可用 `python3`。
