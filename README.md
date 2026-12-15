@@ -6,20 +6,23 @@
 - “接着做上次的预测实验，沿用已批准的开发日。” 先核对协议、已有结果和停止条件。
 - “只改这个标题。” 直接改。简单问答和单查进度也不启动复杂流程。
 
-## 四层分工
+## 运行边界
 
-| 层 | 职责 |
+| 部分 | 职责 |
 | --- | --- |
+| [Z Mode](skills/z-mode/SKILL.md) | 守住原目标与授权，按需选方法，核对成品，纠正复发的错误。 |
 | [pstack 原件](vendor/pstack/source.json) | 固定 [cursor/plugins](https://github.com/cursor/plugins/tree/main/pstack) 的通用流程、原则和专项技能，保留 [MIT 许可](vendor/pstack/LICENSE)。按需直接读取全文。 |
-| [平台适配](skills/z-mode/harness-t3.md) | 把 Cursor 的工具、委派、模型、路径和专属能力映射到本机。 |
-| [常驻主控](skills/z-mode/SKILL.md) | 根据用户意图选择流程、核实证据、回到原问题验收。 |
-| 项目本体 | 项目规则、`SPEC.md`、`research-wiki/`、当前计划和实测产物决定研究边界。ARIS 仍用 `.aris/project-config.md` 和 `.agents/skills/`。 |
+| 项目 | 提供本项目的约定、原始证据、决定与适用范围。 |
+| [平台适配](skills/z-mode/harness-t3.md) | 在当前客户端核对工具、权限和委派方式，换机时重新判断。 |
+| [可选的 ARIS 交接](skills/z-mode/aris.md) | 用户或项目选用时读官方技能。由官方流程组织内部步骤、评审和验收。 |
 
-科研由项目协议主导。工程方法用于验证具体风险，探索时不强制测试先行或拆 PR。决定和经验沿用现有项目记录。
+只安装本仓库就能使用 Z Mode。没有 ARIS 的电脑照常写作、查资料和做工程。装了 ARIS 也可以直接改错字。要求完整官方选题但缺独立评审时，保留已做的梳理和恢复点，明确选题仍待审。不会自动安装 ARIS 或修改项目配置。
+
+交付时分别看流程与实物。例如，论文的审计回执能说明检查范围，摘要和引言还要让读者读出科学发现。日常查数直接查来源和口径，性能测量才用性能清单。
 
 ## 可选的手动入口
 
-日常直接说目标即可。发现错误先纠正手头工作；同类错已有两次实证时，主控应主动给出防复发建议。也可以说“复盘这次工作”或在 Codex 输入 `$reflect`。长期修改按[同一流程](skills/z-mode/harness-t3.md#learning)先提案、获批后实施。
+日常直接说目标。发现错误先纠正手头工作，历史显示同类错误复发时，主控主动定位原因。也可以说“复盘这次工作”或在 Codex 输入 `$reflect`。按[学习流程](skills/z-mode/harness-t3.md#learning)复用项目已有记录，通用规则获批后才更新。学习依靠当前会话与获准读取的记录，没有后台进程或跨项目经验同步。
 
 - 高频用法包括 `reflect`、`correct`、`no-prose`、`sharpen`、`reframe`、`interrogate`、`in-your-own-words`。
 - 按需使用 `ketchup`、`bro`、`automate-me`、`arena`、`create-verification-skill`、`maintain-verification-skill`。

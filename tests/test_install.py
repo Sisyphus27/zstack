@@ -129,11 +129,14 @@ class InstallTests(unittest.TestCase):
         for skills, path in clients:
             self.assertFalse((skills / "zstack").exists())
             skill = skills / "z-mode"
-            for name in ("SKILL.md", "harness-t3.md"):
+            for name in ("SKILL.md", "harness-t3.md", "aris.md"):
                 text = (skill / name).read_text(encoding="utf-8")
                 self.assertNotIn("<PSTACK_DIR>", text)
                 self.assertNotIn("Ex_TAMP", text)
-                self.assertIn((self.home / ".pstack").as_posix(), text)
+                if name != "aris.md":
+                    self.assertIn((self.home / ".pstack").as_posix(), text)
+                for link in re.findall(r"\]\(([\w.-]+\.md)(?:#[\w-]+)?\)", text):
+                    self.assertTrue((skill / link).is_file(), link)
             rules = path.read_text(encoding="utf-8")
             self.assertEqual(rules.count((skill / "SKILL.md").as_posix()), 1)
             self.assertIn("T3 聊天禁原生 LaTeX", rules)
@@ -155,7 +158,7 @@ class InstallTests(unittest.TestCase):
         self.install()
         expected = {}
         for skills in (self.codex / "skills", self.gemini / "config/skills"):
-            for name in ("SKILL.md", "harness-t3.md"):
+            for name in ("SKILL.md", "harness-t3.md", "aris.md"):
                 path = skills / "z-mode" / name
                 source = (ROOT / "skills/z-mode" / name).read_bytes()
                 expected[path] = source.replace(b"<PSTACK_DIR>", (self.home / ".pstack").as_posix().encode())
