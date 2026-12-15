@@ -137,7 +137,7 @@ def upstream(pin, accept, dry_run):
 def rules(path, skill):
     text = path.read_bytes().decode() if path.exists() else ""
     link = (skill / "SKILL.md").as_posix()
-    line = (f"- **z-mode。** 主控在复杂任务、接续或纠偏时读取并遵循 [z-mode](<{link}>)。"
+    line = (f"- **z-mode。** 主控在复杂任务、接续、纠偏或用户质疑方向时读取并遵循 [z-mode](<{link}>)。"
             "T3 聊天禁原生 LaTeX（改用 Unicode 算式或代码块），不用内部代码代号作主语。"
             "简单问答、单查进度和明确小改直接处理。被委派者仅按任务书点名加载。")
     marker = re.compile(r"(?m)^- \*\*(?:ZStack|z-mode)。\*\*[^\r\n]*")
