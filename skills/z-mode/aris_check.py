@@ -1,0 +1,242 @@
+"""Read local ARIS evidence. No model calls, project writes or workflow state."""
+import argparse
+import ast
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def helper(project, name):
+    path = project / ".aris/tools" / name
+    manifest = project / ".aris/installed-skills-codex.txt"
+    if not path.is_file() and manifest.is_file():
+        for line in manifest.read_text(encoding="utf-8-sig").splitlines():
+            key, _, value = line.partition("\t")
+            if key == "repo_root":
+                return Path(value) / "tools" / name
+    return path
+
+
+def verifier(project, paper=None):
+    """Use the stock submission verifier with this interpreter, also under Git Bash."""
+    script = helper(project, "verify_paper_audits.sh")
+    bash = "bash"
+    if os.name == "nt" and shutil.which("git"):
+        git_bash = Path(shutil.which("git")).parents[1] / "bin/bash.exe"
+        if git_bash.is_file():
+            bash = str(git_bash)
+    shim = 'python3() { "$ARIS_PY" -B "$@"; }; export -f python3; '
+    env = dict(os.environ, ARIS_PY=Path(sys.executable).as_posix(), PYTHONUTF8="1")
+    if paper is None:
+        command = shim + 'bash -n "$1" && bash -c \'python3 -c "import json, hashlib"\''
+        subprocess.run([bash, "-c", command, "aris", script.as_posix()], env=env, check=True)
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "report.json"
+        result = subprocess.run([bash, "-c", shim + 'bash "$@"', "aris", script.as_posix(),
+                                 paper.as_posix(), "--assurance", "submission", "--json-out",
+                                 out.as_posix()], env=env, capture_output=True)
+        if not out.is_file():
+            raise ValueError(result.stderr.decode(errors="replace").strip() or "No verifier report")
+        return dict(read(out), verifier_exit=result.returncode)
+
+
+def preflight(args):
+    project = Path.cwd()
+    skills = set(args.skills)
+    missing = []
+    options = {}
+    if args.submission:
+        skills.add("paper-writing")
+        options["assurance"] = "submission"
+        if "research-pipeline" in skills:
+            options["AUTO_WRITE"] = True
+        if args.venue:
+            options["VENUE"] = args.venue
+        else:
+            missing.append("Confirm VENUE for submission")
+        script = helper(project, "verify_paper_audits.sh")
+        if script.is_file():
+            names = re.findall(r'^\s*"[^"|]+\.json\|([\w-]+)"', script.read_text(encoding="utf-8"), re.M)
+            if not names:
+                missing.append("Check MANDATORY_AUDITS in " + str(script))
+            skills.update(names)
+            try:
+                verifier(project)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                missing.append(f"Bash / python3: {exc}")
+        else:
+            missing.append(str(script))
+    if "idea-discovery" in skills:
+        if not helper(project, "run_state.py").is_file():
+            missing.append("run_state.py")
+        gate = helper(project, "idea_discovery_gate.py")
+        # Read the official phase list without importing the project or running a gate.
+        phases = ()
+        if gate.is_file():
+            for node in ast.parse(gate.read_bytes()).body:
+                if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "REQUIRED_PHASES":
+                    phases = ast.literal_eval(node.value)
+        if not phases:
+            missing.append(f"Check REQUIRED_PHASES in {gate}")
+        skills.update(phases)
+
+    disabled = set()
+    config = Path(os.getenv("CODEX_HOME", Path.home() / ".codex")) / "config.toml"
+    if args.host == "codex" and config.is_file():
+        try:
+            import tomllib
+        except ImportError:
+            missing.append("Check skills.config with Python 3.11+ or inspect " + str(config))
+        else:
+            entries = tomllib.loads(config.read_text(encoding="utf-8-sig")).get("skills", {}).get("config", [])
+            disabled = {Path(e["path"]).expanduser().resolve() for e in entries
+                        if e.get("path") and e.get("enabled") is False}
+    for name in sorted(skills):
+        skill = project / ".agents/skills" / name / "SKILL.md"
+        if not skill.is_file():
+            missing.append(str(skill))
+        elif skill.resolve() in disabled:
+            missing.append(f"{name} disabled in {config}")
+
+    router = helper(project, "reviewer_route.py")
+    route = None
+    if router.is_file():
+        cmd = [sys.executable, "-B", router, "--project", project, "--host", args.host]
+        for key in ("reviewer", "model", "effort", "tier"):
+            if getattr(args, key):
+                cmd.extend(["--" + key, getattr(args, key)])
+        route = json.loads(subprocess.check_output(cmd))
+        tools = ["fresh_tool"]
+        if args.continue_review or "auto-review-loop" in skills:
+            tools.append("continuation_tool")
+        allowed = set(args.allow)
+        if route.get("transport") == "native" and "followup_task" in allowed:
+            allowed.add("send_input")  # T3's native continuation of the same Codex agent
+        for key in tools:
+            if route.get(key) not in allowed:
+                missing.append(route.get(key) or key)
+    else:
+        missing.append(str(router))
+    same_family = route and route.get("host") == route.get("backend") == "codex"
+    return dict(skills=sorted(skills), route=route, missing=missing, required_options=options,
+                review_limit="provisional" if same_family else "check actual reviewer evidence")
+
+
+def read(path):
+    data = json.loads(path.read_bytes())
+    if not isinstance(data, dict) or not data:
+        raise ValueError(f"Expected a receipt object in {path}")
+    return data
+
+
+def receipt(path, verify=False):
+    row = {"source": str(path)}
+    if path.is_dir():
+        stage = path / ".aris/assurance.txt"
+        row["requested"] = stage.read_text(encoding="utf-8-sig").strip() if stage.exists() else None
+        row["evidence"] = [s for s in ("PAPER_PLAN.md", "PAPER_ACCEPTANCE_CONTRACT.md",
+                           "checkpoint", "PAPER_IMPROVEMENT_STATE.json", "main.pdf") if (path / s).exists()]
+        traces = path / ".aris/traces"
+        if traces.is_dir():
+            row["traces"] = str(traces)
+            summary = Path(".aris/meta/usage-summary.json")
+            if summary.is_file():
+                roots = read(summary).get("coverage", {}).get("trace_roots")
+                if roots is not None:
+                    row["root_in_summary"] = any(Path(p).resolve() == traces.resolve() for p in roots)
+        report = path / ".aris/audit-verifier-report.json"
+        if verify:
+            data = verifier(Path.cwd(), path.resolve())
+        elif not report.is_file():
+            return dict(row, attention=["No final report here. Check stage and any author pause."])
+        else:
+            data = read(report)
+            row["source"] = str(report)
+    elif verify:
+        raise ValueError("--verify needs a paper directory")
+    else:
+        data = read(path)
+    notes = []
+    if "audits" in data:
+        row.update(data)
+        if data.get("assurance") != "submission" or data.get("overall_assurance") != "accepted":
+            notes.append("No accepted submission assurance")
+        elif not verify:
+            notes.append("Saved report only. Use --verify on the current manuscript before delivery.")
+        if (data.get("submission_blocking") is not False or data.get("verifier_exit")
+                or data.get("any_problem") or not data["audits"]):
+            notes.append("Check verifier")
+        for audit in data["audits"]:
+            if (audit.get("stale") is not False or audit.get("status") != "OK"
+                    or audit.get("verdict") not in ("PASS", "NOT_APPLICABLE")):
+                notes.append(audit.get("audit", "audit"))
+    elif "phases" in data:
+        row.update(run_id=data.get("run_id"), phases=data["phases"], gates=data.get("gates"))
+        notes.append("State for resuming only. Check original verdicts.")
+    else:
+        fields = ("purpose status review_completed review_scope_complete review_positive verdict "
+                  "claim_supported integrity_status review_independence acceptance_status "
+                  "reported_reviewer_model reviewer_model_source independence_verified what_results_support "
+                  "what_results_dont_support missing_evidence routing_action")
+        row.update({k: data[k] for k in fields.split() if k in data})
+        if (data.get("status") not in ("ok", "success", "completed", "fallback_used")
+                or data.get("review_completed") is not True or data.get("review_scope_complete") is not True):
+            notes.append("Incomplete or unconfirmed review")
+        if data.get("review_positive") is not True:
+            notes.append("No positive review")
+        elif str(data.get("verdict", "")).strip().lower() not in ("pass", "yes", "ready", "accepted", "proceed", "keep"):
+            notes.append("Read the qualified or workflow-specific verdict")
+        claim = "claim_supported" in data or data.get("purpose") == "claim-review"
+        if claim and data.get("claim_supported") not in ("yes", True):
+            notes.append("Claim not established")
+        if "integrity_status" in data and str(data["integrity_status"]).lower() != "pass":
+            notes.append("Check integrity audit")
+        if data.get("acceptance_status") != "accepted" or data.get("review_independence") != "cross-family":
+            notes.append("Acceptance unconfirmed or provisional")
+        elif (data.get("independence_verified") is not True
+              or data.get("reviewer_model_source") not in ("backend-reported", "host-session-event")
+              or data.get("reported_reviewer_model") in (None, "", "unknown")):
+            notes.append("Independent identity unverified. Preserve the recorded verdict.")
+    if row.get("root_in_summary") is False:
+        notes.append("Output traces absent from project summary")
+    return dict(row, attention=notes)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    start = commands.add_parser("preflight", help="Check a review-bearing stage from the project root")
+    start.add_argument("skills", nargs="+")
+    start.add_argument("--allow", nargs="+", default=[], help="Actual available and authorized tools")
+    start.add_argument("--continue-review", action="store_true")
+    start.add_argument("--host", default="codex")
+    for name in ("reviewer", "model", "effort", "tier", "venue"):
+        start.add_argument("--" + name)
+    start.add_argument("--submission", action="store_true")
+    check = commands.add_parser("receipt", help="Inspect saved evidence, not the whole research conclusion")
+    check.add_argument("paths", type=Path, nargs="+")
+    check.add_argument("--verify", action="store_true", help="Rerun stock submission verifier to temporary JSON")
+    args = parser.parse_args()
+    if args.command == "preflight":
+        result = preflight(args)
+        attention = bool(result["missing"])
+    else:
+        result = [receipt(p, args.verify) for p in args.paths]
+        attention = any(r["attention"] for r in result)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return int(attention)
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, SyntaxError, subprocess.CalledProcessError) as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(2)

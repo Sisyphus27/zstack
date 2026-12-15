@@ -204,9 +204,10 @@ def install(home, originals, dry_run):
                (gemini / "config/skills", gemini / "GEMINI.md")]
     for skills, path in clients:
         skill = skills / "z-mode"
-        for name in ("SKILL.md", "harness-t3.md", "aris.md"):
+        for name in ("SKILL.md", "harness-t3.md", "aris.md", "aris_check.py"):
             source = (SKILL / name).read_bytes()
-            files[skill / name] = source.replace(b"<PSTACK_DIR>", target.as_posix().encode())
+            files[skill / name] = (source.replace(b"<PSTACK_DIR>", target.as_posix().encode())
+                                   .replace(b"<ZMODE_DIR>", skill.as_posix().encode()))
         files[path] = rules(path, skill)
         for name in SHORTCUTS:
             entry = skills / name / "SKILL.md"
