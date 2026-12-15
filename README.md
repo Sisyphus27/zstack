@@ -19,7 +19,7 @@
 
 ## 可选的手动入口
 
-日常直接说目标即可，无需记名字。想指定方法时可以点名，例如在 Codex 输入 `$reflect` 复盘本次对话。
+日常直接说目标即可。发现错误先纠正手头工作；同类错已有两次实证时，主控应主动给出防复发建议。也可以说“复盘这次工作”或在 Codex 输入 `$reflect`。长期修改按[同一流程](skills/z-mode/harness-t3.md#learning)先提案、获批后实施。
 
 - 高频用法包括 `reflect`、`correct`、`no-prose`、`sharpen`、`reframe`、`interrogate`、`in-your-own-words`。
 - 按需使用 `ketchup`、`bro`、`automate-me`、`arena`、`create-verification-skill`、`maintain-verification-skill`。
@@ -44,7 +44,7 @@ python install.py
 
 迁移时移除双端旧技能 `skills/zstack/`，也识别 V11 新装时放在 `~/.agents/skills/zstack/` 的入口。只清理 Codex `hooks.json` 中带 `--zstack-v7` 的处理器。旧数据 `~/.codex/zstack/` 整体移至同级 `zstack-v11-archive/`，不覆盖已有归档。安装后开新会话加载规则。
 
-用 `python install.py --home <临时目录>` 试装。运行 `python -B -m unittest discover -s tests -v` 验证迁移，测试只用临时目录。
+用 `python install.py --home <临时目录>` 试装。运行 `python -B -m unittest discover -s tests -v` 验证安装、迁移与修复，测试只用临时目录。改过工作流时，另按[实际任务验收](tests/behavior.md)检查自然请求下的行动和交付。
 
 ## 跨设备同步与更新上游
 

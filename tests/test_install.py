@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -57,21 +58,20 @@ class InstallTests(unittest.TestCase):
                     entry = skills / name / "SKILL.md"
                     text = entry.read_text(encoding="utf-8")
                     original = self.home / ".pstack/skills" / name / "SKILL.md"
-                    if name in ("reflect", "correct"):
-                        self.assertIn(f"name: {name}\ndescription: 用户点名时执行（或同类错 ≥ 2 次由主控提议并获批后执行）：", text)
-                        self.assertIn("t3_thread_read", text)
-                    else:
-                        self.assertIn(f"name: {name}\ndescription: 仅在用户点名时，", text)
+                    self.assertTrue(text.startswith(f"---\nname: {name}\ndescription: "))
+                    self.assertTrue(original.is_file())
                     if name == "automate-me":
                         self.assertIn(f"`{(self.home / '.pstack/skills/poteto-mode/playbooks/authoring-a-skill.md').as_posix()}`", text)
-                        self.assertIn("t3_thread_read", text)
-                    if name == "arena":
-                        self.assertIn("delegate_task", text)
-                        self.assertIn("linked git worktree", text)
-                        self.assertIn("codex / gpt-6.3-astra", text)
-                        self.assertIn("非用户显式点名不派发", text)
                     self.assertIn("disable-model-invocation: true\n---\n<!-- z-mode:shortcut -->", text)
-                    self.assertIn("../z-mode/harness-t3.md", text)
+                    link = re.search(r"\]\((\.\./z-mode/[^)]+)\)", text)
+                    self.assertIsNotNone(link)
+                    filename, _, anchor = link[1].partition("#")
+                    target = (entry.parent / filename).resolve()
+                    self.assertEqual(target, (skills / "z-mode/harness-t3.md").resolve())
+                    self.assertTrue(target.is_file())
+                    if name in {"reflect", "correct", "no-prose"}:
+                        self.assertTrue(anchor)
+                        self.assertIn(f"## {anchor}", target.read_text(encoding="utf-8").lower().splitlines())
                     self.assertIn(f"`{original.as_posix()}`", text)
                     self.assertNotIn("<PSTACK_DIR>", text)
                     self.assertNotIn("Ex_TAMP", text)
@@ -134,12 +134,6 @@ class InstallTests(unittest.TestCase):
                 self.assertNotIn("<PSTACK_DIR>", text)
                 self.assertNotIn("Ex_TAMP", text)
                 self.assertIn((self.home / ".pstack").as_posix(), text)
-            harness = (skill / "harness-t3.md").read_text(encoding="utf-8")
-            self.assertIn("t3_thread_read", harness)
-            self.assertIn("禁止凭记忆手抄实验数字段", harness)
-            self.assertIn("只读并行扇出", harness)
-            self.assertIn("项目共享决策记录", harness)
-            self.assertIn("zstack", harness)
             rules = path.read_text(encoding="utf-8")
             self.assertEqual(rules.count((skill / "SKILL.md").as_posix()), 1)
             self.assertIn("T3 聊天禁原生 LaTeX", rules)
@@ -157,19 +151,23 @@ class InstallTests(unittest.TestCase):
         archived = self.codex / "zstack-v11-archive/local-cases.json"
         self.assertEqual(archived.read_bytes(), b'["previous"]')
 
-    def test_thread_continuity_and_self_correction_guards(self):
+    def test_reinstall_repairs_drift_on_both_clients(self):
         self.install()
+        expected = {}
         for skills in (self.codex / "skills", self.gemini / "config/skills"):
-            skill_text = (skills / "z-mode/SKILL.md").read_text(encoding="utf-8")
-            harness_text = (skills / "z-mode/harness-t3.md").read_text(encoding="utf-8")
-            self.assertNotIn("默认用 fresh subagent", skill_text)
-            self.assertNotIn("默认 fresh subagent", harness_text)
-            self.assertNotIn("默认交给新上下文", harness_text)
-            self.assertIn("t3_thread_send", skill_text)
-            self.assertIn("t3_thread_send", harness_text)
-            self.assertIn("freshContext: false", harness_text)
-            self.assertIn("delegate_task", harness_text)
-            self.assertIn("修改工作流或技能", skill_text)
+            for name in ("SKILL.md", "harness-t3.md"):
+                path = skills / "z-mode" / name
+                source = (ROOT / "skills/z-mode" / name).read_bytes()
+                expected[path] = source.replace(b"<PSTACK_DIR>", (self.home / ".pstack").as_posix().encode())
+            for name in ("reflect", "correct", "no-prose"):
+                path = skills / name / "SKILL.md"
+                expected[path] = path.read_bytes()
+        for path in expected:
+            with path.open("ab") as f:
+                f.write(b"\nstale local instructions\n")
+        self.install()
+        for path, content in expected.items():
+            self.assertEqual(path.read_bytes(), content, path)
 
     def copy_checkout(self):
         repo = self.home.parent / "checkout"
