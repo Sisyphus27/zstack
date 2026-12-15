@@ -54,8 +54,6 @@ def preflight(args):
     if args.submission:
         skills.add("paper-writing")
         options["assurance"] = "submission"
-        if "research-pipeline" in skills:
-            options["AUTO_WRITE"] = True
         if args.venue:
             options["VENUE"] = args.venue
         else:
@@ -123,8 +121,11 @@ def preflight(args):
                 missing.append(route.get(key) or key)
     else:
         missing.append(str(router))
-    same_family = route and route.get("host") == route.get("backend") == "codex"
+    same_family = route and (route.get("host") in {"codex", "claude-code"}
+                             and route.get("host") == route.get("backend"))
     return dict(skills=sorted(skills), route=route, missing=missing, required_options=options,
+                checked_layout=".agents/skills", checked_host=args.host,
+                declared_tools=sorted(set(args.allow)),
                 review_limit="provisional" if same_family else "check actual reviewer evidence")
 
 
@@ -133,6 +134,17 @@ def read(path):
     if not isinstance(data, dict) or not data:
         raise ValueError(f"Expected a receipt object in {path}")
     return data
+
+
+def response_path(path, data):
+    if not path.name.endswith(".meta.json"):
+        return None
+    declared = data.get("response_file")
+    if isinstance(declared, str) and declared:
+        candidate = path.parent / declared
+    else:
+        candidate = path.with_name(path.name.removesuffix(".meta.json") + ".response.md")
+    return str(candidate) if candidate.is_file() and candidate.stat().st_size else None
 
 
 def receipt(path, verify=False):
@@ -177,14 +189,21 @@ def receipt(path, verify=False):
                     or audit.get("verdict") not in ("PASS", "NOT_APPLICABLE")):
                 notes.append(audit.get("audit", "audit"))
     elif "phases" in data:
-        row.update(run_id=data.get("run_id"), phases=data["phases"], gates=data.get("gates"))
+        row.update(run_id=data.get("run_id"), phases=data["phases"], gates=data.get("gates"),
+                   policy=data.get("policy"), executor_model=data.get("executor_model"))
         notes.append("State for resuming only. Check original verdicts.")
     else:
         fields = ("purpose status review_completed review_scope_complete review_positive verdict "
                   "claim_supported integrity_status review_independence acceptance_status "
                   "reported_reviewer_model reviewer_model_source independence_verified what_results_support "
-                  "what_results_dont_support missing_evidence routing_action")
+                  "what_results_dont_support missing_evidence routing_action "
+                  "confidence diagnostic_supported audit audit_scope additional_diagnostics "
+                  "suggested_claim_revision next_experiments_needed pending_external_review "
+                  "contribution comparability timestamp parsed_verdict")
         row.update({k: data[k] for k in fields.split() if k in data})
+        row["response_path"] = response_path(path, data)
+        if data.get("pending_external_review") is True:
+            notes.append("External review pending")
         if (data.get("status") not in ("ok", "success", "completed", "fallback_used")
                 or data.get("review_completed") is not True or data.get("review_scope_complete") is not True):
             notes.append("Incomplete or unconfirmed review")
@@ -195,6 +214,8 @@ def receipt(path, verify=False):
         claim = "claim_supported" in data or data.get("purpose") == "claim-review"
         if claim and data.get("claim_supported") not in ("yes", True):
             notes.append("Claim not established")
+        if claim and data.get("confidence") == "low":
+            notes.append("Low confidence in claim review")
         if "integrity_status" in data and str(data["integrity_status"]).lower() != "pass":
             notes.append("Check integrity audit")
         if data.get("acceptance_status") != "accepted" or data.get("review_independence") != "cross-family":
@@ -213,7 +234,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("preflight", help="Check a review-bearing stage from the project root")
     start.add_argument("skills", nargs="+")
-    start.add_argument("--allow", nargs="+", default=[], help="Actual available and authorized tools")
+    start.add_argument("--allow", nargs="+", default=[], help="Tools declared available and authorized by caller")
     start.add_argument("--continue-review", action="store_true")
     start.add_argument("--host", default="codex")
     for name in ("reviewer", "model", "effort", "tier", "venue"):

@@ -60,8 +60,6 @@ class InstallTests(unittest.TestCase):
                     original = self.home / ".pstack/skills" / name / "SKILL.md"
                     self.assertTrue(text.startswith(f"---\nname: {name}\ndescription: "))
                     self.assertTrue(original.is_file())
-                    if name == "automate-me":
-                        self.assertIn(f"`{(self.home / '.pstack/skills/poteto-mode/playbooks/authoring-a-skill.md').as_posix()}`", text)
                     self.assertIn("disable-model-invocation: true\n---\n<!-- z-mode:shortcut -->", text)
                     link = re.search(r"\]\((\.\./z-mode/[^)]+)\)", text)
                     self.assertIsNotNone(link)
@@ -69,9 +67,18 @@ class InstallTests(unittest.TestCase):
                     target = (entry.parent / filename).resolve()
                     self.assertEqual(target, (skills / "z-mode/harness-t3.md").resolve())
                     self.assertTrue(target.is_file())
-                    if name in {"reflect", "correct", "no-prose"}:
-                        self.assertTrue(anchor)
-                        self.assertIn(f"## {anchor}", target.read_text(encoding="utf-8").lower().splitlines())
+                    expected = {"reflect": "learning", "correct": "learning", "no-prose": "learning",
+                                "arena": "arena", "automate-me": "automate-me"}.get(name)
+                    if expected:
+                        self.assertEqual(anchor, expected)
+                        rules = target.read_text(encoding="utf-8")
+                        self.assertIn(f"## {anchor}", rules.lower().splitlines())
+                        entrypoint = (skills / "z-mode/SKILL.md").read_text(encoding="utf-8")
+                        self.assertIn(f"(harness-t3.md#{anchor})", entrypoint)
+                        if name == "automate-me":
+                            guide = self.home / ".pstack/skills/poteto-mode/playbooks/authoring-a-skill.md"
+                            self.assertIn(guide.as_posix(), rules)
+                            self.assertTrue(guide.is_file())
                     self.assertIn(f"`{original.as_posix()}`", text)
                     self.assertNotIn("<PSTACK_DIR>", text)
                     self.assertNotIn("Ex_TAMP", text)
@@ -179,6 +186,15 @@ class InstallTests(unittest.TestCase):
         shutil.copytree(VENDOR, repo / "vendor/pstack")
         shutil.copy2(ROOT / "install.py", repo)
         return repo
+
+    def test_missing_shared_section_stops_before_writing(self):
+        repo = self.copy_checkout()
+        shutil.copytree(ROOT / "skills", repo / "skills")
+        guide = repo / "skills/z-mode/harness-t3.md"
+        text = guide.read_text(encoding="utf-8")
+        guide.write_text(text.replace("## Arena", "## Other"), encoding="utf-8")
+        self.assertIn("#arena", self.install(root=repo, success=False))
+        self.assertFalse(self.home.exists())
 
     def test_corrupt_blob_fails_before_writes(self):
         repo = self.copy_checkout()

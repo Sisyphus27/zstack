@@ -31,21 +31,9 @@ SHORTCUTS = {
 }
 
 
-LEARNING = {"reflect", "correct", "no-prose"}
-
-SHORTCUT_OVERRIDES = {
-    "automate-me": """
-## 本机覆写（T3 Code / 双端 z-mode）
-1. **默认目标**：本机个人模式默认指向 `z-mode`（源码在 `zstack` 仓库，部署在双端技能目录），不查找或写入 `.cursor/skills/*-mode/`；重复运行优先增量修订。
-2. **替代 `agent-transcripts/`**：仅在授权范围内结合当前线程、交接链路或用户点名的近期 T3 线程（`t3_thread_read`）与既有记录，仅沉淀真实出现至少 2 次的习惯，不跨项目遍历无关私聊。
-3. **替代 `create-skill` 与发布流**：本机无 `create-skill`，改读 `<PSTACK_DIR>/skills/poteto-mode/playbooks/authoring-a-skill.md` 并配合 `<PSTACK_DIR>/skills/unslop/SKILL.md` 精简；草案获批后优先回流 `zstack` 并用 `install.py` 同步，跳过上游 `worktree`、自动提交与开 PR。
-""",
-    "arena": """
-## 本机覆写（T3 Code / 科研多解竞技）
-1. **适用边界**：用于高杠杆、难逆转的开局定型（立题主线、算法/系统架构、论文故事线或章节大纲）及「思路/方向卡住」破局（先挑破旧前提再竞技）；**不用于**查 bug 根因、数据异常排障或已有明确路径的常规执行。
-2. **统一模型池与裁判**：本机无 `~/.cursor/rules/pstack-models.mdc` 及 Cursor 专属模型名；所有并行候选与独立只读盲评裁判统一默认走 `codex / gpt-6.3-astra`（非用户显式点名不派发 `gemini-4-neon` 或 `gpt-6.2-sol` 子代理）。若当前会话由 Neon 主控，由主控本人在 Phase D/E 承担跨家族复核与嫁接；纯 Codex 入口无 Neon 主控时如实披露同族独立审查。
-3. **隔离目录与派发方式**：T3 下跨模型候选走 `delegate_task` 异步并行（同平台才用原生 subagent）；严禁建 linked git worktree 或硬写 `/tmp/`，改用 `isolation: "shared"` + 各自不重叠的独立草稿目录（如会话 scratch 或 `arena-<slug>/candidate-1..N/`），不改动业务代码与分支。
-""",
+SHORTCUT_ANCHORS = {
+    "reflect": "learning", "correct": "learning", "no-prose": "learning",
+    "arena": "arena", "automate-me": "automate-me",
 }
 
 
@@ -137,9 +125,9 @@ def upstream(pin, accept, dry_run):
 def rules(path, skill):
     text = path.read_bytes().decode() if path.exists() else ""
     link = (skill / "SKILL.md").as_posix()
-    line = (f"- **z-mode。** 主控在复杂任务、接续、纠偏或用户质疑方向时读取并遵循 [z-mode](<{link}>)。"
+    line = (f"- **z-mode。** 主控处理复杂任务、接续、纠偏、方向质疑或判断能否交付时读取并遵循 [z-mode](<{link}>)。"
             "T3 聊天禁原生 LaTeX（改用 Unicode 算式或代码块），不用内部代码代号作主语。"
-            "简单问答、单查进度和明确小改直接处理。被委派者仅按任务书点名加载。")
+            "单查数值、普通进度和明确小改直接处理。被委派者仅按任务书点名加载。")
     marker = re.compile(r"(?m)^- \*\*(?:ZStack|z-mode)。\*\*[^\r\n]*")
     if marker.search(text):
         return marker.sub(lambda _: line, text, count=1).encode()
@@ -177,9 +165,9 @@ def clean_hooks(raw):
 
 
 def shortcut(name, target):
-    section = "#learning" if name in LEARNING else ""
-    desc = SHORTCUTS[name] if section else f"仅在用户点名时，{SHORTCUTS[name]}"
-    override = SHORTCUT_OVERRIDES.get(name, "").replace("<PSTACK_DIR>", target.as_posix())
+    anchor = SHORTCUT_ANCHORS.get(name)
+    section = f"#{anchor}" if anchor else ""
+    desc = SHORTCUTS[name] if anchor == "learning" else f"仅在用户点名时，{SHORTCUTS[name]}"
     return f"""---
 name: {name}
 description: {desc}。
@@ -190,13 +178,17 @@ disable-model-invocation: true
 先读 [平台映射](../z-mode/harness-t3.md{section})。
 再完整读取 `{target.as_posix()}/skills/{name}/SKILL.md`。
 相对引用从原件目录解析。提交、推送、委派与修改仍受当前授权和项目规则约束。
-{override}""".encode()
+""".encode()
 
 
 def install(home, originals, dry_run):
     missing = {f"skills/{name}/SKILL.md" for name in SHORTCUTS} - originals.keys()
     if missing:
         raise ValueError(f"清单缺少手动技能原件 {sorted(missing)}")
+    headings = (SKILL / "harness-t3.md").read_text(encoding="utf-8").lower().splitlines()
+    for anchor in set(SHORTCUT_ANCHORS.values()):
+        if f"## {anchor}" not in headings:
+            raise ValueError(f"缺少入口 harness-t3.md#{anchor}")
     codex, gemini = home / ".codex", home / ".gemini"
     target = home / ".pstack"
     files = {target / name: data for name, data in originals.items()}

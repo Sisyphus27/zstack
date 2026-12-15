@@ -41,16 +41,52 @@ class HandoffTests(unittest.TestCase):
                     reviewer_model_source="host-session-event", independence_verified=True)
         call.write_text(json.dumps(data))
         self.assertIn("Claim not established", self.invoke("receipt", call)[0]["attention"])
-        data.update(claim_supported="yes")
+        data.update(claim_supported="yes", audit_scope="development data", confidence="high")
         call.write_text(json.dumps(data))
-        self.invoke("receipt", call, code=0)
-        for changed in (dict(independence_verified="unverified"), dict(reviewer_model_source="requested"),
+        self.assertEqual(self.invoke("receipt", call, code=0)[0]["audit_scope"], "development data")
+        for changed in (dict(confidence="low"), dict(pending_external_review=True),
+                        dict(independence_verified="unverified"), dict(reviewer_model_source="requested"),
                         dict(verdict="PASS_WITH_CAVEATS"), dict(review_independence="deterministic")):
             call.write_text(json.dumps({**data, **changed}))
             self.invoke("receipt", call)
         data.update(review_completed=False, status="error", verdict="PASS (file only)")
         call.write_text(json.dumps(data))
         self.invoke("receipt", call)
+
+    def test_review_scope_and_source(self):
+        doc = self.project / "001.response.md"
+        doc.write_text("Review of development results only.")
+        call = self.project / "001.meta.json"
+        call.write_text(json.dumps(dict(
+            status="ok", purpose="claim-review", claim_supported="no",
+            diagnostic_supported="partial", integrity_status="pass",
+            confidence="high", audit_scope="previous development scores only",
+            additional_diagnostics="local only")))
+        row = self.invoke("receipt", call)[0]
+        self.assertEqual(row["response_path"], str(doc))
+        self.assertEqual(row["audit_scope"], "previous development scores only")
+        self.assertEqual(row["additional_diagnostics"], "local only")
+        self.assertEqual(row["diagnostic_supported"], "partial")
+        self.assertEqual(row["confidence"], "high")
+        other = self.project / "round.response.txt"
+        doc.rename(other)
+        call.write_text(json.dumps(dict(status="ok", response_file=other.name,
+                                        parsed_verdict="verdict.json")))
+        legacy = self.invoke("receipt", call)[0]
+        self.assertEqual(legacy["response_path"], str(other))
+        self.assertEqual(legacy["parsed_verdict"], "verdict.json")
+        self.assertNotIn("claim_supported", legacy)
+        other.unlink()
+        self.assertIsNone(self.invoke("receipt", call)[0]["response_path"])
+
+    def test_resume_policy_is_preserved(self):
+        state = self.project / "run.json"
+        for advances in (True, False):
+            state.write_text(json.dumps(dict(
+                run_id="r", policy=dict(provisional_advances=advances),
+                phases=[dict(phase="review", status="provisional")])))
+            row = self.invoke("receipt", state)[0]
+            self.assertIs(row["policy"]["provisional_advances"], advances)
 
     def test_checkpoint_and_warning_are_not_an_accepted_paper(self):
         folder = self.project / "paper"
@@ -94,7 +130,9 @@ class HandoffTests(unittest.TestCase):
         paper = self.invoke("preflight", "research-pipeline", "--submission", "--venue", "IEEE_CONF",
                             "--allow", "spawn_agent")
         self.assertIn("claim-audit", str(paper["missing"]))
-        self.assertTrue(paper["required_options"]["AUTO_WRITE"])
+        self.assertNotIn("AUTO_WRITE", paper["required_options"])
+        self.assertEqual(paper["required_options"]["assurance"], "submission")
+        self.assertEqual(paper["declared_tools"], ["spawn_agent"])
         self.assertEqual(paper["review_limit"], "provisional")
         if sys.version_info >= (3, 11):
             (self.checker.parents[2] / "config.toml").write_text(

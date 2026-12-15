@@ -26,8 +26,8 @@
 
 | 时机 | 检查内容 | 仍需主控判断 |
 | --- | --- | --- |
-| 开始需要评审的阶段 | 本阶段指定的技能、官方审稿路由及工具、投稿核验环境 | 所需子技能、真实授权、可用模型与数据范围 |
-| 接手续写或汇报 | 原始回执、警告、审查独立性及现有成品 | 证据是否对应当前版本、是否暂停、能否回答原问题 |
+| 开始需要评审的阶段 | 本阶段指定的技能、官方审稿路由及工具、投稿核验环境 | 所需子技能、真实授权、可用模型与数据范围。投稿检查不会开启自动写作 |
+| 接手续写或汇报 | 原始回执、正文位置、审计范围、审后补充、评审独立性和恢复策略 | 证据是否对应当前版本、是否暂停、能否回答原问题 |
 | 复盘 | 项目采集摘要若列出来源，核对当前成果目录是否在内 | 缺失记录按项目入口补采；项目经验只留在本地 |
 
 命令只用于复查。退出 0 表示所给范围未发现待核对项，1 表示需要查看输出，2 表示参数或工具出错。正式验收和恢复仍以选用的官方技能为准。Codex 配置检查使用 Python 3.11 及以上的 `tomllib`，旧版需人工核对。只在已信任的项目中运行其官方辅助程序。
@@ -39,7 +39,7 @@
 - 高频用法包括 `reflect`、`correct`、`no-prose`、`sharpen`、`reframe`、`interrogate`、`in-your-own-words`。
 - 按需使用 `ketchup`、`bro`、`automate-me`、`arena`、`create-verification-skill`、`maintain-verification-skill`。
 
-安装器在两端的 `z-mode` 旁生成 13 个薄入口，按需读取同一份 pstack 原件。遇到同名外部技能会提示并跳过。Codex 端设置 `allow_implicit_invocation: false`，默认技能清单新增 0 项。
+安装器在两端的 `z-mode` 旁生成 13 个薄入口，按需读取同一份 pstack 原件。自然语言和手动入口使用同一份[平台适配](skills/z-mode/harness-t3.md)。遇到同名外部技能会提示并跳过。Codex 端设置 `allow_implicit_invocation: false`，默认技能清单新增 0 项。
 
 ## 安装或迁移
 
@@ -59,7 +59,7 @@ python install.py
 
 迁移时移除双端旧技能 `skills/zstack/`，也识别 V11 新装时放在 `~/.agents/skills/zstack/` 的入口。只清理 Codex `hooks.json` 中带 `--zstack-v7` 的处理器。旧数据 `~/.codex/zstack/` 整体移至同级 `zstack-v11-archive/`，不覆盖已有归档。安装后开新会话加载规则。
 
-用 `python install.py --home <临时目录>` 试装。运行 `python -B -m unittest discover -s tests -v` 验证安装、迁移与修复，测试只用临时目录。改过工作流时，另按[实际任务验收](tests/behavior.md)检查自然请求下的行动和交付。
+用 `python install.py --home <临时目录>` 试装。运行 `python -B -m unittest discover -s tests -v` 核验安装、入口指向和回执处理。改变工作流前先对照[原六项](tests/behavior.md#最初六个问题)，只选受影响的自然请求观察行为。明确区分程序能保证的输出、实际触发和长期效果。
 
 ## 跨设备同步与更新上游
 
