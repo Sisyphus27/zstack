@@ -19,7 +19,7 @@ SHORTCUTS = {
     "correct": "找出反复出现的错误并阻止复发",
     "no-prose": "把可自动检查的文字规则改成代码或测试",
     "sharpen": "在原范围内细化任务要求",
-    "reframe": "借用相关领域的术语重新表述问题",
+    "reframe": "借相关领域的概念重述问题，完整流程含术语梳理和外链核验",
     "interrogate": "质疑方案并用实测核实问题",
     "in-your-own-words": "用自己的话复述用户的目标和问题",
     "ketchup": "用白话汇报进展和待决事项，不做修改",
@@ -179,8 +179,8 @@ description: {SHORTCUTS[name]}。只在用户明确要求该操作时使用。
 {policy}---
 {SHORTCUT_MARKER}
 
-先读 [平台映射](../z-mode/harness-t3.md{section})。
-再完整读取 `{target.as_posix()}/skills/{name}/SKILL.md`。
+先按[本次交付范围](../z-mode/SKILL.md#执行)确定要做的部分，再读[平台映射](../z-mode/harness-t3.md{section})。
+完整读取 `{target.as_posix()}/skills/{name}/SKILL.md`，按上述范围使用。
 相对引用从原件目录解析。提交、推送、委派与修改仍受当前授权和项目规则约束。
 """.encode()
 
@@ -189,10 +189,11 @@ def install(home, originals, dry_run):
     missing = {f"skills/{name}/SKILL.md" for name in SHORTCUTS} - originals.keys()
     if missing:
         raise ValueError(f"清单缺少手动技能原件 {sorted(missing)}")
-    headings = (SKILL / "harness-t3.md").read_text(encoding="utf-8").lower().splitlines()
-    for anchor in set(SHORTCUT_ANCHORS.values()):
-        if f"## {anchor}" not in headings:
-            raise ValueError(f"缺少入口 harness-t3.md#{anchor}")
+    for filename, anchors in (("SKILL.md", {"执行"}), ("harness-t3.md", set(SHORTCUT_ANCHORS.values()))):
+        headings = (SKILL / filename).read_text(encoding="utf-8").lower().splitlines()
+        for anchor in anchors:
+            if f"## {anchor}" not in headings:
+                raise ValueError(f"缺少入口 {filename}#{anchor}")
     codex, gemini = home / ".codex", home / ".gemini"
     target = home / ".pstack"
     files = {target / name: data for name, data in originals.items()}

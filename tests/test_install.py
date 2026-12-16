@@ -66,23 +66,21 @@ class InstallTests(unittest.TestCase):
                         self.assertIn("disable-model-invocation: true\n---", text)
                     self.assertNotIn("disable-slash-command: true", text)
                     self.assertIn("\n---\n<!-- z-mode:shortcut -->", text)
-                    link = re.search(r"\]\((\.\./z-mode/[^)]+)\)", text)
-                    self.assertIsNotNone(link)
-                    filename, _, anchor = link[1].partition("#")
-                    target = (entry.parent / filename).resolve()
-                    self.assertEqual(target, (skills / "z-mode/harness-t3.md").resolve())
-                    self.assertTrue(target.is_file())
+                    self.assertIn("(../z-mode/SKILL.md#执行)", text)
+                    entrypoint = (skills / "z-mode/SKILL.md").read_text(encoding="utf-8")
+                    self.assertIn("## 执行", entrypoint.splitlines())
+                    target = skills / "z-mode/harness-t3.md"
                     expected = {"reflect": "learning", "correct": "learning", "no-prose": "learning",
                                 "arena": "arena", "automate-me": "automate-me",
                                 "interrogate": "interrogate",
                                 "create-verification-skill": "verification",
                                 "maintain-verification-skill": "verification"}.get(name)
+                    anchor = f"#{expected}" if expected else ""
+                    self.assertIn(f"(../z-mode/harness-t3.md{anchor})", text)
                     if expected:
-                        self.assertEqual(anchor, expected)
                         rules = target.read_text(encoding="utf-8")
-                        self.assertIn(f"## {anchor}", rules.lower().splitlines())
-                        entrypoint = (skills / "z-mode/SKILL.md").read_text(encoding="utf-8")
-                        self.assertIn(f"(harness-t3.md#{anchor})", entrypoint)
+                        self.assertIn(f"## {expected}", rules.lower().splitlines())
+                        self.assertIn(f"(harness-t3.md#{expected})", entrypoint)
                         if name == "automate-me":
                             guide = self.home / ".pstack/skills/poteto-mode/playbooks/authoring-a-skill.md"
                             self.assertIn(guide.as_posix(), rules)
@@ -179,7 +177,7 @@ class InstallTests(unittest.TestCase):
                 source = (ROOT / "skills/z-mode" / name).read_bytes()
                 expected[path] = (source.replace(b"<PSTACK_DIR>", (self.home / ".pstack").as_posix().encode())
                                   .replace(b"<ZMODE_DIR>", path.parent.as_posix().encode()))
-            for name in ("reflect", "correct", "no-prose", "interrogate",
+            for name in ("reflect", "correct", "no-prose", "reframe", "interrogate",
                          "create-verification-skill", "maintain-verification-skill"):
                 path = skills / name / "SKILL.md"
                 expected[path] = path.read_bytes()
