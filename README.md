@@ -42,7 +42,7 @@
 
 想指定工作方式时，直接用一个快捷入口，无需前缀。复盘与改进有 `reflect`、`correct`、`no-prose`、`automate-me`。沟通与改写有 `sharpen`、`reframe`、`in-your-own-words`、`ketchup`、`bro`。独立比较、质疑和验收维护有 `arena`、`interrogate`、`create-verification-skill`、`maintain-verification-skill`。
 
-两端的 13 个快捷入口与自然语言共用[平台适配](skills/z-mode/harness-t3.md)和 pstack 原件。同名外部技能会提示并跳过。Codex 快捷入口保留 `allow_implicit_invocation: false`。自然语言选法由主控完成，能否拦住错误取决于实际运行的检查和所覆盖的目标。
+两端的 13 个快捷入口与自然语言共用[平台适配](skills/z-mode/harness-t3.md)和 pstack 原件。同名外部技能会提示并跳过。Codex 快捷入口保留 `allow_implicit_invocation: false`。[Antigravity](https://antigravity.google/docs/skills/) 根据描述判断是否选用，保留手动斜杠命令。自然语言选法由主控完成，能否拦住错误取决于实际运行的检查和所覆盖的目标。
 
 ## 安装或迁移
 

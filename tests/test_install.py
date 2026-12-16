@@ -60,11 +60,9 @@ class InstallTests(unittest.TestCase):
                     original = self.home / ".pstack/skills" / name / "SKILL.md"
                     self.assertTrue(text.startswith(f"---\nname: {name}\ndescription: "))
                     self.assertTrue(original.is_file())
+                    self.assertNotIn("disable-model-invocation:", text)
+                    self.assertNotIn("disable-slash-command: true", text)
                     self.assertIn("\n---\n<!-- z-mode:shortcut -->", text)
-                    if skills == self.codex / "skills":
-                        self.assertNotIn("disable-model-invocation", text)
-                    else:
-                        self.assertIn("disable-model-invocation: true\n---", text)
                     link = re.search(r"\]\((\.\./z-mode/[^)]+)\)", text)
                     self.assertIsNotNone(link)
                     filename, _, anchor = link[1].partition("#")

@@ -167,15 +167,13 @@ def clean_hooks(raw):
     return raw if config == json.loads(raw) else encode(config)
 
 
-def shortcut(name, target, *, codex):
+def shortcut(name, target):
     anchor = SHORTCUT_ANCHORS.get(name)
     section = f"#{anchor}" if anchor else ""
-    # Codex controls implicit invocation through agents/openai.yaml.
-    policy = "" if codex else "disable-model-invocation: true\n"
     return f"""---
 name: {name}
-description: {SHORTCUTS[name]}。
-{policy}---
+description: {SHORTCUTS[name]}。只在用户明确要求该操作时使用。
+---
 {SHORTCUT_MARKER}
 
 先读 [平台映射](../z-mode/harness-t3.md{section})。
@@ -199,7 +197,6 @@ def install(home, originals, dry_run):
                (gemini / "config/skills", gemini / "GEMINI.md")]
     for skills, path in clients:
         skill = skills / "z-mode"
-        is_codex = skills == codex / "skills"
         for name in ("SKILL.md", "harness-t3.md", "aris.md", "aris_check.py"):
             source = (SKILL / name).read_bytes()
             files[skill / name] = (source.replace(b"<PSTACK_DIR>", target.as_posix().encode())
@@ -210,8 +207,8 @@ def install(home, originals, dry_run):
             if entry.exists() and SHORTCUT_MARKER.encode() not in entry.read_bytes():
                 print("跳过同名外部技能", entry)
                 continue
-            files[entry] = shortcut(name, target, codex=is_codex)
-            if is_codex:
+            files[entry] = shortcut(name, target)
+            if skills == codex / "skills":
                 files[entry.parent / "agents/openai.yaml"] = b"policy:\n  allow_implicit_invocation: false\n"
     hooks = codex / "hooks.json"
     if hooks.exists():
