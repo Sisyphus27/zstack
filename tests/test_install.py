@@ -60,7 +60,11 @@ class InstallTests(unittest.TestCase):
                     original = self.home / ".pstack/skills" / name / "SKILL.md"
                     self.assertTrue(text.startswith(f"---\nname: {name}\ndescription: "))
                     self.assertTrue(original.is_file())
-                    self.assertIn("disable-model-invocation: true\n---\n<!-- z-mode:shortcut -->", text)
+                    self.assertIn("\n---\n<!-- z-mode:shortcut -->", text)
+                    if skills == self.codex / "skills":
+                        self.assertNotIn("disable-model-invocation", text)
+                    else:
+                        self.assertIn("disable-model-invocation: true\n---", text)
                     link = re.search(r"\]\((\.\./z-mode/[^)]+)\)", text)
                     self.assertIsNotNone(link)
                     filename, _, anchor = link[1].partition("#")
@@ -68,7 +72,10 @@ class InstallTests(unittest.TestCase):
                     self.assertEqual(target, (skills / "z-mode/harness-t3.md").resolve())
                     self.assertTrue(target.is_file())
                     expected = {"reflect": "learning", "correct": "learning", "no-prose": "learning",
-                                "arena": "arena", "automate-me": "automate-me"}.get(name)
+                                "arena": "arena", "automate-me": "automate-me",
+                                "interrogate": "interrogate",
+                                "create-verification-skill": "verification",
+                                "maintain-verification-skill": "verification"}.get(name)
                     if expected:
                         self.assertEqual(anchor, expected)
                         rules = target.read_text(encoding="utf-8")
@@ -171,7 +178,8 @@ class InstallTests(unittest.TestCase):
                 source = (ROOT / "skills/z-mode" / name).read_bytes()
                 expected[path] = (source.replace(b"<PSTACK_DIR>", (self.home / ".pstack").as_posix().encode())
                                   .replace(b"<ZMODE_DIR>", path.parent.as_posix().encode()))
-            for name in ("reflect", "correct", "no-prose"):
+            for name in ("reflect", "correct", "no-prose", "interrogate",
+                         "create-verification-skill", "maintain-verification-skill"):
                 path = skills / name / "SKILL.md"
                 expected[path] = path.read_bytes()
         for path in expected:

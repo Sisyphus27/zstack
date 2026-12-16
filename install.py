@@ -34,6 +34,9 @@ SHORTCUTS = {
 SHORTCUT_ANCHORS = {
     "reflect": "learning", "correct": "learning", "no-prose": "learning",
     "arena": "arena", "automate-me": "automate-me",
+    "interrogate": "interrogate",
+    "create-verification-skill": "verification",
+    "maintain-verification-skill": "verification",
 }
 
 
@@ -125,7 +128,7 @@ def upstream(pin, accept, dry_run):
 def rules(path, skill):
     text = path.read_bytes().decode() if path.exists() else ""
     link = (skill / "SKILL.md").as_posix()
-    line = (f"- **z-mode。** 主控处理复杂任务、接续、纠偏、方向质疑或判断能否交付时读取并遵循 [z-mode](<{link}>)。"
+    line = (f"- **z-mode。** 复杂任务、接续、纠偏、方向质疑、判断能否交付或用户要求专项流程时，主控按目标读取并遵循 [z-mode](<{link}>)，无需用户点名。"
             "T3 聊天禁原生 LaTeX（改用 Unicode 算式或代码块），不用内部代码代号作主语。"
             "单查数值、普通进度和明确小改直接处理。被委派者仅按任务书点名加载。")
     marker = re.compile(r"(?m)^- \*\*(?:ZStack|z-mode)。\*\*[^\r\n]*")
@@ -164,15 +167,15 @@ def clean_hooks(raw):
     return raw if config == json.loads(raw) else encode(config)
 
 
-def shortcut(name, target):
+def shortcut(name, target, *, codex):
     anchor = SHORTCUT_ANCHORS.get(name)
     section = f"#{anchor}" if anchor else ""
-    desc = SHORTCUTS[name] if anchor == "learning" else f"仅在用户点名时，{SHORTCUTS[name]}"
+    # Codex controls implicit invocation through agents/openai.yaml.
+    policy = "" if codex else "disable-model-invocation: true\n"
     return f"""---
 name: {name}
-description: {desc}。
-disable-model-invocation: true
----
+description: {SHORTCUTS[name]}。
+{policy}---
 {SHORTCUT_MARKER}
 
 先读 [平台映射](../z-mode/harness-t3.md{section})。
@@ -196,6 +199,7 @@ def install(home, originals, dry_run):
                (gemini / "config/skills", gemini / "GEMINI.md")]
     for skills, path in clients:
         skill = skills / "z-mode"
+        is_codex = skills == codex / "skills"
         for name in ("SKILL.md", "harness-t3.md", "aris.md", "aris_check.py"):
             source = (SKILL / name).read_bytes()
             files[skill / name] = (source.replace(b"<PSTACK_DIR>", target.as_posix().encode())
@@ -206,8 +210,8 @@ def install(home, originals, dry_run):
             if entry.exists() and SHORTCUT_MARKER.encode() not in entry.read_bytes():
                 print("跳过同名外部技能", entry)
                 continue
-            files[entry] = shortcut(name, target)
-            if skills == codex / "skills":
+            files[entry] = shortcut(name, target, codex=is_codex)
+            if is_codex:
                 files[entry.parent / "agents/openai.yaml"] = b"policy:\n  allow_implicit_invocation: false\n"
     hooks = codex / "hooks.json"
     if hooks.exists():
