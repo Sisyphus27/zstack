@@ -53,7 +53,7 @@ python install.py --dry-run
 python install.py
 ```
 
-安装全程离线。先校验所有 Git blob SHA1，再把原件同步到 `~/.pstack/`。两个客户端各安装一份 `z-mode`，并在规则中原地更新一行入口。保留硬链接和其他规则。
+安装全程离线。写入前校验所有 Git blob SHA1、主控和快捷入口直接引用的 pstack 原件、本地文档及章节。通过后将原件同步到 `~/.pstack/`，两个客户端各安装一份 `z-mode` 并原地更新一行规则。保留硬链接和其他规则。ARIS 仍由使用它的项目提供，运行时按[交接说明](skills/z-mode/aris.md)核对。
 
 | 客户端 | 技能目录 | 常驻规则 |
 | --- | --- | --- |
@@ -75,6 +75,6 @@ python install.py
 
 只有以下上游同步命令访问 GitHub。若已安装 `gh` 则优先使用，否则直接请求公开 API。
 
-1. `python install.py --check` 只读比较 GitHub 的 `main` 与清单，列出完整提交号和已选文件的变化。
+1. `python install.py --check` 只读比较 GitHub 的 `main` 与清单，列出完整提交号和已选文件的变化。对改动的 Markdown，检查和同步时会提示新增的已知平台引用（如 `/loop` 或云端参数），供人工复核。提示不阻止升级，也不能证明运行时兼容。
 2. 用 `python install.py --accept <完整提交号> --dry-run` 预览。去掉 `--dry-run` 后只更新仓库中的 `vendor/pstack/`。仅同步清单范围，已选文件缺失会停止。
 3. 核对差异后重新运行 `python install.py` 部署。同步不改主控、适配页或项目文件。

@@ -100,6 +100,15 @@ def download(name, sha):
     return verified(name, data, sha)
 
 
+# Review new host assumptions on upgrade only. A mention is not a runtime requirement.
+PLATFORM_TERMS = re.compile(
+    r"\.cursor/[\w./-]+|/loop\b|Cursor [A-Z][\w-]+|environment:\s*[\"']?cloud\b[\"']?|"
+    r"\b(?:Task|AskQuestion|todolist|generalPurpose|poteto-agent|agent-transcripts|"
+    r"cloud_base_branch|run_in_background|subagent_type|file_attachments|pstack-models\.mdc|Bugbot|"
+    r"worktree|(?:claude|grok|gemini|gpt)-[\w.-]+)\b"
+)
+
+
 def upstream(pin, accept, dry_run):
     commit = accept or api("ref/heads/main")["object"]["sha"]
     root = api("commits/" + commit)["tree"]["sha"]
@@ -111,13 +120,22 @@ def upstream(pin, accept, dry_run):
     if missing:
         raise ValueError(f"已选文件被移除或改名，保留原版 {sorted(missing)}")
     changed = [name for name, sha in blobs.items() if remote[name] != sha]
+    updates = {}
     for name in changed:
         print(name, blobs[name], "→", remote[name])
+        if not accept and not name.endswith(".md"):
+            continue
+        path = VENDOR / name
+        updates[path] = download(name, remote[name])
+        if name.endswith(".md"):
+            old = set(PLATFORM_TERMS.findall(path.read_text(encoding="utf-8")))
+            added = set(PLATFORM_TERMS.findall(updates[path].decode())) - old
+            if added:
+                print("请复核新增平台引用", name, ", ".join(sorted(added)))
     if not accept:
         print(f"已选范围有 {len(changed)} 处变化")
         return
 
-    updates = {VENDOR / name: download(name, remote[name]) for name in changed}
     meta = ".cursor-plugin/plugin.json"
     version = json.loads(download(meta, remote[meta]))["version"]
     pin.update(commit=commit, tree=folder, version=version, blobs={n: remote[n] for n in blobs})
@@ -185,15 +203,33 @@ description: {SHORTCUTS[name]}。只在用户明确要求该操作时使用。
 """.encode()
 
 
-def install(home, originals, dry_run):
-    missing = {f"skills/{name}/SKILL.md" for name in SHORTCUTS} - originals.keys()
+def check_routes(sources, originals):
+    """Check explicit pstack paths and local links, including the generated shortcuts."""
+    required = {f"skills/{name}/SKILL.md" for name in SHORTCUTS}
+    links = {("SKILL.md", "执行")}
+    links.update(("harness-t3.md", anchor) for anchor in SHORTCUT_ANCHORS.values())
+    headings = set()
+    for name, data in sources.items():
+        if not name.endswith(".md"):
+            continue
+        text = data.decode()
+        required.update(re.findall(r"`(?:<PSTACK_DIR>/)?(skills/[\w./-]+\.md)`", text))
+        for target, anchor in re.findall(r"\]\(([\w.-]+\.md)?(?:#([\w-]+))?\)", text):
+            links.add((target or name, anchor))
+        for title in re.findall(r"^## (.+)$", text, re.MULTILINE):
+            headings.add((name, title.strip().lower().replace(" ", "-")))
+    missing = required - originals.keys()
     if missing:
-        raise ValueError(f"清单缺少手动技能原件 {sorted(missing)}")
-    for filename, anchors in (("SKILL.md", {"执行"}), ("harness-t3.md", set(SHORTCUT_ANCHORS.values()))):
-        headings = (SKILL / filename).read_text(encoding="utf-8").lower().splitlines()
-        for anchor in anchors:
-            if f"## {anchor}" not in headings:
-                raise ValueError(f"缺少入口 {filename}#{anchor}")
+        raise ValueError(f"清单缺少入口引用的 pstack 原件 {sorted(missing)}")
+    for name, anchor in sorted(links):
+        if name not in sources or (anchor and (name, anchor) not in headings):
+            raise ValueError(f"缺少入口 {name}#{anchor}")
+
+
+def install(home, originals, dry_run):
+    sources = {name: (SKILL / name).read_bytes()
+               for name in ("SKILL.md", "harness-t3.md", "aris.md", "aris_check.py")}
+    check_routes(sources, originals)
     codex, gemini = home / ".codex", home / ".gemini"
     target = home / ".pstack"
     files = {target / name: data for name, data in originals.items()}
@@ -202,8 +238,7 @@ def install(home, originals, dry_run):
     for skills, path in clients:
         skill = skills / "z-mode"
         is_codex = skills == codex / "skills"
-        for name in ("SKILL.md", "harness-t3.md", "aris.md", "aris_check.py"):
-            source = (SKILL / name).read_bytes()
+        for name, source in sources.items():
             files[skill / name] = (source.replace(b"<PSTACK_DIR>", target.as_posix().encode())
                                    .replace(b"<ZMODE_DIR>", skill.as_posix().encode()))
         files[path] = rules(path, skill)

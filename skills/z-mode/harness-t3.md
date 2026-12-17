@@ -1,25 +1,28 @@
 # Z Mode 平台适配
 
-pstack 的原始术语来自 Cursor。本机原件在 `<PSTACK_DIR>`，`source.json` 给出版本与范围。先用当前环境实际提供的入口，按需映射。平台提供能力，项目和用户限定权限。不要把设备名、模型名或上一次运行结果当成当前能力。
+pstack 原件在 `<PSTACK_DIR>`，下文 `skills/` 从这里解析。按[本次交付范围](SKILL.md#执行)选方法，用到才读完整原件。工具和权限以执行端当次提供的为准，嵌套调用也沿用本地映射。
 
 ## Tools
 
 | 原件引用 | 本机做法 |
 | --- | --- |
-| `Read`、`Grep`、`Glob` | 本机文件工具或终端。相对路径从原件所在目录解析。 |
-| 通用方法 | 从 `<PSTACK_DIR>/skills` 找 `<name>/SKILL.md`、`principle-<name>/SKILL.md` 或 `poteto-mode/playbooks/<name>.md`。选择方法可查 `poteto-mode` 目录。相对路径从原件所在目录解析。 |
-| 其他技能 | 从项目规则和当前客户端技能目录定位原件及配套工具。 |
+| `Read`、`Grep`、`Glob` | 本机文件工具或终端。原件内的相对路径从原件所在目录解析。 |
+| 其他方法 | 按名查 `skills/<name>/SKILL.md`、`skills/principle-<name>/SKILL.md` 或 `skills/poteto-mode/playbooks/<name>.md`。项目技能按本项目规则定位。 |
 | `AskQuestion`、`todolist` | 用本平台提问、计划工具。没有时在对话中处理。 |
-| `Task`、`resume` | 委派和接续按[分工](#delegation)核对权限与实际工具。 |
-| 工作树、提交、PR、值守 | 遵循项目隔离与发布规则。不因上游默认做法就开分支、外发或合并。长任务留在获授权的会话和监控机制内。 |
+| `Task`、`resume`、`poteto-agent`、`generalPurpose` | 按[分工](#delegation)选本机工具。只传支持的参数，任务书保留只读、隔离与资料范围。 |
+| `pstack-models.mdc`、Cursor 模型名、`environment: "cloud"`、`cloud_base_branch` | 按[本机模型约定](#models-and-review)选型。核实目标环境和版本，不照搬云端参数，不自动建工作树、提交或发布。 |
+| `agent-transcripts/` | 只查获准的关联记录。T3 用 `t3_thread_read`。缺少轨迹时说明未核部分。 |
+| `/loop`、Automations | 用当前获准的持续执行或回调机制。子任务回调只覆盖该子任务。 |
 
-Cursor 专属能力（如 Bugbot、云端机、自动唤醒）不随包提供。工具不可用时按当前平台能力推进，只说明影响结果的缺项。无需为适配添加 Hook、守护进程或假回执。
+缺少 Cursor 专属能力（如 Bugbot）时说明实际影响，继续独立可做的工作。不能满足必检、隔离或授权条件时暂停相关动作，不以省略参数放宽约束。
 
-用到某种方法才读其完整原件，按[本次请求的范围](SKILL.md#执行)使用。本机约定覆盖上游专属平台做法。
+区分进程已启动、执行者会回传和主控会持续跟进。承诺值守前明确结束条件，在已有记录留恢复点，确认谁在运行、什么事件会让主控继续。没有自动唤醒时只说明本轮能跟进到哪里。
 
-- 跨会话恢复背景用 `recall`，接手特定任务用 `session-pickup`。追查实际调用看 `how`，查决定依据看 `why`。长任务用 `show-me-your-work`。
-- 开放调查用 `figure-it-out` 排出最影响决定的未知项。无人值守借 `autonomous-run` 的结束条件，持续改进同一指标借 `hillclimb` 的分工与逐次取舍。沿用任务的评价标准和授权，不套用示例次数、提交或发布步骤。
-- 改共享接口查 `blast-radius`，判断实测差异查 `explain-the-number`，性能测量才查 `benchmark-checklist`。
+- 跨会话找背景用 `skills/recall/SKILL.md`，接手续做用 `skills/poteto-mode/playbooks/session-pickup.md`，复用已经核实的进度。
+- 只读调查用 `skills/poteto-mode/playbooks/investigation.md`。追查调用看 `skills/how/SKILL.md`，查决定依据看 `skills/why/SKILL.md`。不为解释问题启动实验或写审计文件。
+- 跨环节且没有合适流程时，用 `skills/figure-it-out/SKILL.md` 设计阶段，先解决最可能改变决定的未知项。长任务按 `skills/show-me-your-work/SKILL.md` 留关键取舍。
+- 无人值守按 `skills/poteto-mode/playbooks/autonomous-run.md` 确定可核验的结束条件。持续优化明确指标时按 `skills/poteto-mode/playbooks/hillclimb.md` 先验证并固定测量方法，每次隔离一个假设，委派尝试，按实测决定取舍。保留负结果，不套用示例次数或发布步骤。
+- 改共享接口查 `skills/blast-radius/SKILL.md`，判断实测差异查 `skills/principle-explain-the-number/SKILL.md`，性能测量才查 `skills/benchmark-checklist/SKILL.md`。
 - 要打磨提示词用 `sharpen`，要借其他领域重新定义问题用 `reframe`，要补齐离开后的变化和待决项用 `ketchup`。简单复述、说人话直接答。
 - 创建或修改通用技能时按 `<PSTACK_DIR>/skills/poteto-mode/playbooks/authoring-a-skill.md` 精简并校验。编写用当前客户端的工具，Codex 用 `skill-creator`。按授权交草稿或落盘，跳过 Cursor 创建和自动发布步骤。驱动项目验收见下节。
 
@@ -49,8 +52,9 @@ Cursor 专属能力（如 Bugbot、云端机、自动唤醒）不随包提供。
 
 **派发之前核对任务能否做完。** 同时检查执行者可以调用的工具、可写位置以及流程要求的独立角色。需要独立审查却禁止执行者再委派时，若流程允许且主控有权，由主控安排独立环节。确实缺少条件时保留待审状态，不能让作者代签。
 
-- 按能独立回答的问题分工。可独立实现的实验或对照，由一名执行者负责实现、运行、局部核验与修订，允许推翻主控假设。多路并行按 `swarm` 分开写入位置。大批材料留在执行端，只回传影响决定的发现、反例、缺口和原件位置。
-- 任务书写清原问题、最新纠正、硬约束、权限、可写位置、必须读取的方法与原始依据、交付物和验收条件。任务书须让未读主控规则的执行者也知道何时结束。可直接写“完成约定验收和项目必检后交回，不自加验收条件或评审轮次。若发现会影响交付的新故障，附可复核证据。”写任务按授权隔离，不擅自转派。主控协调共享记录。独立审稿只传该环节允许的材料。
+- 按独立问题分工。每个实验由执行者负责实现、运行、局部核验与修订，允许推翻主控假设。多路并行借 `skills/swarm/SKILL.md` 分开写入、统一口径、汇总缺口。这不授权启动 Neon 同名工具。大批材料留在执行端，只回传影响决定的发现、反例、缺口和原件位置。
+- 任务书自包含原问题、最新纠正、硬约束、授权、写入范围、原始依据和交付条件。完成约定验收与项目必检即交回，不自加轮次或转派。主控协调共享记录。独立审稿只传该环节允许的材料。
+- 不假设执行者继承主控上下文。需要执行者用 pstack 时，点明执行端原件路径，要求先读当地 `harness-t3.md#tools` 或随任务书给出相应映射。跨机先确认目标端路径，不能照抄发起端路径。
 - **如何执行。** 同平台同设置优先原生子代理。T3 跨机、跨模型、指定设置或后台委派用 `delegate_task`，先按平台要求查能力。跨机指定环境与项目，重新确认目标机路径与可用工具。项目禁用工作树时用 `isolation: "shared"`。仅在用户明确要求时新建顶层会话。
 - **何时接续。** 有关联的续改、追问与实测反馈优先原执行者。原生用原生续办。T3 在平台允许时用 `t3_thread_send` 传原 `childThreadId` 和 `freshContext: false`。需要独立判断就用未参与的干净上下文。T3 委派审查与复审每次新用 `delegate_task`。流程规定同一评审协商时，在获准的同一审查任务内完成。
 - 收到结果后，主控按[原问题复核方向](SKILL.md#复核方向)。从原件核对会改变结论的证据和矛盾，其他已验证部分直接复用。交接留下当前产物、适用范围、未决项和恢复点。

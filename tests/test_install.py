@@ -199,9 +199,11 @@ class InstallTests(unittest.TestCase):
         shutil.copytree(ROOT / "skills", repo / "skills")
         guide = repo / "skills/z-mode/harness-t3.md"
         text = guide.read_text(encoding="utf-8")
-        guide.write_text(text.replace("## Arena", "## Other"), encoding="utf-8")
-        self.assertIn("#arena", self.install(root=repo, success=False))
-        self.assertFalse(self.home.exists())
+        for heading in ("Arena", "Tools", "Delegation"):
+            with self.subTest(heading=heading):
+                guide.write_text(text.replace(f"## {heading}", "## Other"), encoding="utf-8")
+                self.assertIn("#" + heading.lower(), self.install(root=repo, success=False))
+                self.assertFalse(self.home.exists())
 
     def test_corrupt_blob_fails_before_writes(self):
         repo = self.copy_checkout()
@@ -210,14 +212,18 @@ class InstallTests(unittest.TestCase):
         self.assertIn("skills/why/SKILL.md", error)
         self.assertFalse(self.home.exists())
 
-    def test_missing_shortcut_in_manifest_fails_before_writes(self):
+    def test_missing_method_in_manifest_fails_before_writes(self):
         repo = self.copy_checkout()
+        shutil.copytree(ROOT / "skills", repo / "skills")
         manifest = repo / "vendor/pstack/source.json"
         pin = json.loads(manifest.read_bytes())
-        name = "skills/bro/SKILL.md"
-        del pin["blobs"][name]
-        (manifest.parent / name).unlink()
-        manifest.write_text(json.dumps(pin), encoding="utf-8")
-        error = self.install(root=repo, success=False)
-        self.assertIn(name, error)
-        self.assertFalse(self.home.exists())
+        for name in ("skills/bro/SKILL.md", "skills/poteto-mode/playbooks/hillclimb.md"):
+            with self.subTest(name=name):
+                path = manifest.parent / name
+                del pin["blobs"][name]
+                path.unlink()
+                manifest.write_text(json.dumps(pin), encoding="utf-8")
+                self.assertIn(name, self.install(root=repo, success=False))
+                self.assertFalse(self.home.exists())
+                shutil.copy2(VENDOR / name, path)
+                pin = json.loads((VENDOR / "source.json").read_bytes())
