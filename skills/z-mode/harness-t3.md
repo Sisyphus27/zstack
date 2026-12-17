@@ -18,7 +18,7 @@ pstack 原件在 `<PSTACK_DIR>`，下文 `skills/` 从这里解析。按[本次�
 
 区分进程已启动、执行者会回传和主控会持续跟进。承诺值守前明确结束条件，在已有记录留恢复点，确认谁在运行、什么事件会让主控继续。没有自动唤醒时只说明本轮能跟进到哪里。
 
-- 跨会话找背景用 `skills/recall/SKILL.md`，接手续做用 `skills/poteto-mode/playbooks/session-pickup.md`，复用已经核实的进度。
+- 跨会话找背景用 `skills/recall/SKILL.md`，接手续做用 `skills/poteto-mode/playbooks/session-pickup.md`。长任务开跑前按 `skills/principle-make-operations-idempotent/SKILL.md` 查已有成果、中断能从哪恢复、哪些得重做。按当前版本和实际完成状态只补缺项。
 - 只读调查用 `skills/poteto-mode/playbooks/investigation.md`。追查调用看 `skills/how/SKILL.md`，查决定依据看 `skills/why/SKILL.md`。不为解释问题启动实验或写审计文件。
 - 跨环节且没有合适流程时，用 `skills/figure-it-out/SKILL.md` 设计阶段，先解决最可能改变决定的未知项。长任务按 `skills/show-me-your-work/SKILL.md` 留关键取舍。
 - 无人值守按 `skills/poteto-mode/playbooks/autonomous-run.md` 确定可核验的结束条件。持续优化明确指标时按 `skills/poteto-mode/playbooks/hillclimb.md` 先验证并固定测量方法，每次隔离一个假设，委派尝试，按实测决定取舍。保留负结果，不套用示例次数或发布步骤。
@@ -52,7 +52,8 @@ pstack 原件在 `<PSTACK_DIR>`，下文 `skills/` 从这里解析。按[本次�
 
 **派发之前核对任务能否做完。** 同时检查执行者可以调用的工具、可写位置以及流程要求的独立角色。需要独立审查却禁止执行者再委派时，若流程允许且主控有权，由主控安排独立环节。确实缺少条件时保留待审状态，不能让作者代签。
 
-- 按独立问题分工。每个实验由执行者负责实现、运行、局部核验与修订，允许推翻主控假设。多路并行借 `skills/swarm/SKILL.md` 分开写入、统一口径、汇总缺口。这不授权启动 Neon 同名工具。大批材料留在执行端，只回传影响决定的发现、反例、缺口和原件位置。
+- 按 `skills/principle-sequence-verifiable-units/SKILL.md` 划分独立任务。执行者负责实现、运行、局部核验与修订，允许推翻主控假设。若后续取决于结果，任务书写清按什么证据继续，需主控取舍时在此交回。
+- 多路并行借 `skills/swarm/SKILL.md` 分开写入、统一口径、汇总缺口。这不授权启动 Neon 同名工具。大批材料留在执行端，只回传影响决定的发现、反例、缺口和原件位置。
 - 任务书自包含原问题、最新纠正、硬约束、授权、写入范围、原始依据和交付条件。完成约定验收与项目必检即交回，不自加轮次或转派。主控协调共享记录。独立审稿只传该环节允许的材料。
 - 不假设执行者继承主控上下文。需要执行者用 pstack 时，点明执行端原件路径，要求先读当地 `harness-t3.md#tools` 或随任务书给出相应映射。跨机先确认目标端路径，不能照抄发起端路径。
 - **如何执行。** 同平台同设置优先原生子代理。T3 跨机、跨模型、指定设置或后台委派用 `delegate_task`，先按平台要求查能力。跨机指定环境与项目，重新确认目标机路径与可用工具。项目禁用工作树时用 `isolation: "shared"`。仅在用户明确要求时新建顶层会话。

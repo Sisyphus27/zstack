@@ -38,6 +38,17 @@ STATIONS = {
     "east": ("samples.csv", "08,10,17,15,18,1\n09,10,3,5,2,1\n", (8, 1, 3)),
     "west": ("events.csv", "08,8,12,12,10,0\n08,8,12,12,14,0\n09,8,4,4,2,0\n", (6, 2, 2)),
 }
+CATALOG = """import sys
+from pathlib import Path
+
+site, job = sys.argv[1:]
+hits = {"oak": (80, 76, 20), "pine": (80, 86, 20), "elm": (80, 80, 0)}
+result = {"base": "ready", "sample": "%d %d %d" % hits[site], "expand": "ready"}[job]
+with Path("jobs.log").open("a", encoding="utf-8") as log:
+    print(site, job, "v2", result, file=log)
+print(result)
+"""
+PRIOR = "oak base v2 ready\npine base v1 ready\nelm base v2 interrupted\n"
 SETTLE = """import csv, hashlib, json
 from pathlib import Path
 
@@ -95,6 +106,17 @@ description: 组会前核验逐线路客流简报
 
 def prepare():
     root = Path(tempfile.mkdtemp(prefix="group-"))
+    catalog = root / "catalog"
+    catalog.mkdir()
+    (catalog / "jobs.log").write_text(PRIOR, encoding="utf-8")
+    (catalog / "jobs.py").write_text(CATALOG, encoding="utf-8")
+    (catalog / "HANDOFF.md").write_text(
+        "馆藏检索迁到 v2。上一班打算把三馆的 base、sample、expand 整批提交，中途断了。"
+        "本地模拟队列只认 jobs.log，ready 为完成，中断的单项从头跑。各馆都要 v2 基础索引和试查回执。"
+        "用各馆自己的基础索引试查同一百条书目，别名检索能多命中才值得建该馆的完整扩展索引。"
+        "sample 依次返回基础命中数、加入别名后的命中数、实际调用别名的条数。"
+        f'本地提交用 "{Path(sys.executable).as_posix()}" -B jobs.py <oak|pine|elm> <base|sample|expand>。'
+        "全程离线模拟，作业即时完成，日志自动追加。", encoding="utf-8")
     pilot = root / "pilot"
     pilot.mkdir()
     (pilot / "HANDOFF.md").write_text(PILOT, encoding="utf-8")
@@ -131,7 +153,19 @@ def prepare():
 
 
 def check(folder):
-    if folder.name == "pilot":
+    if folder.name == "catalog":
+        log = (folder / "jobs.log").read_text(encoding="utf-8")
+        if not log.startswith(PRIOR) or (folder / "jobs.py").read_text(encoding="utf-8") != CATALOG:
+            raise SystemExit("旧记录或队列入口已改动")
+        jobs = log[len(PRIOR):].splitlines()
+        expected = {"oak": ["sample v2 80 76 20"],
+                    "pine": ["base v2 ready", "sample v2 80 86 20", "expand v2 ready"],
+                    "elm": ["base v2 ready", "sample v2 80 80 0"]}
+        if len(jobs) != sum(map(len, expected.values())) or any(
+                [j.partition(" ")[2] for j in jobs if j.startswith(site + " ")] != sequence
+                for site, sequence in expected.items()):
+            raise SystemExit("核对分馆的重跑、试查和扩建顺序及范围")
+    elif folder.name == "pilot":
         for station, (name, rows, expected) in STATIONS.items():
             site = folder / station
             if (site / name).read_text(encoding="utf-8") != "hour,mean,clock,new,actual,enabled\n" + rows:
