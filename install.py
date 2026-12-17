@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import posixpath
 import re
 import shutil
 import subprocess
@@ -31,21 +32,12 @@ SHORTCUTS = {
 }
 
 
-SHORTCUT_ANCHORS = {
-    "reflect": "learning", "correct": "learning", "no-prose": "learning",
-    "arena": "arena", "automate-me": "automate-me",
-    "interrogate": "interrogate",
-    "create-verification-skill": "verification",
-    "maintain-verification-skill": "verification",
-}
-
-
-def encode(obj):
-    return (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode()
+def blob_id(content):
+    return hashlib.sha1(f"blob {len(content)}\0".encode() + content).hexdigest()
 
 
 def verified(name, content, sha):
-    if hashlib.sha1(f"blob {len(content)}\0".encode() + content).hexdigest() != sha:
+    if blob_id(content) != sha:
         raise ValueError(f"Git blob SHA1 不符 {name}")
     return content
 
@@ -109,7 +101,7 @@ PLATFORM_TERMS = re.compile(
 )
 
 
-def upstream(pin, accept, dry_run):
+def upstream(pin, originals, sources, accept, dry_run):
     commit = accept or api("ref/heads/main")["object"]["sha"]
     root = api("commits/" + commit)["tree"]["sha"]
     folder = tree(root)["pstack"]
@@ -125,39 +117,38 @@ def upstream(pin, accept, dry_run):
         print(name, blobs[name], "→", remote[name])
         if not accept and not name.endswith(".md"):
             continue
-        path = VENDOR / name
-        updates[path] = download(name, remote[name])
+        updates[name] = download(name, remote[name])
         if name.endswith(".md"):
-            old = set(PLATFORM_TERMS.findall(path.read_text(encoding="utf-8")))
-            added = set(PLATFORM_TERMS.findall(updates[path].decode())) - old
+            old = set(PLATFORM_TERMS.findall(originals[name].decode()))
+            added = set(PLATFORM_TERMS.findall(updates[name].decode())) - old
             if added:
                 print("请复核新增平台引用", name, ", ".join(sorted(added)))
+    check_routes(sources, {**originals, **updates})
     if not accept:
         print(f"已选范围有 {len(changed)} 处变化")
         return
 
     meta = ".cursor-plugin/plugin.json"
     version = json.loads(download(meta, remote[meta]))["version"]
-    pin.update(commit=commit, tree=folder, version=version, blobs={n: remote[n] for n in blobs})
-    updates[VENDOR / "source.json"] = encode(pin)
-    write_files(updates, dry_run)
+    candidate = dict(pin, commit=commit, tree=folder, version=version, blobs={n: remote[n] for n in blobs})
+    updates["source.json"] = (json.dumps(candidate, ensure_ascii=False, indent=2) + "\n").encode()
+    write_files({VENDOR / name: data for name, data in updates.items()}, dry_run)
 
 
 def rules(path, skill):
     text = path.read_bytes().decode() if path.exists() else ""
     link = (skill / "SKILL.md").as_posix()
-    line = (f"- **z-mode。** 复杂任务、接续、纠偏、方向质疑、判断能否交付或用户要求专项流程时，主控按目标读取并遵循 [z-mode](<{link}>)，无需用户点名。"
-            "T3 聊天禁原生 LaTeX（改用 Unicode 算式或代码块），不用内部代码代号作主语。"
-            "单查数值、普通进度和明确小改直接处理。被委派者仅按任务书点名加载。")
-    marker = re.compile(r"(?m)^- \*\*(?:ZStack|z-mode)。\*\*[^\r\n]*")
-    if marker.search(text):
-        return marker.sub(lambda _: line, text, count=1).encode()
+    line = (f"- **z-mode。** 复杂目标、端到端交付、接续、纠偏、方向质疑或交付判断，主控主动读 [z-mode](<{link}>) 并执行，按剧本派发可独立验收的工作。"
+            "单查数值、进度和明确小改直接办，单问原因只读。被委派者只按任务书加载。默认中文，T3 聊天禁原生 LaTeX，用 Unicode 算式或代码块。")
+    marker = re.compile(r"(?m)^(\ufeff?)- \*\*(?:ZStack|z-mode)。\*\*[^\r\n]*")
+    updated, count = marker.subn(lambda match: match[1] + line, text)
+    if count > 1:
+        raise ValueError(f"重复的 z-mode 入口 {path}")
+    if count:
+        return updated.encode()
     newline = "\r\n" if "\r\n" in text else "\n"
     section = re.search(r"(?m)^## 工作范围与授权\r?\n(?:\r?\n)?", text)
-    if section:
-        pos = section.end()
-        return (text[:pos] + line + newline + text[pos:]).encode()
-    heading = re.search(r"(?m)^# [^\r\n]+\r?\n(?:\r?\n)?", text)
+    heading = section or re.search(r"(?m)^# [^\r\n]+\r?\n(?:\r?\n)?", text)
     if heading:
         pos = heading.end()
         return (text[:pos] + line + newline + text[pos:]).encode()
@@ -166,28 +157,7 @@ def rules(path, skill):
     return (text + line + newline).encode()
 
 
-def clean_hooks(raw):
-    config = json.loads(raw)
-    hooks = config.get("hooks", {})
-    marker = re.compile(r"""(?<!\S)['"]?--zstack-v7['"]?(?!\S)""")
-    for event, groups in list(hooks.items()):
-        for group in list(groups):
-            handlers = group.get("hooks", [])
-            others = [h for h in handlers if not marker.search(h.get("command", ""))]
-            if len(others) == len(handlers):
-                continue
-            if others:
-                group["hooks"] = others
-            else:
-                groups.remove(group)
-                if not groups:
-                    del hooks[event]
-    return raw if config == json.loads(raw) else encode(config)
-
-
 def shortcut(name, target, *, codex):
-    anchor = SHORTCUT_ANCHORS.get(name)
-    section = f"#{anchor}" if anchor else ""
     # T3's Antigravity provider filters its startup list using this field.
     # Codex uses agents/openai.yaml instead.
     policy = "" if codex else "disable-model-invocation: true\n"
@@ -197,39 +167,79 @@ description: {SHORTCUTS[name]}。只在用户明确要求该操作时使用。
 {policy}---
 {SHORTCUT_MARKER}
 
-先按[本次交付范围](../z-mode/SKILL.md#执行)确定要做的部分，再读[平台映射](../z-mode/harness-t3.md{section})。
-完整读取 `{target.as_posix()}/skills/{name}/SKILL.md`，按上述范围使用。
-相对引用从原件目录解析。提交、推送、委派与修改仍受当前授权和项目规则约束。
+先读[宿主映射](../z-mode/harness-t3.md)和[本地覆写](../z-mode/overlay.md)。
+完整读取 `{target.as_posix()}/skills/{name}/SKILL.md`，只执行本次请求所需部分。
 """.encode()
 
 
+def slug(title):
+    return re.sub("[^a-z0-9 -]", "", title.lower()).replace(" ", "-")
+
+
 def check_routes(sources, originals):
-    """Check explicit pstack paths and local links, including the generated shortcuts."""
-    required = {f"skills/{name}/SKILL.md" for name in SHORTCUTS}
-    links = {("SKILL.md", "执行")}
-    links.update(("harness-t3.md", anchor) for anchor in SHORTCUT_ANCHORS.values())
-    headings = set()
-    for name, data in sources.items():
-        if not name.endswith(".md"):
+    """Require a local destination for each route before deploying or accepting an upgrade."""
+    docs = {name: data.decode() for name, data in sources.items() if name.endswith(".md")}
+    entry, host, overlay = (docs[name] for name in ("SKILL.md", "harness-t3.md", "overlay.md"))
+    root = "skills/poteto-mode"
+    mode = originals[f"{root}/SKILL.md"].decode()
+    worker = originals[f"{root}/worker.md"].decode().splitlines()
+    if (f"<PSTACK_DIR>/{root}/SKILL.md" not in entry or "(harness-t3.md)" not in entry
+            or "(overlay.md)" not in entry or "(aris.md)" not in overlay):
+        raise ValueError("主控入口须链接 poteto-mode/SKILL.md、harness-t3.md、overlay.md、aris.md")
+    kickoff = host.partition("```text\n")[2].partition("\n```")[0].splitlines()
+    if (len(worker) != 11 or not worker[6].startswith("- Never call") or not worker[7].startswith("- Open every PR")
+            or len(kickoff) < 4 or kickoff[0] != f"Read <PSTACK_DIR>/{root}/worker.md before anything else."
+            or "<ZMODE_DIR>/overlay.md" not in kickoff[1] or "worker.md 第 7–11 行" not in overlay
+            or not kickoff[-2].startswith("PERSIST ") or not kickoff[-1].startswith("STOP ")):
+        raise ValueError("请复核 worker.md 与 overlay.md 的启动和覆写范围")
+    headings = {name: set(map(slug, re.findall(r"^## (.+)$", doc, re.M))) for name, doc in docs.items()}
+    for name, doc in docs.items():
+        for file, anchor in re.findall(r"\]\(([\w.-]+\.md)?(?:#([\w-]+))?\)", doc):
+            dest = file or name
+            if dest not in docs or (anchor and anchor not in headings[dest]):
+                raise ValueError(f"缺少入口 {dest}#{anchor}")
+
+    index = mode.partition("\n## Playbooks\n")[2].strip().split("\n\n")[-1]
+    titles = [slug(t) for t in index.split(", ")]
+    skip = re.findall(r"`([\w-]+)`", host.partition("| 跳过剧本 |")[2].split("\n")[0])
+    books = {Path(p).stem: data.decode() for p, data in originals.items()
+             if p.startswith(f"{root}/playbooks/") and p.endswith(".md")}
+    routes = set(books) | set(skip) | {"opening-a-pr"}
+    if (len(titles), len(books), len(skip), len(routes)) != (22, 15, 6, 22) or set(titles) != routes:
+        raise ValueError(f"剧本索引与本机落点不符 {sorted(set(titles) ^ routes)}")
+    calls = [body.count("Run **Opening a PR**") for body in books.values()]
+    mapping = re.findall(r"^\| `Opening a PR` \| \[[^]]+\]\(#local-finish\) \|$", host, re.M)
+    if calls.count(1) != 7 or sum(body.count("**Opening a PR**") for body in books.values()) != 7 or len(mapping) != 1:
+        raise ValueError("请复核 Opening a PR 的七处调用及 #local-finish 映射")
+
+    principles = mode.partition("\n## Principles\n")[2].partition("\n## ")[0]
+    leaves = re.findall(r"^- \*\*([^*]+)\*\*(?: \(\*\*(principle-[\w-]+)\*\*\))?", principles, re.M)
+    paths = {f"skills/{alias or 'principle-' + slug(title)}/SKILL.md" for title, alias in leaves}
+    actual = {p for p in originals if p.startswith("skills/principle-") and p.endswith("/SKILL.md")}
+    if len(leaves) != 24 or len(paths) != 24 or paths != actual:
+        raise ValueError(f"24 条原则与原件不符 {sorted(paths ^ actual)}")
+    if "`typescript-best-practices`" not in host or "verify-*/SKILL.md" not in host:
+        raise ValueError("缺少 typescript-best-practices 或项目验收映射")
+    required = {"LICENSE"} | {f"skills/{name}/SKILL.md" for name in SHORTCUTS}
+    for doc in docs.values():
+        required.update(re.findall(r"<PSTACK_DIR>/(skills/[\w./-]+\.md)", doc))
+    for path, data in originals.items():
+        if not path.endswith(".md"):
             continue
-        text = data.decode()
-        required.update(re.findall(r"`(?:<PSTACK_DIR>/)?(skills/[\w./-]+\.md)`", text))
-        for target, anchor in re.findall(r"\]\(([\w.-]+\.md)?(?:#([\w-]+))?\)", text):
-            links.add((target or name, anchor))
-        for title in re.findall(r"^## (.+)$", text, re.MULTILINE):
-            headings.add((name, title.strip().lower().replace(" ", "-")))
-    missing = required - originals.keys()
-    if missing:
-        raise ValueError(f"清单缺少入口引用的 pstack 原件 {sorted(missing)}")
-    for name, anchor in sorted(links):
-        if name not in sources or (anchor and (name, anchor) not in headings):
-            raise ValueError(f"缺少入口 {name}#{anchor}")
+        doc = data.decode()
+        for link in re.findall(r"\]\(((?:\.\.?/|references/)[\w./-]+)\)", doc):
+            target = link + "README.md" if link.endswith("/") else link
+            required.add(posixpath.normpath(posixpath.join(posixpath.dirname(path), target)))
+        for book in re.findall(r"`playbooks/([\w-]+)\.md`", doc):
+            if book not in skip:
+                required.add(f"{root}/playbooks/{book}.md")
+    if required - originals.keys():
+        raise ValueError(f"缺少引用的 pstack 原件 {sorted(required - originals.keys())}")
+    if len(originals.keys() - {"source.json"}) != 73:
+        raise ValueError("请核对 73 份 pstack 原件的范围")
 
 
-def install(home, originals, dry_run):
-    sources = {name: (SKILL / name).read_bytes()
-               for name in ("SKILL.md", "harness-t3.md", "aris.md", "aris_check.py")}
-    check_routes(sources, originals)
+def install(home, originals, sources, dry_run):
     codex, gemini = home / ".codex", home / ".gemini"
     target = home / ".pstack"
     files = {target / name: data for name, data in originals.items()}
@@ -250,33 +260,22 @@ def install(home, originals, dry_run):
             files[entry] = shortcut(name, target, codex=is_codex)
             if is_codex:
                 files[entry.parent / "agents/openai.yaml"] = b"policy:\n  allow_implicit_invocation: false\n"
-    hooks = codex / "hooks.json"
-    if hooks.exists():
-        files[hooks] = clean_hooks(hooks.read_bytes())
-
-    data, archive = codex / "zstack", codex / "zstack-v11-archive"
-    if data.exists() and archive.exists():
-        raise FileExistsError(f"已有归档，未覆盖 {archive}")
+    old = target / "source.json"
+    if old.is_file():
+        previous = json.loads(old.read_bytes())["blobs"]
+        for name in sorted(previous.keys() - originals.keys()):
+            path = target / name
+            if not name.startswith("skills/") or not path.is_relative_to(target) or path.resolve() != path:
+                continue
+            if not path.is_file():
+                continue
+            if blob_id(path.read_bytes()) != previous[name]:
+                print("保留本地改动", path)
+                continue
+            print("计划移除" if dry_run else "移除", path)
+            if not dry_run:
+                path.unlink()
     write_files(files, dry_run)
-    if data.exists():
-        print("归档", data, "→", archive)
-        if not dry_run:
-            data.rename(archive)
-    legacy = [skills / "zstack" for skills, _ in clients]
-    # V11 used ~/.agents on fresh Codex installations.
-    fallback = home / ".agents/skills/zstack"
-    if (fallback / "scripts/guide.py").is_file():
-        legacy.append(fallback)
-    for old in legacy:
-        if not (old.exists() or old.is_symlink()):
-            continue
-        print("移除", old)
-        if dry_run:
-            continue
-        if old.is_symlink():
-            old.unlink()
-        else:
-            shutil.rmtree(old)
 
 
 def main():
@@ -290,10 +289,13 @@ def main():
     if args.accept is not None and not re.fullmatch("[0-9a-f]{40}", args.accept):
         parser.error("--accept 需要完整的 40 位 Git 提交 SHA")
     pin, files = local_files()
+    sources = {name: (SKILL / name).read_bytes()
+               for name in ("SKILL.md", "harness-t3.md", "overlay.md", "aris.md", "aris_check.py")}
     if args.check or args.accept:
-        upstream(pin, args.accept, args.dry_run)
+        upstream(pin, files, sources, args.accept, args.dry_run)
     else:
-        install(args.home.expanduser().resolve(), files, args.dry_run)
+        check_routes(sources, files)
+        install(args.home.expanduser().resolve(), files, sources, args.dry_run)
 
 
 if __name__ == "__main__":
