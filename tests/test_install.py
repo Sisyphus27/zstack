@@ -100,6 +100,8 @@ class InstallTests(unittest.TestCase):
     def test_both_clients_load_the_worker_and_overlay(self):
         self.install()
         mode = self.home / ".pstack/skills/poteto-mode"
+        codex_zmode = (self.codex / "skills/z-mode").as_posix()
+        gemini_zmode = (self.gemini / "config/skills/z-mode").as_posix()
         self.assertTrue((mode / "worker.md").is_file())
         for skills in (self.codex / "skills", self.gemini / "config/skills"):
             folder = skills / "z-mode"
@@ -107,10 +109,16 @@ class InstallTests(unittest.TestCase):
             self.assertIn(f"{mode.as_posix()}/SKILL.md", entry)
             self.assertIn("(overlay.md)", entry)
             host = (folder / "harness-t3.md").read_text(encoding="utf-8")
+            for marker in ("<PSTACK_DIR>", "<CODEX_ZMODE_DIR>", "<GEMINI_ZMODE_DIR>", "<ZMODE_DIR>"):
+                self.assertNotIn(marker, host)
             kickoff = host.split("```text\n")[1].split("```")[0].splitlines()
             self.assertEqual(kickoff[0], f"Read {mode.as_posix()}/worker.md before anything else.")
-            self.assertIn(f"{folder.as_posix()}/overlay.md", kickoff[1])
-            self.assertEqual([s.split()[0] for s in kickoff[-2:]], ["PERSIST", "STOP"])
+            self.assertNotIn("z-mode/worker.md", "\n".join(kickoff))
+            self.assertIn(f"{codex_zmode}/overlay.md", kickoff[1])
+            self.assertIn(f"{codex_zmode}/harness-t3.md", kickoff[1])
+            self.assertIn(f"{gemini_zmode}/overlay.md", kickoff[1])
+            self.assertIn(f"{gemini_zmode}/harness-t3.md", kickoff[1])
+            self.assertEqual([s.split()[0] for s in kickoff[-3:]], ["PERSIST", "STOP-WHEN", "STOP"])
             self.assertIn("worker.md 第 7–11 行", (folder / "overlay.md").read_text(encoding="utf-8"))
 
     def test_upstream_index_and_local_exceptions(self):
@@ -232,11 +240,19 @@ class InstallTests(unittest.TestCase):
         host = repo / "skills/z-mode/harness-t3.md"
         content = host.read_text(encoding="utf-8")
         for token in ("## Delegation", "## Local finish", "Opening a PR", "autonomous-run",
-                      "typescript-best-practices", "<ZMODE_DIR>/overlay.md", "worker.md before", "PERSIST ", "STOP "):
+                      "typescript-best-practices", "<CODEX_ZMODE_DIR>/overlay.md", "<GEMINI_ZMODE_DIR>/overlay.md",
+                      "worker.md before", "PERSIST ", "STOP-WHEN ", "STOP "):
             with self.subTest(token=token):
                 host.write_bytes(content.replace(token, "missing").encode())
                 self.install(root=repo, success=False)
                 self.assertFalse(self.home.exists())
+        for bad_line in (
+            content.replace("<PSTACK_DIR>/skills/poteto-mode/worker.md", "<CODEX_ZMODE_DIR>/worker.md"),
+            content.replace("<CODEX_ZMODE_DIR>/overlay.md", "<GEMINI_ZMODE_DIR>/overlay.md"),
+        ):
+            host.write_bytes(bad_line.encode())
+            self.install(root=repo, success=False)
+            self.assertFalse(self.home.exists())
         host.write_bytes(content.encode())
         (host.parent / "overlay.md").unlink()
         self.assertIn("overlay.md", self.install(root=repo, success=False))

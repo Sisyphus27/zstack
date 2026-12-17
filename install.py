@@ -188,10 +188,14 @@ def check_routes(sources, originals):
         raise ValueError("主控入口须链接 poteto-mode/SKILL.md、harness-t3.md、overlay.md、aris.md")
     kickoff = host.partition("```text\n")[2].partition("\n```")[0].splitlines()
     if (len(worker) != 11 or not worker[6].startswith("- Never call") or not worker[7].startswith("- Open every PR")
-            or len(kickoff) < 4 or kickoff[0] != f"Read <PSTACK_DIR>/{root}/worker.md before anything else."
-            or "<ZMODE_DIR>/overlay.md" not in kickoff[1] or "worker.md 第 7–11 行" not in overlay
-            or not kickoff[-2].startswith("PERSIST ") or not kickoff[-1].startswith("STOP ")):
-        raise ValueError("请复核 worker.md 与 overlay.md 的启动和覆写范围")
+            or len(kickoff) < 5 or kickoff[0] != f"Read <PSTACK_DIR>/{root}/worker.md before anything else."
+            or "z-mode/worker.md" in "\n".join(kickoff)
+            or "<CODEX_ZMODE_DIR>/overlay.md" not in kickoff[1] or "<CODEX_ZMODE_DIR>/harness-t3.md" not in kickoff[1]
+            or "<GEMINI_ZMODE_DIR>/overlay.md" not in kickoff[1] or "<GEMINI_ZMODE_DIR>/harness-t3.md" not in kickoff[1]
+            or "worker.md 第 7–11 行" not in overlay
+            or not kickoff[-3].startswith("PERSIST ") or not kickoff[-2].startswith("STOP-WHEN ")
+            or not kickoff[-1].startswith("STOP ")):
+        raise ValueError("请复核 worker.md、目标端路径、三栏停机线与 overlay.md 的覆写范围")
     headings = {name: set(map(slug, re.findall(r"^## (.+)$", doc, re.M))) for name, doc in docs.items()}
     for name, doc in docs.items():
         for file, anchor in re.findall(r"\]\(([\w.-]+\.md)?(?:#([\w-]+))?\)", doc):
@@ -243,6 +247,8 @@ def install(home, originals, sources, dry_run):
     codex, gemini = home / ".codex", home / ".gemini"
     target = home / ".pstack"
     files = {target / name: data for name, data in originals.items()}
+    codex_zmode = (codex / "skills/z-mode").as_posix().encode()
+    gemini_zmode = (gemini / "config/skills/z-mode").as_posix().encode()
     clients = [(codex / "skills", codex / "AGENTS.md"),
                (gemini / "config/skills", gemini / "GEMINI.md")]
     for skills, path in clients:
@@ -250,6 +256,8 @@ def install(home, originals, sources, dry_run):
         is_codex = skills == codex / "skills"
         for name, source in sources.items():
             files[skill / name] = (source.replace(b"<PSTACK_DIR>", target.as_posix().encode())
+                                   .replace(b"<CODEX_ZMODE_DIR>", codex_zmode)
+                                   .replace(b"<GEMINI_ZMODE_DIR>", gemini_zmode)
                                    .replace(b"<ZMODE_DIR>", skill.as_posix().encode()))
         files[path] = rules(path, skill)
         for name in SHORTCUTS:

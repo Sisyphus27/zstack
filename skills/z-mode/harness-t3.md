@@ -9,9 +9,8 @@
 | `Task`、`poteto-agent`、`generalPurpose` | 获准后同平台同设置用 `spawn_agent`。跨提供商、指定设置或后台任务用 `delegate_task`，首次先查 `orchestrator_capabilities`，按返回的 `next` 接收结果。 |
 | `readonly`、`file_attachments`、`run_in_background` | 按权限设置角色，任务书列读写边界和文件路径。用宿主回传机制，不轮询 T3 委派。 |
 | `pstack-models.mdc`、`setup-pstack`、模型名 | Codex 可直接执行。Neon 按 `codex-orchestration` 协调，实质任务默认交 `gpt-6.3-astra`。按当前授权和能力选档，不静默改派。 |
-| `resume` | 原生用 `followup_task`。T3 续作用 `t3_thread_send(threadId=childThreadId, freshContext=false)`，独立审查和复审新用 `delegate_task`。 |
+| `resume`、`agent-transcripts/` | 续作用 `followup_task` 或 `t3_thread_send(threadId=childThreadId, freshContext=false)`，独立复审新开 `delegate_task`；记录仅查获准的 `t3_thread_read`。 |
 | `cloud`、`cloud_base_branch`、worktree | 跳过云端步骤。本机用 `shared`，写入分区，无法分开就串行。必须隔离而做不到时停该项。 |
-| `agent-transcripts/` | 仅查授权的关联记录，T3 用 `t3_thread_read`。 |
 | `control-ui`、`control-cli`、`typescript-best-practices` | 优先用项目 `.agents/skills/verify-*/SKILL.md` 和真实入口，TypeScript 另查项目规范与类型检查。 |
 | `create-skill`、`.cursor/skills/` | Codex 用 `skill-creator`。项目技能放 `.agents/skills/`，仅按要求创建或维护验收。 |
 | `deslop`、`no-comments` | 核对本次差异和项目格式规范，不批量删注释。 |
@@ -21,14 +20,15 @@
 
 ## Delegation
 
-每份任务书从以下首行开始，按执行端替换绝对路径。另列所需技能和项目必检。
+按目标执行端直接复制对应路径（`worker.md` 始终在 `.pstack` 下，勿推算到 `z-mode/`）；跨机先核对目标机路径。另列所需技能与项目必检。
 
 ```text
 Read <PSTACK_DIR>/skills/poteto-mode/worker.md before anything else.
-再读 <ZMODE_DIR>/overlay.md，按其中的覆写替代 worker.md 第 7–11 行。工具映射见 <ZMODE_DIR>/harness-t3.md。
-主控原件 <PSTACK_DIR>/skills/poteto-mode/SKILL.md。目标、最新纠正、角色、一手依据、产物与验收方式。
-PERSIST  写入白名单、可自主换法的范围、实测与修订要求。
-STOP     禁读禁写对象、禁止操作与必须交回的决定。
+再读目标端覆写与映射（覆写 worker.md 第 7–11 行）：Codex 用 <CODEX_ZMODE_DIR>/overlay.md 与 <CODEX_ZMODE_DIR>/harness-t3.md；Neon 用 <GEMINI_ZMODE_DIR>/overlay.md 与 <GEMINI_ZMODE_DIR>/harness-t3.md。
+主控原件 <PSTACK_DIR>/skills/poteto-mode/SKILL.md。目标、最新纠正、角色、一手依据与产物。
+PERSIST   写入白名单、可自主换法的范围与实测修订要求。
+STOP-WHEN 本次达标即停的验收证据，以及明显微小或已闭环项的免检范围。
+STOP      禁读禁写对象、禁止操作与必须交回的决定。
 ```
 
 ## Local finish
