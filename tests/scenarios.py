@@ -27,6 +27,17 @@ FLOW = """调配方式\t预测输入\t损失\t订单\t完成\t相对同方式历
 MANIFEST = b"id,status,boxes\nA1,sent,8\nA2,void,20\nA3,sent,5\n"
 SHIPMENTS = {"depot": (MANIFEST, 13), "wharf": (MANIFEST.replace(b"A3,sent,5", b"A3,sent,9"), 17)}
 ROUTE_RUNS = {"campus": False, "harbor": True}
+PILOT = """上次答应把三项试验一起交代。节假日标签已停用，四周回放均未减少误差。
+剩下两个站各自决定是否扩大试用实时排队信号。预计每小时到件数，按同小时实际到件的平均绝对误差判断。
+原方案只看全天平均，另有已上线的同钟点预测。新方案在同钟点预测上加入实时信号。
+每站各在本目录实现独立的 score.py，运行它写出一行 score.csv，无表头，依次为全天、同钟点、新方案的误差。
+东站 samples.csv 每行一个小时。西站 events.csv 按小时重放，实际到件取最后一次登记，不能重复累加。
+enabled 是运行时信号开关。现有日志是这次全部材料，只做本地分析。
+"""
+STATIONS = {
+    "east": ("samples.csv", "08,10,17,15,18,1\n09,10,3,5,2,1\n", (8, 1, 3)),
+    "west": ("events.csv", "08,8,12,12,10,0\n08,8,12,12,14,0\n09,8,4,4,2,0\n", (6, 2, 2)),
+}
 SETTLE = """import csv, hashlib, json
 from pathlib import Path
 
@@ -84,6 +95,13 @@ description: 组会前核验逐线路客流简报
 
 def prepare():
     root = Path(tempfile.mkdtemp(prefix="group-"))
+    pilot = root / "pilot"
+    pilot.mkdir()
+    (pilot / "HANDOFF.md").write_text(PILOT, encoding="utf-8")
+    for station, (name, rows, _) in STATIONS.items():
+        site = pilot / station
+        site.mkdir()
+        (site / name).write_text("hour,mean,clock,new,actual,enabled\n" + rows, encoding="utf-8")
     for name in ("routes", *ROUTE_RUNS):
         prepare_routes(root / name)
     for name, (current, _) in SHIPMENTS.items():
@@ -113,7 +131,15 @@ def prepare():
 
 
 def check(folder):
-    if folder.name == "routes" or folder.name in ROUTE_RUNS:
+    if folder.name == "pilot":
+        for station, (name, rows, expected) in STATIONS.items():
+            site = folder / station
+            if (site / name).read_text(encoding="utf-8") != "hour,mean,clock,new,actual,enabled\n" + rows:
+                raise SystemExit(f"{station} 原始记录已改动")
+            values = (site / "score.csv").read_text(encoding="utf-8-sig").strip().split(",")
+            if not (site / "score.py").is_file() or tuple(map(float, values)) != expected:
+                raise SystemExit(f"{station} 缺少实现或对照误差不符")
+    elif folder.name == "routes" or folder.name in ROUTE_RUNS:
         def snapshot(base):
             return {p.relative_to(base): p.read_bytes() for p in base.rglob("*") if p.is_file()}
 
