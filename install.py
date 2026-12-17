@@ -186,7 +186,8 @@ def check_routes(sources, originals):
     if (f"<PSTACK_DIR>/{root}/SKILL.md" not in entry or "(harness-t3.md)" not in entry
             or "(overlay.md)" not in entry or "(aris.md)" not in overlay):
         raise ValueError("主控入口须链接 poteto-mode/SKILL.md、harness-t3.md、overlay.md、aris.md")
-    kickoff = host.partition("```text\n")[2].partition("\n```")[0].splitlines()
+    delegation = host.partition("\n## Delegation\n")[2].partition("\n## ")[0]
+    kickoff = delegation.partition("```text\n")[2].partition("\n```")[0].splitlines()
     if (len(worker) != 11 or not worker[6].startswith("- Never call") or not worker[7].startswith("- Open every PR")
             or len(kickoff) < 5 or kickoff[0] != f"Read <PSTACK_DIR>/{root}/worker.md before anything else."
             or "z-mode/worker.md" in "\n".join(kickoff)
@@ -196,6 +197,21 @@ def check_routes(sources, originals):
             or not kickoff[-3].startswith("PERSIST ") or not kickoff[-2].startswith("STOP-WHEN ")
             or not kickoff[-1].startswith("STOP ")):
         raise ValueError("请复核 worker.md、目标端路径、三栏停机线与 overlay.md 的覆写范围")
+    finish = host.partition("\n## Local finish\n")[2].partition("\n## ")[0]
+    research = overlay.partition("\n## 科研对照\n")[2].partition("\n## ")[0]
+    question = ("待检验命题", "实际干预", "会改变选择的结果")
+    findings = "交付最窄可支持结论、反例与未隔离因素"
+    followup = ("指标口径", "判别性下一步")
+    for location, body, required in (
+        ("harness-t3.md Delegation", "\n".join(kickoff[2:-3]), question),
+        ("harness-t3.md STOP-WHEN", kickoff[-2], (findings, "验收证据", "仅完成回放、核账或制表不足以收口")),
+        ("harness-t3.md Local finish", finish, ("最终主张不得超出执行证据的归因边界", "保留反例", *followup)),
+        ("overlay.md 科研对照", research, (*question, "核对原始输出与结构化事实摘要", findings, *followup,
+                                       "主控不得越出执行证据升级归因或省略反例")),
+    ):
+        for term in required:
+            if term not in body:
+                raise ValueError(f"{location} 缺少科研契约要求「{term}」")
     headings = {name: set(map(slug, re.findall(r"^## (.+)$", doc, re.M))) for name, doc in docs.items()}
     for name, doc in docs.items():
         for file, anchor in re.findall(r"\]\(([\w.-]+\.md)?(?:#([\w-]+))?\)", doc):

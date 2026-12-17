@@ -25,12 +25,12 @@
 ```text
 Read <PSTACK_DIR>/skills/poteto-mode/worker.md before anything else.
 再读目标端覆写与映射（覆写 worker.md 第 7–11 行）：Codex 用 <CODEX_ZMODE_DIR>/overlay.md 与 <CODEX_ZMODE_DIR>/harness-t3.md；Neon 用 <GEMINI_ZMODE_DIR>/overlay.md 与 <GEMINI_ZMODE_DIR>/harness-t3.md。
-主控原件 <PSTACK_DIR>/skills/poteto-mode/SKILL.md。目标、最新纠正、角色、一手依据与产物。
+主控原件 <PSTACK_DIR>/skills/poteto-mode/SKILL.md。目标、最新纠正、角色、一手依据与产物。科研任务写明待检验命题、实际干预与会改变选择的结果。
 PERSIST   写入白名单、可自主换法的范围与实测修订要求。
-STOP-WHEN 本次达标即停的验收证据，以及明显微小或已闭环项的免检范围。
+STOP-WHEN 本次达标即停的验收证据，以及明显微小或已闭环项的免检范围。科研须交付最窄可支持结论、反例与未隔离因素，仅完成回放、核账或制表不足以收口。
 STOP      禁读禁写对象、禁止操作与必须交回的决定。
 ```
 
 ## Local finish
 
-核对本次差异和真实产物。修复须同入口复现并回归，重构核对行为等价，数字回查原始数据。主控复核决定性证据，交付可打开的成果并指出未验项。
+核对本次差异和真实产物。修复须同入口复现并回归，重构核对行为等价，数字回查原始数据。主控复核决定性证据，交付可打开的成果并指出未验项。科研最终主张不得超出执行证据的归因边界，保留反例、指标口径与判别性下一步。

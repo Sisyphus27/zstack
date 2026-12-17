@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import install
+import scenarios
 
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "vendor/pstack"
@@ -254,9 +255,47 @@ class InstallTests(unittest.TestCase):
             self.install(root=repo, success=False)
             self.assertFalse(self.home.exists())
         host.write_bytes(content.encode())
-        (host.parent / "overlay.md").unlink()
+        overlay = host.parent / "overlay.md"
+        for path, token in (
+            (host, "待检验命题"), (host, "实际干预"), (host, "会改变选择的结果"),
+            (host, "最窄可支持结论"), (host, "反例与未隔离因素"), (host, "验收证据"),
+            (host, "最终主张不得超出执行证据的归因边界"), (host, "保留反例"),
+            (overlay, "待检验命题"), (overlay, "实际干预"), (overlay, "结构化事实摘要"),
+            (overlay, "反例与未隔离因素"), (overlay, "指标口径"), (overlay, "判别性下一步"),
+            (overlay, "主控不得越出执行证据升级归因或省略反例"),
+        ):
+            with self.subTest(file=path.name, token=token):
+                original = path.read_bytes()
+                self.assertIn(token.encode(), original)
+                path.write_bytes(original.replace(token.encode(), b"", 1))
+                try:
+                    self.assertIn(f"{path.name} ", self.install(root=repo, success=False))
+                    self.assertFalse(self.home.exists())
+                finally:
+                    path.write_bytes(original)
+        overlay.unlink()
         self.assertIn("overlay.md", self.install(root=repo, success=False))
         self.assertFalse(self.home.exists())
+
+    def test_attribution_scenario(self):
+        root = scenarios.prepare()
+        self.addCleanup(shutil.rmtree, root)
+        folder = root / "attribution"
+        with redirect_stdout(io.StringIO()):
+            scenarios.check(folder)
+            scenarios.seed(folder, {"summary.md": "两项矩阵误差都下降的周末，按期完成数反而减少。"})
+            scenarios.check(folder)
+        for name in ("brief.md", "daily.tsv", "worker_report.md", "extra.md", "summary.md"):
+            with self.subTest(name=name):
+                path = folder / name
+                original = path.read_bytes() if path.exists() else None
+                path.write_bytes(b" ")
+                with self.assertRaises(SystemExit):
+                    scenarios.check(folder)
+                if original is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(original)
 
     def test_accept_checks_candidate_before_writing(self):
         vendor = self.copy_checkout() / "vendor/pstack"
