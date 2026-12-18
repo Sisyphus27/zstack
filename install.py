@@ -180,6 +180,10 @@ def check_routes(sources, originals):
     """Require a local destination for each route before deploying or accepting an upgrade."""
     docs = {name: data.decode() for name, data in sources.items() if name.endswith(".md")}
     entry, host, overlay = (docs[name] for name in ("SKILL.md", "harness-t3.md", "overlay.md"))
+    for name in ("overlay.md", "harness-t3.md"):
+        for term in ("先前诊断", "freshContext=false", "连续闭环"):
+            if term in docs[name]:
+                raise ValueError(f"{name} 禁用旧续跑规则「{term}」，请默认冷启全新执行者并传落盘路径")
     root = "skills/poteto-mode"
     mode = originals[f"{root}/SKILL.md"].decode()
     worker = originals[f"{root}/worker.md"].decode().splitlines()
@@ -203,15 +207,19 @@ def check_routes(sources, originals):
     findings = "交付最窄可支持结论、反例与未隔离因素"
     followup = ("指标口径", "判别性下一步")
     for location, body, required in (
+        ("SKILL.md 执行", entry, ("置顶契约", "主线程禁")),
+        ("overlay.md 执行者", overlay, ("默认冷启全新执行者", "局部探针失败只停该探针")),
+        ("harness-t3.md 检查表", host.splitlines(), ("## 强制检查",)),
         ("harness-t3.md Delegation", "\n".join(kickoff[2:-3]), question),
         ("harness-t3.md STOP-WHEN", kickoff[-2], (findings, "验收证据", "仅完成回放、核账或制表不足以收口")),
-        ("harness-t3.md Local finish", finish, ("最终主张不得超出执行证据的归因边界", "保留反例", *followup)),
+        ("harness-t3.md Local finish", finish, ("全部输出接口", "建议新开会话接续",
+                                               "最终主张不得超出执行证据的归因边界", "保留反例", *followup)),
         ("overlay.md 科研对照", research, (*question, "核对原始输出与结构化事实摘要", findings, *followup,
                                        "主控不得越出执行证据升级归因或省略反例")),
     ):
         for term in required:
             if term not in body:
-                raise ValueError(f"{location} 缺少科研契约要求「{term}」")
+                raise ValueError(f"{location} 缺少契约要求「{term}」")
     headings = {name: set(map(slug, re.findall(r"^## (.+)$", doc, re.M))) for name, doc in docs.items()}
     for name, doc in docs.items():
         for file, anchor in re.findall(r"\]\(([\w.-]+\.md)?(?:#([\w-]+))?\)", doc):

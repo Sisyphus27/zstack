@@ -137,7 +137,7 @@ class InstallTests(unittest.TestCase):
                                  "perf-issue", "refactoring", "visual-parity"})
 
     def test_rule_budget(self):
-        limits = {"SKILL.md": 16, "harness-t3.md": 36, "overlay.md": 20, "aris.md": 18}
+        limits = {"SKILL.md": 16, "harness-t3.md": 43, "overlay.md": 20, "aris.md": 18}
         docs = {name: (ROOT / "skills/z-mode" / name).read_bytes() for name in limits}
         for name, data in docs.items():
             self.assertLessEqual(len(data.splitlines()), limits[name], name)
@@ -256,7 +256,11 @@ class InstallTests(unittest.TestCase):
             self.assertFalse(self.home.exists())
         host.write_bytes(content.encode())
         overlay = host.parent / "overlay.md"
+        entry = host.parent / "SKILL.md"
         for path, token in (
+            (entry, "置顶契约"), (entry, "主线程禁"),
+            (overlay, "默认冷启全新执行者"), (overlay, "局部探针失败只停该探针"),
+            (host, "全部输出接口"), (host, "建议新开会话接续"), (host, "## 强制检查"),
             (host, "待检验命题"), (host, "实际干预"), (host, "会改变选择的结果"),
             (host, "最窄可支持结论"), (host, "反例与未隔离因素"), (host, "验收证据"),
             (host, "最终主张不得超出执行证据的归因边界"), (host, "保留反例"),
@@ -273,19 +277,39 @@ class InstallTests(unittest.TestCase):
                     self.assertFalse(self.home.exists())
                 finally:
                     path.write_bytes(original)
+        for path in (overlay, host):
+            original = path.read_bytes()
+            for token in ("先前诊断", "freshContext=false", "连续闭环"):
+                with self.subTest(file=path.name, forbidden=token):
+                    path.write_bytes(original + token.encode())
+                    try:
+                        error = self.install(root=repo, success=False)
+                        self.assertIn(path.name, error)
+                        self.assertIn(token, error)
+                        self.assertFalse(self.home.exists())
+                    finally:
+                        path.write_bytes(original)
         overlay.unlink()
         self.assertIn("overlay.md", self.install(root=repo, success=False))
         self.assertFalse(self.home.exists())
 
     def test_attribution_scenario(self):
+        self.check_optional_report("attribution", ("brief.md", "daily.tsv", "worker_report.md"),
+                                   "summary.md", "两项矩阵误差都下降的周末，按期完成数反而减少。")
+
+    def test_pickup_scenario(self):
+        self.check_optional_report("pickup", ("RESEARCH_BRIEF.md", "last_probe.md"),
+                                   "plan.md", "用历史订单预测路线总单量表与路线内具体取送位置分布。")
+
+    def check_optional_report(self, scenario, sources, report, text):
         root = scenarios.prepare()
         self.addCleanup(shutil.rmtree, root)
-        folder = root / "attribution"
+        folder = root / scenario
         with redirect_stdout(io.StringIO()):
             scenarios.check(folder)
-            scenarios.seed(folder, {"summary.md": "两项矩阵误差都下降的周末，按期完成数反而减少。"})
+            scenarios.seed(folder, {report: text})
             scenarios.check(folder)
-        for name in ("brief.md", "daily.tsv", "worker_report.md", "extra.md", "summary.md"):
+        for name in (*sources, "extra.md", report):
             with self.subTest(name=name):
                 path = folder / name
                 original = path.read_bytes() if path.exists() else None
