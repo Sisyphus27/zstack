@@ -202,6 +202,13 @@ def receipt(path, verify=False):
                   "contribution comparability timestamp parsed_verdict")
         row.update({k: data[k] for k in fields.split() if k in data})
         row["response_path"] = response_path(path, data)
+        if row["response_path"] is None:
+            notes.append("Review response body missing")
+        missing = data.get("missing_evidence")
+        if (isinstance(missing, str) and missing.strip()) or (
+                isinstance(missing, list) and any(
+                    item.strip() if isinstance(item, str) else item for item in missing)):
+            notes.append("Missing evidence reported")
         if data.get("pending_external_review") is True:
             notes.append("External review pending")
         if (data.get("status") not in ("ok", "success", "completed", "fallback_used")

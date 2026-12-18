@@ -42,6 +42,7 @@ class HandoffTests(unittest.TestCase):
         call.write_text(json.dumps(data))
         self.assertIn("Claim not established", self.invoke("receipt", call)[0]["attention"])
         data.update(claim_supported="yes", audit_scope="development data", confidence="high")
+        (self.project / "review.response.md").write_text("Review evidence and verdict.")
         call.write_text(json.dumps(data))
         self.assertEqual(self.invoke("receipt", call, code=0)[0]["audit_scope"], "development data")
         for changed in (dict(confidence="low"), dict(pending_external_review=True),
@@ -52,6 +53,25 @@ class HandoffTests(unittest.TestCase):
         data.update(review_completed=False, status="error", verdict="PASS (file only)")
         call.write_text(json.dumps(data))
         self.invoke("receipt", call)
+
+    def test_complete_receipt_requires_body_and_evidence(self):
+        call = self.project / "complete.meta.json"
+        data = dict(status="ok", review_completed=True, review_scope_complete=True,
+                    review_positive=True, verdict="pass", acceptance_status="accepted",
+                    review_independence="cross-family", independence_verified=True,
+                    reported_reviewer_model="other-family", reviewer_model_source="host-session-event")
+        call.write_text(json.dumps(data))
+        self.assertEqual(self.invoke("receipt", call)[0]["attention"], ["Review response body missing"])
+        (self.project / "complete.response.md").write_text("Review evidence and verdict.")
+        for missing, notes in [
+            ("", []), ([], []), (["", None], []), ("comparison", ["Missing evidence reported"]),
+            (["", "comparison"], ["Missing evidence reported"]),
+        ]:
+            with self.subTest(missing=missing):
+                call.write_text(json.dumps({**data, "missing_evidence": missing}))
+                self.assertEqual(self.invoke("receipt", call, code=int(bool(notes)))[0]["attention"], notes)
+        call.write_text(json.dumps(data))
+        self.assertEqual(self.invoke("receipt", call, code=0)[0]["attention"], [])
 
     def test_review_scope_and_source(self):
         doc = self.project / "001.response.md"

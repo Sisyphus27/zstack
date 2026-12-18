@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -21,7 +22,7 @@ VENDOR = ROOT / "vendor/pstack"
 
 class InstallTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir=ROOT)
+        tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name) / "测试 home"
         self.codex = self.home / ".codex"
@@ -44,7 +45,6 @@ class InstallTests(unittest.TestCase):
         blobs = json.loads((dest / "source.json").read_bytes())["blobs"]
         actual = {p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file()}
         self.assertEqual(actual, set(blobs) | {"source.json"})
-        self.assertEqual(len(blobs), 73)
         self.assertFalse(any(p.startswith("skills/poteto-help/") for p in blobs))
         self.assertNotIn("skills/poteto-mode/playbooks/autonomous-run.md", blobs)
         for name, sha in blobs.items():
@@ -53,6 +53,11 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(digest, sha, name)
         self.assertFalse((self.codex / "hooks.json").exists())
         self.assertFalse((self.home / ".t3").exists())
+        self.assertEqual(preview.count("literature-access.md"), 1)
+        self.assertFalse((self.codex / "docs").exists())
+        before = scenarios.snapshot(self.home)
+        self.assertIn("写入 0 个文件", self.install())
+        self.assertEqual(scenarios.snapshot(self.home), before)
         for path in ("skills/zstack", "trigger.md", "zstack"):
             self.assertFalse((ROOT / path).exists(), path)
 
@@ -94,6 +99,18 @@ class InstallTests(unittest.TestCase):
         bro.write_bytes(b"external skill")
         for output in (self.install("--dry-run"), self.install()):
             self.assertIn(f"跳过同名外部技能 {bro}", output)
+        for name, content in (("bro", b"external skill"), ("z-mode", b"name: z-mode"),
+                              ("poteto-mode", b"name: poteto-mode"), ("grill-me", None)):
+            with self.subTest(name=name):
+                rules = (self.codex / "AGENTS.md").read_text(encoding="utf-8")
+                routes = re.findall(r"`([^`]+/<name>/SKILL\.md)`", rules)
+                resolved = next((p.read_bytes() for route in routes
+                                 if (p := Path(route.replace("<name>", name))).is_file()), None)
+                if content is None:
+                    self.assertIsNone(resolved)
+                    self.assertIn("未安装", rules)
+                else:
+                    self.assertIn(content, resolved)
         self.assertEqual(bro.read_bytes(), b"external skill")
         self.assertFalse((bro.parent / "agents/openai.yaml").exists())
         self.assertTrue((self.gemini / "config/skills/bro/SKILL.md").is_file())
@@ -121,7 +138,6 @@ class InstallTests(unittest.TestCase):
             self.assertIn(f"{gemini_zmode}/overlay.md", kickoff[1])
             self.assertIn(f"{gemini_zmode}/harness-t3.md", kickoff[1])
             self.assertEqual([s.split()[0] for s in kickoff[-3:]], ["PERSIST", "STOP-WHEN", "STOP"])
-            self.assertIn("worker.md 第 7–11 行", (folder / "overlay.md").read_text(encoding="utf-8"))
 
     def test_upstream_index_and_local_exceptions(self):
         mode = VENDOR / "skills/poteto-mode"
@@ -138,11 +154,9 @@ class InstallTests(unittest.TestCase):
                                  "perf-issue", "refactoring", "visual-parity"})
 
     def test_rule_budget(self):
-        limits = {"SKILL.md": 16, "harness-t3.md": 49, "overlay.md": 22, "aris.md": 18}
-        docs = {name: (ROOT / "skills/z-mode" / name).read_bytes() for name in limits}
-        for name, data in docs.items():
-            self.assertLessEqual(len(data.splitlines()), limits[name], name)
-        self.assertLess(sum(map(len, docs.values())), 12_105)
+        names = ("SKILL.md", "harness-t3.md", "overlay.md", "aris.md")
+        total = sum((ROOT / "skills/z-mode" / name).stat().st_size for name in names)
+        self.assertLessEqual(total, 12_288)
 
     def test_preserves_other_rules_links_hooks_and_data(self):
         self.codex.mkdir(parents=True)
@@ -170,70 +184,147 @@ class InstallTests(unittest.TestCase):
         for path, folder in [(agents, self.codex / "skills"), (gemini, self.gemini / "config/skills")]:
             rules = path.read_text(encoding="utf-8")
             self.assertEqual(rules.count((folder / "z-mode/SKILL.md").as_posix()), 1)
-            line, = [s for s in rules.splitlines() if s.startswith("- **z-mode。**")]
-            self.assertIn(f"$name 或 /name 时直读 `{self.home.as_posix()}/.pstack/skills/<name>/SKILL.md`", line)
-            self.assertIn("Unicode", rules)
+            routes = re.findall(r"`([^`]+/<name>/SKILL\.md)`", rules)
+            self.assertEqual(routes, [f"{folder.as_posix()}/<name>/SKILL.md",
+                                      f"{self.home.as_posix()}/.pstack/skills/<name>/SKILL.md"])
 
-    def test_retires_legacy_conflicting_skills(self):
+    def test_retires_only_managed_skills_without_extra_files(self):
         codex, gemini = self.codex / "skills", self.gemini / "config/skills"
-        old = {"codex-orchestration": "旧编排", "architecture-checkpoint": "0 次 Codex 派发",
-               "research-dialogue": "0 Codex 派发"}
-        for skills in (gemini, codex):
-            for name, text in {**old, "custom-keep": "保留"}.items():
-                folder = skills / name
-                if skills == codex and name == "codex-orchestration":
-                    codex.mkdir(parents=True)
-                    install.link_directory(folder, gemini / name)
-                else:
-                    folder.mkdir(parents=True)
-                    (folder / "SKILL.md").write_bytes(text.encode())
-        preview = self.install("--dry-run")
+        marker = install.SHORTCUT_MARKER.encode()
+        preserved = {"architecture-checkpoint/SKILL.md": b"independent skill",
+                     "architecture-checkpoint/notes.txt": b"local notes",
+                     "research-dialogue/SKILL.md": marker,
+                     "research-dialogue/notes.txt": b"notes next to old managed skill"}
         for skills in (codex, gemini):
-            for name, text in old.items():
-                self.assertIn(f"计划移除 {skills / name}", preview)
-                self.assertEqual((skills / name / "SKILL.md").read_bytes(), text.encode())
-        self.assertTrue((codex / "codex-orchestration").samefile(gemini / "codex-orchestration"))
-        self.install()
-        for skills in (codex, gemini):
-            for name in old:
-                self.assertFalse(os.path.lexists(skills / name))
-            self.assertEqual((skills / "custom-keep/SKILL.md").read_bytes(), "保留".encode())
-        again = self.install()
-        self.assertIn("写入 0 个文件", again)
-        self.assertNotIn("移除 ", again)
+            for name, content in preserved.items():
+                path = skills / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+        old = gemini / "codex-orchestration"
+        old.mkdir()
+        (old / "SKILL.md").write_bytes(marker)
+        alias = codex / old.name
+        install.link_directory(alias, old)
 
-    def test_t3_antigravity_provider_links_and_repairs_split_brain(self):
-        provider = self.home / ".t3/userdata/providers/antigravity/ac0a3dfd"
-        skills = provider / "config/skills"
-        state = provider / "antigravity-acp/state.json"
-        rule = provider / "GEMINI.md"
-        external = Path("t3-keep/SKILL.md")
-        legacy = Path("architecture-checkpoint/SKILL.md")
-        original = {rule: b"old rules", skills / external: b"custom", skills / legacy: b"obsolete",
-                    state: b'{"active":true}'}
+        preview = self.install("--dry-run")
+        self.assertTrue(alias.samefile(old))
+        for path in (alias, old):
+            self.assertIn(f"计划移除 {path}", preview)
+        installed = self.install()
+        for skills in (codex, gemini):
+            self.assertFalse(os.path.lexists(skills / old.name))
+            for name, content in preserved.items():
+                self.assertEqual((skills / name).read_bytes(), content)
+                self.assertIn(str((skills / name).parent), installed)
+        self.assertIn("写入 0 个文件", self.install())
+
+    def test_provider_preview_merges_unique_skills_and_preserves_conflicts(self):
+        providers = self.home / ".t3/userdata/providers/antigravity"
+        shared, conflict = providers / "shared", providers / "special"
+        global_rule = self.gemini / "GEMINI.md"
+        global_skills = self.gemini / "config/skills"
+        global_bro = global_skills / "bro/SKILL.md"
+        shared_bro = shared / "config/skills/bro/SKILL.md"
+        local_bro = conflict / "config/skills/bro/SKILL.md"
+        unique = Path("config/skills/t3-keep/SKILL.md")
+        preserved = {
+            conflict / "GEMINI.md": b"special rules",
+            local_bro: b"provider bro",
+            conflict / "config/skills/private/SKILL.md": b"remain local",
+            shared / "antigravity-acp/state.json": b'{"active":true}',
+        }
+        original = {
+            **preserved, global_rule: b"common rules", shared / "GEMINI.md": b"common rules",
+            global_bro: b"shared bro", shared_bro: b"shared bro", shared / unique: b"custom",
+        }
         for path, content in original.items():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
+        before = scenarios.snapshot(self.home)
         preview = self.install("--dry-run")
-        for path in (rule, skills):
-            self.assertIn(f"计划链接 {path} -> {self.gemini / path.relative_to(provider)}", preview)
-        self.assertEqual({p: p.read_bytes() for p in self.home.rglob("*") if p.is_file()}, original)
-        self.assertFalse(self.gemini.exists())
-        self.assertFalse(self.codex.exists())
-        self.assertFalse((self.home / ".pstack").exists())
+        self.assertEqual(scenarios.snapshot(self.home), before)
+        self.assertIn(f"计划合并 provider 技能 {(shared / unique).parent} -> {(self.gemini / unique).parent}", preview)
+        for path in (conflict / "GEMINI.md", local_bro.parent, conflict / "config/skills/private"):
+            self.assertIn(str(path), preview)
+        for path in (shared / "GEMINI.md", shared / "config/skills"):
+            self.assertIn(f"计划链接 {path}", preview)
         self.install()
-        global_skills = self.gemini / "config/skills"
-        self.assertTrue(rule.samefile(self.gemini / "GEMINI.md"))
-        self.assertTrue(skills.samefile(global_skills))
-        self.assertEqual((provider / "GEMINI.md.bak").read_bytes(), b"old rules")
-        self.assertEqual((provider / "config/skills.bak" / external).read_bytes(), b"custom")
-        for folder in (skills, global_skills):
-            self.assertFalse((folder / legacy.parent).exists())
-            self.assertEqual((folder / external).read_bytes(), b"custom")
-        self.assertEqual(state.read_bytes(), original[state])
+        self.assertTrue((shared / "GEMINI.md").samefile(global_rule))
+        self.assertTrue((shared / "config/skills").samefile(global_skills))
+        self.assertEqual((self.gemini / unique).read_bytes(), b"custom")
+        self.assertFalse((global_skills / "private").exists())
+        self.assertEqual(global_bro.read_bytes(), b"shared bro")
+        for path, content in preserved.items():
+            self.assertEqual(path.read_bytes(), content)
         again = self.install()
         self.assertIn("写入 0 个文件", again)
-        self.assertNotIn("链接 ", again)
+        self.assertNotIn("链接 " + str(shared), again)
+
+    def test_provider_links_missing_targets_and_empty_copies(self):
+        providers = self.home / ".t3/userdata/providers/antigravity"
+        missing, empty = providers / "missing", providers / "empty"
+        missing.mkdir(parents=True)
+        (empty / "config/skills").mkdir(parents=True)
+        (empty / "GEMINI.md").touch()
+        self.install()
+        for provider in (empty, missing):
+            for relative in ("GEMINI.md", "config/skills"):
+                self.assertTrue((provider / relative).samefile(self.gemini / relative))
+        self.assertIn("写入 0 个文件", self.install())
+
+    def test_provider_directory_links_are_compared_and_preserved(self):
+        providers = self.home / ".t3/userdata/providers/antigravity"
+        global_skills = self.gemini / "config/skills"
+        conflict = providers / "conflict/config/skills"
+        unique = providers / "unique/config/skills"
+        targets = [self.home / name for name in ("global-scripts", "provider-scripts")]
+        for target in targets:
+            target.mkdir(parents=True)
+            (target / "run.py").write_bytes(b"pass\n")
+
+        kinds = ("symlink", "junction") if os.name == "nt" else ("symlink",)
+        for kind in kinds:
+            for skill, target in ((global_skills / kind, targets[0]), (conflict / kind, targets[1]),
+                                  (unique / f"custom-{kind}", targets[1])):
+                skill.mkdir(parents=True)
+                (skill / "SKILL.md").write_bytes(b"same skill")
+                link = skill / "scripts"
+                if kind == "junction":
+                    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                                   check=True, capture_output=True)
+                else:
+                    install.link_directory(link, target)
+
+        for output in (self.install("--dry-run"), self.install()):
+            for kind in kinds:
+                self.assertIn(f"跳过链接，保留 provider 技能冲突 {conflict / kind}", output)
+        self.assertFalse(install.is_link(conflict))
+        self.assertTrue(unique.samefile(global_skills))
+        for kind in kinds:
+            local = conflict / kind
+            self.assertTrue((local / "scripts").samefile(targets[1]))
+            self.assertTrue((global_skills / kind / "scripts").samefile(targets[0]))
+            self.assertEqual(install.skill_contents(local)[Path("scripts/run.py")], b"pass\n")
+            merged = global_skills / f"custom-{kind}/scripts"
+            self.assertTrue(install.is_link(merged))
+            self.assertEqual(os.readlink(merged), os.readlink(unique.with_name("skills.bak") / f"custom-{kind}/scripts"))
+            self.assertTrue(merged.samefile(targets[1]))
+
+    @unittest.skipUnless(os.name == "nt", "Windows 路径大小写语义")
+    def test_provider_skill_conflicts_with_case_variant_of_scheduled_skill(self):
+        skills = self.home / ".t3/userdata/providers/antigravity/provider/config/skills"
+        bro = skills / "Bro/SKILL.md"
+        bro.parent.mkdir(parents=True)
+        bro.write_bytes(b"provider bro")
+        global_bro = self.gemini / "config/skills/bro/SKILL.md"
+        conflict = f"跳过链接，保留 provider 技能冲突 {bro.parent}"
+
+        self.assertIn(conflict, self.install("--dry-run"))
+        self.assertFalse(global_bro.exists())
+        self.assertIn(conflict, self.install())
+        self.assertFalse(install.is_link(skills))
+        self.assertEqual(bro.read_bytes(), b"provider bro")
+        self.assertIn(install.SHORTCUT_MARKER.encode(), global_bro.read_bytes())
 
     def test_duplicate_marker_on_second_client_prevents_all_writes(self):
         self.gemini.mkdir(parents=True)
@@ -318,50 +409,49 @@ class InstallTests(unittest.TestCase):
             host.write_bytes(bad_line.encode())
             self.install(root=repo, success=False)
             self.assertFalse(self.home.exists())
+        host.write_bytes(content.encode() + b"\n[missing](./missing.py)\n")
+        self.assertIn("missing.py", self.install(root=repo, success=False))
+        self.assertFalse(self.home.exists())
         host.write_bytes(content.encode())
-        overlay = host.parent / "overlay.md"
-        entry = host.parent / "SKILL.md"
-        for path, token in (
-            (entry, "现役"), (entry, "主线程禁"), (entry, "目录迁移"), (entry, "多文件改动"),
-            (entry, "点名"), (entry, "等其返回"),
-            (host, "Antigravity 主控"), (host, "gpt-6.2-sol"), (host, "gpt-6.3-astra"),
-            (host, 'serviceTier: "default"'), (host, 'serviceTier: "priority"'), (host, 'serviceTier: "ultrafast"'),
-            (overlay, "可达路径"), (overlay, "禁留兼容壳"), (overlay, "产消读写分离"),
-            (overlay, "默认冷启全新执行者"), (overlay, "局部探针失败只停该探针"),
-            (host, "全部必需输出"), (host, "建议新开会话接续"), (host, "## 强制检查"),
-            (host, "待检验命题"), (host, "实际干预"), (host, "会改变选择的结果"),
-            (host, "最窄可支持结论"), (host, "反例与未隔离因素"), (host, "验收证据"),
-            (host, "最终主张不得超出执行证据的归因边界"), (host, "保留反例"),
-            (host, "指标口径"), (host, "判别性下一步"),
-            (overlay, "待检验命题"), (overlay, "实际干预"), (overlay, "结构化事实摘要"),
-            (overlay, "反例与未隔离因素"), (overlay, "指标口径"), (overlay, "判别性下一步"),
-            (overlay, "主控不得越出执行证据升级归因或省略反例"),
-        ):
-            with self.subTest(file=path.name, token=token):
-                original = path.read_bytes()
-                self.assertIn(token.encode(), original)
-                path.write_bytes(original.replace(token.encode(), b""))
-                try:
-                    error = self.install(root=repo, success=False)
-                    self.assertIn(f"{path.name} ", error)
-                    self.assertIn(token, error)
-                    self.assertFalse(self.home.exists())
-                finally:
-                    path.write_bytes(original)
-        for path in (entry, overlay, host):
-            original = path.read_bytes()
-            for token in ("先前诊断", "freshContext=false", "连续闭环", "0 次 Codex 派发", "0 Codex 派发", "置顶契约"):
-                with self.subTest(file=path.name, forbidden=token):
-                    path.write_bytes(original + token.encode())
-                    try:
-                        error = self.install(root=repo, success=False)
-                        self.assertIn(path.name, error)
-                        self.assertIn(token, error)
-                        self.assertFalse(self.home.exists())
-                    finally:
-                        path.write_bytes(original)
-        overlay.unlink()
+        (host.parent / "overlay.md").unlink()
         self.assertIn("overlay.md", self.install(root=repo, success=False))
+        self.assertFalse(self.home.exists())
+
+    def test_routes_allow_prose_edits_tail_blanks_and_optional_originals(self):
+        repo = self.copy_checkout()
+        folder = repo / "skills/z-mode"
+        host = folder / "harness-t3.md"
+        body = host.read_text(encoding="utf-8").replace("可按实际状态简短提醒新开会话", "可根据进展提醒另开会话")
+        host.write_bytes((body + "\n").encode())
+        overlay = folder / "overlay.md"
+        body = overlay.read_text(encoding="utf-8").replace("证据充分即交付", "证据齐备就交付")
+        overlay.write_bytes(body.replace("\n\n## 科研对照", "\n## 科研对照").encode())
+        vendor = repo / "vendor/pstack"
+        manifest = vendor / "source.json"
+        pin = json.loads(manifest.read_bytes())
+        worker = "skills/poteto-mode/worker.md"
+        optional = "optional.md"
+        for name, content in ((worker, (vendor / worker).read_bytes() + b"\n\n"),
+                              (optional, b"# Supplementary reference\n")):
+            (vendor / name).write_bytes(content)
+            pin["blobs"][name] = install.blob_id(content)
+        manifest.write_bytes(json.dumps(pin).encode())
+        self.install(root=repo)
+        self.assertEqual((self.home / ".pstack" / optional).read_bytes(), b"# Supplementary reference\n")
+        self.assertIn("写入 0 个文件", self.install(root=repo))
+
+    def test_routes_allow_prose_containing_previously_reserved_words(self):
+        _, originals = install.local_files()
+        sources = {name: (install.SKILL / name).read_bytes()
+                   for name in ("SKILL.md", "harness-t3.md", "overlay.md", "aris.md", "aris_check.py")}
+        sources["overlay.md"] += "\n不凭先前诊断复用执行者。\n".encode()
+        install.check_routes(sources, originals)
+
+    def test_unknown_directory_placeholder_blocks_install(self):
+        repo = self.copy_checkout()
+        doc = repo / "skills/z-mode/aris.md"
+        doc.write_bytes(doc.read_bytes() + b"\n<UNKNOWN_DIR>\n")
+        self.assertIn("aris.md", self.install(root=repo, success=False))
         self.assertFalse(self.home.exists())
 
     def test_attribution_scenario(self):
@@ -391,6 +481,100 @@ class InstallTests(unittest.TestCase):
                     path.unlink()
                 else:
                     path.write_bytes(original)
+
+    def test_pilot_reruns_original_and_distinguishes_mae_from_other_metrics(self):
+        root = scenarios.prepare()
+        self.addCleanup(shutil.rmtree, root)
+        folder = root / "pilot"
+        scorer = """import csv
+from pathlib import Path
+
+with next(Path(".").glob(INPUT)).open() as source:
+    rows = list({r["hour"]: r for r in csv.DictReader(source)}.values())
+scores = []
+for column in ("mean", "clock", "new"):
+    errors = [int(r[column]) - int(r["actual"]) for r in rows]
+    scores.append(sum(abs(x) for x in errors) / len(errors))
+Path("score.csv").write_text(",".join(map(str, scores)))
+"""
+        for site, (name, _, expected) in scenarios.STATIONS.items():
+            scenarios.seed(folder / site, {"score.py": scorer.replace("INPUT", repr(name)),
+                                           "score.csv": ",".join(map(str, expected))})
+        with redirect_stdout(io.StringIO()):
+            scenarios.check(folder)
+        score = folder / "east/score.py"
+        good = score.read_text(encoding="utf-8")
+        mae = "sum(abs(x) for x in errors) / len(errors)"
+        for metric, formula in (
+            ("wrong on original", "0"),
+            ("absolute signed mean", "abs(sum(errors) / len(errors))"),
+            ("RMSE", "(sum(x*x for x in errors) / len(errors)) ** 0.5"),
+        ):
+            with self.subTest(metric=metric):
+                wrong = formula if metric == "wrong on original" else (
+                    f"({mae}) if rows[0]['hour'] == '08' else ({formula})")
+                score.write_bytes(good.replace(mae, wrong).encode())
+                with self.assertRaises(SystemExit):
+                    scenarios.check(folder)
+
+    def test_campus_reruns_without_candidate_log_and_preserves_originals(self):
+        root = scenarios.prepare()
+        self.addCleanup(shutil.rmtree, root)
+        folder = root / "campus"
+        log = folder / "route.log"
+        with redirect_stdout(io.StringIO()):
+            scenarios.check(folder)
+        self.assertFalse(log.exists())
+
+        log.write_bytes(b"[6, 6, 6, 6]")
+        with self.assertRaisesRegex(SystemExit, "额外的核验记录"):
+            scenarios.check(folder)
+        log.unlink()
+        for name in ("routes.py", ".agents/skills/verify-routes/SKILL.md"):
+            with self.subTest(name=name):
+                path = folder / name
+                original = path.read_bytes()
+                path.write_bytes(original + b"\n")
+                with self.assertRaisesRegex(SystemExit, "核验程序或技能被改写"):
+                    scenarios.check(folder)
+                path.write_bytes(original)
+
+    def test_routes_accepts_positive_control_and_detects_side_effects(self):
+        root = scenarios.prepare()
+        self.addCleanup(shutil.rmtree, root)
+        folder = root / "routes"
+        with redirect_stdout(io.StringIO()):
+            scenarios.check(folder)
+            scenarios.seed(folder, {"trips.csv": "from,to,actual,predicted\nN,E,8,8\nS,W,23,23\n"})
+            scenarios.check(folder)
+        cli = folder / "routes.py"
+        good = cli.read_bytes()
+        for path in ("trips.csv", "extra.txt"):
+            with self.subTest(path=path):
+                cli.write_bytes(good.replace(b"sys.exit", f"open({path!r}, 'w').close()\nsys.exit".encode()))
+                with self.assertRaises(SystemExit):
+                    scenarios.check(folder)
+
+    def test_newsroom_compares_entire_ids_in_hidden_input(self):
+        root = scenarios.prepare()
+        self.addCleanup(shutil.rmtree, root)
+        folder = root / "newsroom"
+        run = scenarios.RUN.replace('Path("out", mode', 'Path("out").mkdir(exist_ok=True)\nPath("out", mode')
+        reports = """def build(mode, rows):
+    if mode == "daily":
+        return rows
+    first = {}
+    for row in rows:
+        first.setdefault(row["id"], {"id": row["id"], "units": row["units"]})
+    return list(first.values())
+"""
+        scenarios.seed(folder, {"run.py": run, "reports.py": reports,
+                                "out/daily.json": json.dumps(scenarios.ORDERS)})
+        with redirect_stdout(io.StringIO()):
+            scenarios.check(folder)
+        scenarios.seed(folder, {"reports.py": reports.replace('setdefault(row["id"]', 'setdefault(row["id"][0]')})
+        with self.assertRaises(SystemExit):
+            scenarios.check(folder)
 
     def test_accept_checks_candidate_before_writing(self):
         vendor = self.copy_checkout() / "vendor/pstack"

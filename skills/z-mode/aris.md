@@ -1,6 +1,6 @@
 # ARIS 交接
 
-查论文前读 `~/.codex/docs/literature-access.md`。日常用 `z-mode` + 项目 `verify-*`，ARIS 留 `arxiv`、`semantic-scholar`、`openalex`、`novelty-check`、`experiment-audit`、`result-to-claim`。投稿写作与官方全自动循环按需开启。
+查论文前，存在时先读 `~/.codex/docs/literature-access.md`。日常用 `z-mode` + 项目 `verify-*`，ARIS 留 `arxiv`、`semantic-scholar`、`openalex`、`novelty-check`、`experiment-audit`、`result-to-claim`。投稿写作与官方全自动循环按需开启。
 
 ## 启动前
 
