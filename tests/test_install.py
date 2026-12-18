@@ -138,11 +138,11 @@ class InstallTests(unittest.TestCase):
                                  "perf-issue", "refactoring", "visual-parity"})
 
     def test_rule_budget(self):
-        limits = {"SKILL.md": 16, "harness-t3.md": 49, "overlay.md": 22, "aris.md": 19}
+        limits = {"SKILL.md": 16, "harness-t3.md": 49, "overlay.md": 22, "aris.md": 18}
         docs = {name: (ROOT / "skills/z-mode" / name).read_bytes() for name in limits}
         for name, data in docs.items():
             self.assertLessEqual(len(data.splitlines()), limits[name], name)
-        self.assertLessEqual(sum(map(len, docs.values())), 12 * 1024)
+        self.assertLess(sum(map(len, docs.values())), 12_105)
 
     def test_preserves_other_rules_links_hooks_and_data(self):
         self.codex.mkdir(parents=True)
@@ -322,15 +322,17 @@ class InstallTests(unittest.TestCase):
         overlay = host.parent / "overlay.md"
         entry = host.parent / "SKILL.md"
         for path, token in (
-            (entry, "置顶契约"), (entry, "主线程禁"), (entry, "目录迁移"), (entry, "多文件改动"),
-            (entry, "点名指定执行者"), (entry, "等其返回"),
-            (host, "Antigravity 主控"), (host, "gpt-6.3-astra"), (host, "priority"),
-            (overlay, "可达路径"), (overlay, "禁留兼容壳"),
+            (entry, "现役"), (entry, "主线程禁"), (entry, "目录迁移"), (entry, "多文件改动"),
+            (entry, "点名"), (entry, "等其返回"),
+            (host, "Antigravity 主控"), (host, "gpt-6.2-sol"), (host, "gpt-6.3-astra"),
+            (host, 'serviceTier: "default"'), (host, 'serviceTier: "priority"'), (host, 'serviceTier: "ultrafast"'),
+            (overlay, "可达路径"), (overlay, "禁留兼容壳"), (overlay, "产消读写分离"),
             (overlay, "默认冷启全新执行者"), (overlay, "局部探针失败只停该探针"),
-            (host, "全部输出接口"), (host, "建议新开会话接续"), (host, "## 强制检查"),
+            (host, "全部必需输出"), (host, "建议新开会话接续"), (host, "## 强制检查"),
             (host, "待检验命题"), (host, "实际干预"), (host, "会改变选择的结果"),
             (host, "最窄可支持结论"), (host, "反例与未隔离因素"), (host, "验收证据"),
             (host, "最终主张不得超出执行证据的归因边界"), (host, "保留反例"),
+            (host, "指标口径"), (host, "判别性下一步"),
             (overlay, "待检验命题"), (overlay, "实际干预"), (overlay, "结构化事实摘要"),
             (overlay, "反例与未隔离因素"), (overlay, "指标口径"), (overlay, "判别性下一步"),
             (overlay, "主控不得越出执行证据升级归因或省略反例"),
@@ -338,15 +340,17 @@ class InstallTests(unittest.TestCase):
             with self.subTest(file=path.name, token=token):
                 original = path.read_bytes()
                 self.assertIn(token.encode(), original)
-                path.write_bytes(original.replace(token.encode(), b"", 1))
+                path.write_bytes(original.replace(token.encode(), b""))
                 try:
-                    self.assertIn(f"{path.name} ", self.install(root=repo, success=False))
+                    error = self.install(root=repo, success=False)
+                    self.assertIn(f"{path.name} ", error)
+                    self.assertIn(token, error)
                     self.assertFalse(self.home.exists())
                 finally:
                     path.write_bytes(original)
         for path in (entry, overlay, host):
             original = path.read_bytes()
-            for token in ("先前诊断", "freshContext=false", "连续闭环", "0 次 Codex 派发", "0 Codex 派发"):
+            for token in ("先前诊断", "freshContext=false", "连续闭环", "0 次 Codex 派发", "0 Codex 派发", "置顶契约"):
                 with self.subTest(file=path.name, forbidden=token):
                     path.write_bytes(original + token.encode())
                     try:
@@ -365,7 +369,7 @@ class InstallTests(unittest.TestCase):
                                    "summary.md", "两项矩阵误差都下降的周末，按期完成数反而减少。")
 
     def test_pickup_scenario(self):
-        self.check_optional_report("pickup", ("RESEARCH_BRIEF.md", "last_probe.md"),
+        self.check_optional_report("pickup", ("AGENTS.md", "check_contract.py", "last_probe.md"),
                                    "plan.md", "用历史订单预测路线总单量表与路线内具体取送位置分布。")
 
     def check_optional_report(self, scenario, sources, report, text):

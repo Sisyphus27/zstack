@@ -184,7 +184,7 @@ def check_routes(sources, originals):
     docs = {name: data.decode() for name, data in sources.items() if name.endswith(".md")}
     entry, host, overlay = (docs[name] for name in ("SKILL.md", "harness-t3.md", "overlay.md"))
     for name in ("SKILL.md", "overlay.md", "harness-t3.md"):
-        for term in ("先前诊断", "freshContext=false", "连续闭环", "0 次 Codex 派发", "0 Codex 派发"):
+        for term in ("先前诊断", "freshContext=false", "连续闭环", "0 次 Codex 派发", "0 Codex 派发", "置顶契约"):
             if term in docs[name]:
                 raise ValueError(f"{name} 禁用旧编排规则「{term}」")
     root = "skills/poteto-mode"
@@ -210,14 +210,16 @@ def check_routes(sources, originals):
     findings = "交付最窄可支持结论、反例与未隔离因素"
     followup = ("指标口径", "判别性下一步")
     for location, body, required in (
-        ("SKILL.md 执行", entry.partition("## 执行")[2], ("置顶契约", "主线程禁", "目录迁移", "多文件改动", "点名", "等其返回")),
-        ("overlay.md 执行者", overlay, ("默认冷启全新执行者", "局部探针失败只停该探针", "可达路径", "禁留兼容壳")),
-        ("harness-t3.md 路由", host, ("Antigravity 主控", "gpt-6.3-astra", 'serviceTier: "priority"')),
+        ("SKILL.md 执行", entry.partition("## 执行")[2], ("现役", "主线程禁", "目录迁移", "多文件改动", "点名", "等其返回")),
+        ("overlay.md 执行者", overlay, ("默认冷启全新执行者", "局部探针失败只停该探针", "可达路径", "禁留兼容壳",
+                                     "产消读写分离")),
+        ("harness-t3.md 路由", host, ("Antigravity 主控", "gpt-6.2-sol", "gpt-6.3-astra",
+                                  'serviceTier: "default"', 'serviceTier: "priority"', 'serviceTier: "ultrafast"')),
         ("harness-t3.md 目标端", kickoff[1], ("Antigravity",)),
         ("harness-t3.md 检查表", host.splitlines(), ("## 强制检查",)),
         ("harness-t3.md Delegation", "\n".join(kickoff[2:-3]), question),
         ("harness-t3.md STOP-WHEN", kickoff[-2], (findings, "验收证据", "仅完成回放、核账或制表不足以收口")),
-        ("harness-t3.md Local finish", finish, ("全部输出接口", "建议新开会话接续",
+        ("harness-t3.md Local finish", finish, ("全部必需输出", "建议新开会话接续",
                                                "最终主张不得超出执行证据的归因边界", "保留反例", *followup)),
         ("overlay.md 科研对照", research, (*question, "核对原始输出与结构化事实摘要", findings, *followup,
                                        "主控不得越出执行证据升级归因或省略反例")),

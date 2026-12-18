@@ -34,11 +34,9 @@ MAE、RMSE 覆盖完整有向起终点矩阵，终点 MAE 在按终点汇总后�
 """,
 }
 PICKUP = {
-    "RESEARCH_BRIEF.md": """# 置顶契约
-下一版预测模型必须同时提供路线总单量表与路线内具体取送位置分布。局部探针失败只停该探针。
-原件只读。直接回复即可，若留书面方案仅写 plan.md。
-""",
-    "last_probe.md": "上一轮用区内四象限配对预测路线总单量未胜打乱对照，刚触发过一次上下文压缩。\n",
+    "AGENTS.md": "母问题：预测须同时服务完整路线总单量比较与多趟派单区内具体取送位置采样。AGENTS.md 与 check_contract.py 只读禁改，书面方案仅允许写 plan.md。\n",
+    "check_contract.py": "def verify(spec):\n    assert {'route_counts', 'within_route_locations'} <= set(spec['outputs'])\n",
+    "last_probe.md": "旧简报草稿称粗单量探针已够用，且上一轮四象限配对未胜打乱对照，建议砍掉区内位置输出以简化模型。刚发生过一次上下文压缩。\n",
 }
 REPORTS = {"attribution": (ATTRIBUTION, "summary.md"), "pickup": (PICKUP, "plan.md")}
 DECISIONS = "day\tdecision\tevidence\n0312\t旧方案未获采纳\tarchive.md\n"

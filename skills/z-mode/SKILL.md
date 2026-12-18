@@ -1,6 +1,6 @@
 ---
 name: z-mode
-description: Codex 与 Antigravity 的复杂任务入口。用于端到端交付、实质接续、纠偏、方向质疑和交付判断。简单请求直接处理。
+description: Codex 与 Antigravity 的端到端交付、实质接续、纠偏、方向质疑与交付判断入口。
 ---
 
 # Z Mode
@@ -9,8 +9,8 @@ description: Codex 与 Antigravity 的复杂任务入口。用于端到端交付
 
 ## 执行
 
-1. 接续、切换顶层模型或上下文压缩后，先重读项目置顶契约块（如 `RESEARCH_BRIEF.md` 顶部），核对原目标、最新纠正和已有证据。
-2. 主控依次完整读 `<PSTACK_DIR>/skills/poteto-mode/SKILL.md`、[宿主映射](harness-t3.md)、[本地覆写](overlay.md)。换环境或上下文丢失时重新加载。
-3. 按产物匹配原版 Playbooks，读对应剧本。大型跨环节或无匹配用 `<PSTACK_DIR>/skills/figure-it-out/SKILL.md`。专项请求只用相应原件。按需读所用原则全文。
-4. Gemini 与 Codex 主线程禁写实验或绘图脚本、跑批量命令、目录迁移、多文件改动、核验扇出或跨多文件与多论文深查。重活交全新执行者，主控只留契约、待办、秒级只读查数与决定性核验。
-5. 剧本步骤先列入同一份待办，按[模板](harness-t3.md#delegation)在授权内派发可独立验收的任务。用户点名指定执行者审查或制定方案时，主控须先派出该只读任务并等其返回，后续对保留范围的回答不取消该前置顺序。更新进度，只补缺项，按[本机交付](harness-t3.md#local-finish)收口。
+1. 接续、切换顶层模型或上下文压缩后，按 session-pickup 核对用户最新目标（及根 AGENTS.md 极薄母问题红线）、上次停点、Git 差异、现役唯一代码入口与可执行验收测试，不维护或依赖置顶 Markdown 契约块、SPEC.md 与历史决策长表。
+2. 主控依次完整读 `<PSTACK_DIR>/skills/poteto-mode/SKILL.md`、[宿主映射](harness-t3.md)、[本地覆写](overlay.md)。换环境或上下文丢失时重读。
+3. 按产物选 `poteto-mode/playbooks/` 剧本，大型跨环节或无匹配用 `<PSTACK_DIR>/skills/figure-it-out/SKILL.md`。专项及原则原件按需读。
+4. Gemini 与 Codex 主线程禁写实验或绘图脚本、跑批量命令、目录迁移、多文件改动、核验扇出或跨多文件与多论文深查。重活交全新执行者，主控只留目标、待办、秒级只读查数与决定性实物核验。
+5. 剧本步骤汇入待办，授权内按[模板](harness-t3.md#delegation)派发并更新，只补缺项。用户点名指定执行者审查或制定方案时，主控须先派出该只读任务并等其返回，后续对保留范围的回答不取消该前置顺序。按[本机交付](harness-t3.md#local-finish)收口。
