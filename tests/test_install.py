@@ -52,6 +52,7 @@ class InstallTests(unittest.TestCase):
             digest = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
             self.assertEqual(digest, sha, name)
         self.assertFalse((self.codex / "hooks.json").exists())
+        self.assertFalse((self.home / ".t3").exists())
         for path in ("skills/zstack", "trigger.md", "zstack"):
             self.assertFalse((ROOT / path).exists(), path)
 
@@ -137,7 +138,7 @@ class InstallTests(unittest.TestCase):
                                  "perf-issue", "refactoring", "visual-parity"})
 
     def test_rule_budget(self):
-        limits = {"SKILL.md": 16, "harness-t3.md": 43, "overlay.md": 20, "aris.md": 18}
+        limits = {"SKILL.md": 16, "harness-t3.md": 49, "overlay.md": 22, "aris.md": 19}
         docs = {name: (ROOT / "skills/z-mode" / name).read_bytes() for name in limits}
         for name, data in docs.items():
             self.assertLessEqual(len(data.splitlines()), limits[name], name)
@@ -169,7 +170,70 @@ class InstallTests(unittest.TestCase):
         for path, folder in [(agents, self.codex / "skills"), (gemini, self.gemini / "config/skills")]:
             rules = path.read_text(encoding="utf-8")
             self.assertEqual(rules.count((folder / "z-mode/SKILL.md").as_posix()), 1)
+            line, = [s for s in rules.splitlines() if s.startswith("- **z-mode。**")]
+            self.assertIn(f"$name 或 /name 时直读 `{self.home.as_posix()}/.pstack/skills/<name>/SKILL.md`", line)
             self.assertIn("Unicode", rules)
+
+    def test_retires_legacy_conflicting_skills(self):
+        codex, gemini = self.codex / "skills", self.gemini / "config/skills"
+        old = {"codex-orchestration": "旧编排", "architecture-checkpoint": "0 次 Codex 派发",
+               "research-dialogue": "0 Codex 派发"}
+        for skills in (gemini, codex):
+            for name, text in {**old, "custom-keep": "保留"}.items():
+                folder = skills / name
+                if skills == codex and name == "codex-orchestration":
+                    codex.mkdir(parents=True)
+                    install.link_directory(folder, gemini / name)
+                else:
+                    folder.mkdir(parents=True)
+                    (folder / "SKILL.md").write_bytes(text.encode())
+        preview = self.install("--dry-run")
+        for skills in (codex, gemini):
+            for name, text in old.items():
+                self.assertIn(f"计划移除 {skills / name}", preview)
+                self.assertEqual((skills / name / "SKILL.md").read_bytes(), text.encode())
+        self.assertTrue((codex / "codex-orchestration").samefile(gemini / "codex-orchestration"))
+        self.install()
+        for skills in (codex, gemini):
+            for name in old:
+                self.assertFalse(os.path.lexists(skills / name))
+            self.assertEqual((skills / "custom-keep/SKILL.md").read_bytes(), "保留".encode())
+        again = self.install()
+        self.assertIn("写入 0 个文件", again)
+        self.assertNotIn("移除 ", again)
+
+    def test_t3_antigravity_provider_links_and_repairs_split_brain(self):
+        provider = self.home / ".t3/userdata/providers/antigravity/ac0a3dfd"
+        skills = provider / "config/skills"
+        state = provider / "antigravity-acp/state.json"
+        rule = provider / "GEMINI.md"
+        external = Path("t3-keep/SKILL.md")
+        legacy = Path("architecture-checkpoint/SKILL.md")
+        original = {rule: b"old rules", skills / external: b"custom", skills / legacy: b"obsolete",
+                    state: b'{"active":true}'}
+        for path, content in original.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        preview = self.install("--dry-run")
+        for path in (rule, skills):
+            self.assertIn(f"计划链接 {path} -> {self.gemini / path.relative_to(provider)}", preview)
+        self.assertEqual({p: p.read_bytes() for p in self.home.rglob("*") if p.is_file()}, original)
+        self.assertFalse(self.gemini.exists())
+        self.assertFalse(self.codex.exists())
+        self.assertFalse((self.home / ".pstack").exists())
+        self.install()
+        global_skills = self.gemini / "config/skills"
+        self.assertTrue(rule.samefile(self.gemini / "GEMINI.md"))
+        self.assertTrue(skills.samefile(global_skills))
+        self.assertEqual((provider / "GEMINI.md.bak").read_bytes(), b"old rules")
+        self.assertEqual((provider / "config/skills.bak" / external).read_bytes(), b"custom")
+        for folder in (skills, global_skills):
+            self.assertFalse((folder / legacy.parent).exists())
+            self.assertEqual((folder / external).read_bytes(), b"custom")
+        self.assertEqual(state.read_bytes(), original[state])
+        again = self.install()
+        self.assertIn("写入 0 个文件", again)
+        self.assertNotIn("链接 ", again)
 
     def test_duplicate_marker_on_second_client_prevents_all_writes(self):
         self.gemini.mkdir(parents=True)
@@ -258,7 +322,10 @@ class InstallTests(unittest.TestCase):
         overlay = host.parent / "overlay.md"
         entry = host.parent / "SKILL.md"
         for path, token in (
-            (entry, "置顶契约"), (entry, "主线程禁"),
+            (entry, "置顶契约"), (entry, "主线程禁"), (entry, "目录迁移"), (entry, "多文件改动"),
+            (entry, "点名指定执行者"), (entry, "等其返回"),
+            (host, "Antigravity 主控"), (host, "gpt-6.3-astra"), (host, "priority"),
+            (overlay, "可达路径"), (overlay, "禁留兼容壳"),
             (overlay, "默认冷启全新执行者"), (overlay, "局部探针失败只停该探针"),
             (host, "全部输出接口"), (host, "建议新开会话接续"), (host, "## 强制检查"),
             (host, "待检验命题"), (host, "实际干预"), (host, "会改变选择的结果"),
@@ -277,9 +344,9 @@ class InstallTests(unittest.TestCase):
                     self.assertFalse(self.home.exists())
                 finally:
                     path.write_bytes(original)
-        for path in (overlay, host):
+        for path in (entry, overlay, host):
             original = path.read_bytes()
-            for token in ("先前诊断", "freshContext=false", "连续闭环"):
+            for token in ("先前诊断", "freshContext=false", "连续闭环", "0 次 Codex 派发", "0 Codex 派发"):
                 with self.subTest(file=path.name, forbidden=token):
                     path.write_bytes(original + token.encode())
                     try:

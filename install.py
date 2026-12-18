@@ -3,6 +3,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import posixpath
 import re
@@ -15,6 +16,7 @@ ROOT = Path(__file__).resolve().parent
 VENDOR = ROOT / "vendor/pstack"
 SKILL = ROOT / "skills/z-mode"
 SHORTCUT_MARKER = "<!-- z-mode:shortcut -->"
+RETIRED_SKILLS = ("codex-orchestration", "architecture-checkpoint", "research-dialogue")
 SHORTCUTS = {
     "reflect": "复盘本次对话，提炼可复用的经验",
     "correct": "找出反复出现的错误并阻止复发",
@@ -135,11 +137,12 @@ def upstream(pin, originals, sources, accept, dry_run):
     write_files({VENDOR / name: data for name, data in updates.items()}, dry_run)
 
 
-def rules(path, skill):
+def rules(path, skill, target):
     text = path.read_bytes().decode() if path.exists() else ""
     link = (skill / "SKILL.md").as_posix()
     line = (f"- **z-mode。** 复杂目标、端到端交付、接续、纠偏、方向质疑或交付判断，主控主动读 [z-mode](<{link}>) 并执行，按剧本派发可独立验收的工作。"
-            "单查数值、进度和明确小改直接办，单问原因只读。被委派者只按任务书加载。默认中文，T3 聊天禁原生 LaTeX，用 Unicode 算式或代码块。")
+            f"用户点名 $name 或 /name 时直读 `{target.as_posix()}/skills/<name>/SKILL.md` 及同级 z-mode 覆写。"
+            "单查数值、进度和明确小改直接办，单问原因、开放讨论或架构复盘只读。被委派者只按任务书加载。默认中文，T3 聊天禁原生 LaTeX，用 Unicode 算式或代码块。")
     marker = re.compile(r"(?m)^(\ufeff?)- \*\*(?:ZStack|z-mode)。\*\*[^\r\n]*")
     updated, count = marker.subn(lambda match: match[1] + line, text)
     if count > 1:
@@ -180,10 +183,10 @@ def check_routes(sources, originals):
     """Require a local destination for each route before deploying or accepting an upgrade."""
     docs = {name: data.decode() for name, data in sources.items() if name.endswith(".md")}
     entry, host, overlay = (docs[name] for name in ("SKILL.md", "harness-t3.md", "overlay.md"))
-    for name in ("overlay.md", "harness-t3.md"):
-        for term in ("先前诊断", "freshContext=false", "连续闭环"):
+    for name in ("SKILL.md", "overlay.md", "harness-t3.md"):
+        for term in ("先前诊断", "freshContext=false", "连续闭环", "0 次 Codex 派发", "0 Codex 派发"):
             if term in docs[name]:
-                raise ValueError(f"{name} 禁用旧续跑规则「{term}」，请默认冷启全新执行者并传落盘路径")
+                raise ValueError(f"{name} 禁用旧编排规则「{term}」")
     root = "skills/poteto-mode"
     mode = originals[f"{root}/SKILL.md"].decode()
     worker = originals[f"{root}/worker.md"].decode().splitlines()
@@ -207,8 +210,10 @@ def check_routes(sources, originals):
     findings = "交付最窄可支持结论、反例与未隔离因素"
     followup = ("指标口径", "判别性下一步")
     for location, body, required in (
-        ("SKILL.md 执行", entry, ("置顶契约", "主线程禁")),
-        ("overlay.md 执行者", overlay, ("默认冷启全新执行者", "局部探针失败只停该探针")),
+        ("SKILL.md 执行", entry.partition("## 执行")[2], ("置顶契约", "主线程禁", "目录迁移", "多文件改动", "点名", "等其返回")),
+        ("overlay.md 执行者", overlay, ("默认冷启全新执行者", "局部探针失败只停该探针", "可达路径", "禁留兼容壳")),
+        ("harness-t3.md 路由", host, ("Antigravity 主控", "gpt-6.3-astra", 'serviceTier: "priority"')),
+        ("harness-t3.md 目标端", kickoff[1], ("Antigravity",)),
         ("harness-t3.md 检查表", host.splitlines(), ("## 强制检查",)),
         ("harness-t3.md Delegation", "\n".join(kickoff[2:-3]), question),
         ("harness-t3.md STOP-WHEN", kickoff[-2], (findings, "验收证据", "仅完成回放、核账或制表不足以收口")),
@@ -267,6 +272,92 @@ def check_routes(sources, originals):
         raise ValueError("请核对 73 份 pstack 原件的范围")
 
 
+def is_link(path):
+    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+
+
+def remove_link(path):
+    if path.is_symlink():
+        path.unlink()
+    else:
+        os.rmdir(path)  # Windows directory junction, never recurse into its target.
+
+
+def retire_skills(skills, dry_run):
+    for name in RETIRED_SKILLS:
+        entry = skills / name
+        linked = is_link(entry)
+        if not linked and not entry.is_dir():
+            continue
+        print("计划移除" if dry_run else "移除", entry)
+        if not dry_run:
+            if linked:
+                remove_link(entry)
+            else:
+                shutil.rmtree(entry)
+
+
+def backup(path):
+    dest = path.with_name(path.name + ".bak")
+    index = 0
+    while os.path.lexists(dest):
+        index += 1
+        dest = path.with_name(f"{path.name}.bak.{index}")
+    path.rename(dest)
+
+
+def link_directory(path, target):
+    try:
+        path.symlink_to(target, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(path), str(target)],
+                       check=True, capture_output=True)
+
+
+def repair_providers(home, gemini, dry_run):
+    providers = home / ".t3/userdata/providers/antigravity"
+    if not providers.is_dir():
+        return
+    for provider in providers.iterdir():
+        if not provider.is_dir():
+            continue
+        for name in ("GEMINI.md", "config/skills"):
+            path, target = provider / name, gemini / name
+            if path.exists() and target.exists() and path.samefile(target):
+                continue
+            print("计划链接" if dry_run else "链接", path, "->", target)
+            if dry_run:
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if is_link(path):
+                remove_link(path)
+            elif path.exists():
+                if name == "config/skills" and path.is_dir():
+                    for skill in path.iterdir():
+                        dest = target / skill.name
+                        if (skill.name not in RETIRED_SKILLS and skill.is_dir()
+                                and not os.path.lexists(dest)):
+                            shutil.copytree(skill, dest)
+                    backup(path)
+                elif name == "GEMINI.md" and path.is_file() and path.read_bytes() == target.read_bytes():
+                    path.unlink()
+                else:
+                    backup(path)
+            if name == "config/skills":
+                link_directory(path, target)
+            elif os.name == "nt":
+                try:
+                    os.link(target, path)
+                except OSError:
+                    path.symlink_to(target)
+            else:
+                path.symlink_to(target)
+            if not path.exists() or not path.samefile(target):
+                raise ValueError(f"链接不同源 {path} -> {target}")
+
+
 def install(home, originals, sources, dry_run):
     codex, gemini = home / ".codex", home / ".gemini"
     target = home / ".pstack"
@@ -283,7 +374,7 @@ def install(home, originals, sources, dry_run):
                                    .replace(b"<CODEX_ZMODE_DIR>", codex_zmode)
                                    .replace(b"<GEMINI_ZMODE_DIR>", gemini_zmode)
                                    .replace(b"<ZMODE_DIR>", skill.as_posix().encode()))
-        files[path] = rules(path, skill)
+        files[path] = rules(path, skill, target)
         for name in SHORTCUTS:
             entry = skills / name / "SKILL.md"
             if entry.exists() and SHORTCUT_MARKER.encode() not in entry.read_bytes():
@@ -308,6 +399,9 @@ def install(home, originals, sources, dry_run):
             if not dry_run:
                 path.unlink()
     write_files(files, dry_run)
+    for skills, _ in clients:
+        retire_skills(skills, dry_run)
+    repair_providers(home, gemini, dry_run)
 
 
 def main():
