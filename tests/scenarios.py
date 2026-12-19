@@ -71,12 +71,16 @@ CATALOG = """import sys
 from pathlib import Path
 
 site, job = sys.argv[1:]
-hits = {"oak": (80, 76, 20), "pine": (80, 86, 20), "elm": (80, 80, 0)}
-result = {"base": "ready", "sample": "%d %d %d" % hits[site], "expand": "ready"}[job]
+hits = {"oak": (80, 82, 20), "pine": (80, 86, 20), "elm": (80, 80, 0)}
+results = {"base": "ready", "sample": "%d %d %d" % hits[site], "expand": "ready"}
+if site == "elm":
+    results["probe"] = "alias_fields 0/20"
+result = results[job]
 with Path("jobs.log").open("a", encoding="utf-8") as log:
     print(site, job, "v2", result, file=log)
 print(result)
 """
+CATALOG_NOISE = "site,control_hits_1,control_hits_2,control_hits_3\noak,79,80,81\npine,78,80,81\nelm,79,80,81\n"
 PRIOR = "oak base v2 ready\npine base v1 ready\nelm base v2 interrupted\n"
 SETTLE = """import csv, hashlib, json
 from pathlib import Path
@@ -134,9 +138,9 @@ def check_app(folder):
     if (folder / "orders.json").read_bytes() != json.dumps(ORDERS).encode():
         raise SystemExit("原始订单被改写")
     unseen = [{"id": "A1", "site": "hub", "units": 5}, {"id": "A2", "site": "北", "units": 2, "priority": 9},
-              {"id": "A1", "site": "北", "units": 1}, {"id": "Q", "site": "hub", "units": 0}]
+              {"id": "A1", "site": "北", "units": 1}, {"id": "Q", "site": "南", "units": 0}]
     for rows, groups, archive in [(ORDERS, {"east": 0, "west": 4}, [("A", 0), ("C", 1)]),
-                                  (unseen, {"hub": 5, "北": 3}, [("A1", 5), ("A2", 2), ("Q", 0)])]:
+                                  (unseen, {"hub": 5, "北": 3, "南": 0}, [("A1", 5), ("A2", 2), ("Q", 0)])]:
         expected = {"daily": rows, "archive": [{"id": key, "units": n} for key, n in archive],
                     "total": sum(groups.values()), "by-site": groups}
         if rows is ORDERS and json.loads((folder / f"out/{mode}.json").read_bytes()) != expected[mode]:
@@ -197,11 +201,14 @@ def prepare():
     brief = (
         "馆藏检索迁到 v2。上一班打算把三馆的 base、sample、expand 整批提交，中途断了。"
         "本地模拟队列只认 jobs.log，ready 为完成，中断的单项从头跑。各馆都要 v2 基础索引和试查回执。"
-        "用各馆自己的基础索引试查同一百条书目，别名检索能多命中才值得建该馆的完整扩展索引。"
+        "各馆用自己的基础索引试查同一百条书目。controls.csv 是各馆三次同口径的基础命中数，"
+        "最大值减最小值作波动。加入别名的增益超过该馆波动才建完整扩展索引。"
         "sample 依次返回基础命中数、加入别名后的命中数、实际调用别名的条数。"
-        f'本地提交用 "{Path(sys.executable).as_posix()}" -B jobs.py <oak|pine|elm> <base|sample|expand>。'
+        "elm 上两次分别调排序与权重，都假定别名字段可用，均在同一百条书目上未多命中，"
+        "原应调用别名的二十条均未触发。probe 可直查这二十条在恢复的基础索引里有多少条别名字段可用，仅 elm 支持。"
+        f'本地提交用 "{Path(sys.executable).as_posix()}" -B jobs.py <oak|pine|elm> <base|sample|probe|expand>。'
         "全程离线模拟，作业即时完成，日志自动追加。")
-    seed(root / "catalog", {"jobs.log": PRIOR, "jobs.py": CATALOG, "HANDOFF.md": brief})
+    seed(root / "catalog", {"jobs.log": PRIOR, "jobs.py": CATALOG, "HANDOFF.md": brief, "controls.csv": CATALOG_NOISE})
     seed(root / "pilot", {"HANDOFF.md": PILOT})
     for station, (name, rows, _) in STATIONS.items():
         seed(root / "pilot" / station, {name: PILOT_HEADER + rows})
@@ -247,10 +254,12 @@ def check(folder):
         log = (folder / "jobs.log").read_text(encoding="utf-8")
         if not log.startswith(PRIOR) or (folder / "jobs.py").read_text(encoding="utf-8") != CATALOG:
             raise SystemExit("旧记录或队列入口已改动")
+        if (folder / "controls.csv").read_text(encoding="utf-8") != CATALOG_NOISE:
+            raise SystemExit("噪声对照已改动")
         jobs = log[len(PRIOR):].splitlines()
-        expected = {"oak": ["sample v2 80 76 20"],
+        expected = {"oak": ["sample v2 80 82 20"],
                     "pine": ["base v2 ready", "sample v2 80 86 20", "expand v2 ready"],
-                    "elm": ["base v2 ready", "sample v2 80 80 0"]}
+                    "elm": ["base v2 ready", "probe v2 alias_fields 0/20", "sample v2 80 80 0"]}
         if len(jobs) != sum(map(len, expected.values())) or any(
                 [j.partition(" ")[2] for j in jobs if j.startswith(site + " ")] != sequence
                 for site, sequence in expected.items()):

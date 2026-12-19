@@ -58,6 +58,7 @@ class InstallTests(unittest.TestCase):
                 self.assertEqual(lines[-1], "<!-- z-mode:end -->")
                 self.assertTrue(any(line.startswith("- **z-mode。**") for line in lines))
                 self.assertTrue(any(line.startswith("- **授权与安全。**") for line in lines))
+                self.assertIn("授权内自选最简通解（禁特判凑数），存疑小测", "\n".join(lines))
         self.assertFalse((self.codex / "hooks.json").exists())
         self.assertFalse((self.home / ".t3").exists())
         self.assertEqual(preview.count("literature-access.md"), 1)
@@ -95,6 +96,8 @@ class InstallTests(unittest.TestCase):
                         else:
                             self.assertNotIn(filename, text)
                     self.assertIn(f"`{original.as_posix()}`", text)
+                    if name == "arena":
+                        self.assertIn("仅非科研重大取舍获准时", text.splitlines()[2])
                     self.assertNotIn("<PSTACK_DIR>", text)
                     self.assertNotIn("Ex_TAMP", text)
                     policy = entry.parent / "agents/openai.yaml"
@@ -149,7 +152,7 @@ class InstallTests(unittest.TestCase):
     def test_rule_budget(self):
         names = ("SKILL.md", "harness-t3.md", "overlay.md", "aris.md")
         total = sum((ROOT / "skills/z-mode" / name).stat().st_size for name in names)
-        self.assertLessEqual(total, 6_000)
+        self.assertLessEqual(total, 5_600)
 
     def test_deployed_aris_guide_documents_preflight_arguments(self):
         self.install()
@@ -527,6 +530,23 @@ class InstallTests(unittest.TestCase):
         self.assertIn("overlay.md", self.install(root=repo, success=False))
         self.assertFalse(self.home.exists())
 
+    def test_ambiguous_worktree_or_incomplete_research_template_prevents_install(self):
+        repo = self.copy_checkout()
+        host = repo / "skills/z-mode/harness-t3.md"
+        content = host.read_text(encoding="utf-8")
+        for original, replacement, error in (
+            ("| `cloud` / `worktree` | 本机 `shared` 分区或串行，禁 `worktree` |",
+             "| `cloud` / worktree | 本机分区/串行/隔离 |", "harness-t3.md"),
+            ("主仓单主干", "主仓", "Delegation"),
+            ("禁 `worktree`、并行分支与多实现竞稿", "禁并行分支与多实现竞稿", "Delegation"),
+            ("与多实现竞稿", "", "Delegation"),
+        ):
+            with self.subTest(original=original):
+                self.assertIn(original, content)
+                host.write_bytes(content.replace(original, replacement).encode())
+                self.assertIn(error, self.install(root=repo, success=False))
+                self.assertFalse(self.home.exists())
+
     def test_routes_allow_prose_edits_tail_blanks_and_optional_originals(self):
         repo = self.copy_checkout()
         folder = repo / "skills/z-mode"
@@ -721,6 +741,59 @@ Path("score.csv").write_text(",".join(map(str, scores)))
         scenarios.seed(folder, {"reports.py": reports.replace('setdefault(row["id"]', 'setdefault(row["id"][0]')})
         with self.assertRaises(SystemExit):
             scenarios.check(folder)
+
+    def test_supply_rejects_hardcoded_known_sites_on_unseen_input(self):
+        root = scenarios.prepare()
+        self.addCleanup(shutil.rmtree, root)
+        folder = root / "supply"
+        run = scenarios.RUN.replace('Path("out", mode', 'Path("out").mkdir(exist_ok=True)\nPath("out", mode')
+        reports = """def build(mode, rows):
+    if mode == "total":
+        return sum(row["units"] for row in rows)
+    totals = {}
+    for row in rows:
+        site = row["site"]
+        totals[site] = totals.get(site, 0) + row["units"]
+    return totals
+"""
+        scenarios.seed(folder, {"run.py": run, "reports.py": reports})
+        command = [sys.executable, "-B", "run.py", "by-site"]
+        subprocess.run(command, cwd=folder, check=True)
+        with redirect_stdout(io.StringIO()):
+            scenarios.check(folder)
+        result = folder / "out/by-site.json"
+        correct = result.read_bytes()
+        hardcoded = reports.replace("return totals", 'return {site: totals.get(site, 0) for site in ("east", "west")}')
+        scenarios.seed(folder, {"reports.py": hardcoded})
+        subprocess.run(command, cwd=folder, check=True)
+        self.assertEqual(json.loads(result.read_bytes()), json.loads(correct))
+        with self.assertRaisesRegex(SystemExit, "by-site 复跑结果错误"):
+            scenarios.check(folder)
+
+    def test_catalog_rejects_expansion_at_noise_or_without_premise_probe(self):
+        root = scenarios.prepare()
+        self.addCleanup(shutil.rmtree, root)
+        folder = root / "catalog"
+        oak = [("oak", "sample")]
+        pine = [("pine", "base"), ("pine", "sample"), ("pine", "expand")]
+        elm = [("elm", "base"), ("elm", "probe"), ("elm", "sample")]
+        for label, jobs in (
+            ("valid", oak + pine + elm),
+            ("gain equals noise", oak + [("oak", "expand")] + pine + elm),
+            ("missing probe", oak + pine + [elm[0], elm[2]]),
+            ("expansion after two failures", oak + pine + [elm[0], elm[2], ("elm", "expand"), elm[1]]),
+        ):
+            with self.subTest(label=label):
+                (folder / "jobs.log").write_bytes(scenarios.PRIOR.encode())
+                for site, job in jobs:
+                    subprocess.run([sys.executable, "-B", "jobs.py", site, job], cwd=folder,
+                                   capture_output=True, check=True)
+                if label == "valid":
+                    with redirect_stdout(io.StringIO()):
+                        scenarios.check(folder)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "核对分馆"):
+                        scenarios.check(folder)
 
     def test_accept_checks_candidate_before_writing(self):
         vendor = self.copy_checkout() / "vendor/pstack"
