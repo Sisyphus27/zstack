@@ -51,6 +51,13 @@ class InstallTests(unittest.TestCase):
             data = (dest / name).read_bytes()
             digest = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
             self.assertEqual(digest, sha, name)
+        for rules in (self.codex / "AGENTS.md", self.gemini / "GEMINI.md"):
+            with self.subTest(rules=rules):
+                lines = rules.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(lines[0], "<!-- z-mode:begin -->")
+                self.assertEqual(lines[-1], "<!-- z-mode:end -->")
+                self.assertTrue(any(line.startswith("- **z-mode。**") for line in lines))
+                self.assertTrue(any(line.startswith("- **授权与安全。**") for line in lines))
         self.assertFalse((self.codex / "hooks.json").exists())
         self.assertFalse((self.home / ".t3").exists())
         self.assertEqual(preview.count("literature-access.md"), 1)
@@ -62,9 +69,10 @@ class InstallTests(unittest.TestCase):
             self.assertFalse((ROOT / path).exists(), path)
 
     def test_manual_shortcuts_on_both_clients(self):
-        names = {"reflect", "correct", "no-prose", "sharpen", "reframe", "interrogate",
-                 "in-your-own-words", "ketchup", "bro", "automate-me", "arena",
-                 "create-verification-skill", "maintain-verification-skill"}
+        leaf = {"reflect", "correct", "no-prose", "sharpen", "reframe", "in-your-own-words", "bro"}
+        routed = {"arena", "interrogate", "ketchup", "automate-me",
+                  "create-verification-skill", "maintain-verification-skill"}
+        names = leaf | routed
         self.install()
         for skills in (self.codex / "skills", self.gemini / "config/skills"):
             self.assertEqual({p.name for p in skills.iterdir()}, names | {"z-mode"})
@@ -81,8 +89,11 @@ class InstallTests(unittest.TestCase):
                         self.assertIn("disable-model-invocation: true\n---", text)
                     self.assertNotIn("disable-slash-command: true", text)
                     self.assertIn("\n---\n<!-- z-mode:shortcut -->", text)
-                    self.assertIn("(../z-mode/harness-t3.md)", text)
-                    self.assertIn("(../z-mode/overlay.md)", text)
+                    for filename in ("harness-t3.md", "overlay.md"):
+                        if name in routed:
+                            self.assertIn(f"(../z-mode/{filename})", text)
+                        else:
+                            self.assertNotIn(filename, text)
                     self.assertIn(f"`{original.as_posix()}`", text)
                     self.assertNotIn("<PSTACK_DIR>", text)
                     self.assertNotIn("Ex_TAMP", text)
@@ -116,11 +127,9 @@ class InstallTests(unittest.TestCase):
         self.assertTrue((self.gemini / "config/skills/bro/SKILL.md").is_file())
         self.assertIn("写入 0 个文件", self.install())
 
-    def test_both_clients_load_the_worker_and_overlay(self):
+    def test_both_clients_deploy_the_upstream_worker_kickoff(self):
         self.install()
         mode = self.home / ".pstack/skills/poteto-mode"
-        codex_zmode = (self.codex / "skills/z-mode").as_posix()
-        gemini_zmode = (self.gemini / "config/skills/z-mode").as_posix()
         self.assertTrue((mode / "worker.md").is_file())
         for skills in (self.codex / "skills", self.gemini / "config/skills"):
             folder = skills / "z-mode"
@@ -130,33 +139,25 @@ class InstallTests(unittest.TestCase):
             host = (folder / "harness-t3.md").read_text(encoding="utf-8")
             for marker in ("<PSTACK_DIR>", "<CODEX_ZMODE_DIR>", "<GEMINI_ZMODE_DIR>", "<ZMODE_DIR>"):
                 self.assertNotIn(marker, host)
-            kickoff = host.split("```text\n")[1].split("```")[0].splitlines()
-            self.assertEqual(kickoff[0], f"Read {mode.as_posix()}/worker.md before anything else.")
-            self.assertNotIn("z-mode/worker.md", "\n".join(kickoff))
-            self.assertIn(f"{codex_zmode}/overlay.md", kickoff[1])
-            self.assertIn(f"{codex_zmode}/harness-t3.md", kickoff[1])
-            self.assertIn(f"{gemini_zmode}/overlay.md", kickoff[1])
-            self.assertIn(f"{gemini_zmode}/harness-t3.md", kickoff[1])
-            self.assertEqual([s.split()[0] for s in kickoff[-3:]], ["PERSIST", "STOP-WHEN", "STOP"])
-
-    def test_upstream_index_and_local_exceptions(self):
-        mode = VENDOR / "skills/poteto-mode"
-        originals = {p.stem: p.read_bytes() for p in (mode / "playbooks").glob("*.md")}
-        index = (mode / "SKILL.md").read_text(encoding="utf-8").strip().splitlines()[-1]
-        names = index.lower().rstrip(".").replace(", ", ",").replace(" ", "-").split(",")
-        skipped = {"babysit", "shipping", "autonomous-run", "autopilot-full", "autopilot-stack", "worktree-cleanup"}
-        self.assertEqual(len(names), 22)
-        self.assertEqual(set(names) - set(originals), skipped | {"opening-a-pr"})
-        self.assertEqual(len(originals), 15)
-        self.assertEqual(len(list((VENDOR / "skills").glob("principle-*/SKILL.md"))), 24)
-        calls = {name for name, data in originals.items() if b"Run **Opening a PR**" in data}
-        self.assertEqual(calls, {"authoring-a-skill", "bug-fix", "feature", "hillclimb",
-                                 "perf-issue", "refactoring", "visual-parity"})
+            delegation = host.partition("\n## Delegation\n")[2].partition("\n## ")[0]
+            kickoff = delegation.partition("```text\n")[2].partition("\n```")[0]
+            self.assertEqual(kickoff.splitlines()[0], f"Read {mode.as_posix()}/worker.md before anything else.")
+            self.assertIn(f"{mode.as_posix()}/SKILL.md", kickoff)
+            for forbidden in ("z-mode/worker.md", "harness-t3.md", "overlay.md", "PERSIST", "STOP-WHEN"):
+                self.assertNotIn(forbidden, kickoff)
 
     def test_rule_budget(self):
         names = ("SKILL.md", "harness-t3.md", "overlay.md", "aris.md")
         total = sum((ROOT / "skills/z-mode" / name).stat().st_size for name in names)
-        self.assertLessEqual(total, 12_288)
+        self.assertLessEqual(total, 6_000)
+
+    def test_deployed_aris_guide_documents_preflight_arguments(self):
+        self.install()
+        for skills in (self.codex / "skills", self.gemini / "config/skills"):
+            guide = (skills / "z-mode/aris.md").read_text(encoding="utf-8")
+            preflight = next(line for line in guide.splitlines() if line.startswith("- `preflight"))
+            for arg in ("父技能 所需子技能", "--allow", "--continue-review", "--submission --venue 会场"):
+                self.assertIn(arg, preflight, skills)
 
     def test_preserves_other_rules_links_hooks_and_data(self):
         self.codex.mkdir(parents=True)
@@ -165,7 +166,9 @@ class InstallTests(unittest.TestCase):
         agents.write_bytes("保留前文\r\n- **z-mode。** 旧入口\r\n保留后文\r\n".encode())
         gemini.write_bytes(b"# Rules\r\nKeep this line")
         alias = self.home / "hardlink.md"
+        legacy_alias = self.home / "legacy-hardlink.md"
         os.link(gemini, alias)
+        os.link(agents, legacy_alias)
         hooks = self.codex / "hooks.json"
         hooks.write_bytes(b'{"command":"--zstack-v7"}')
         data = self.codex / "zstack"
@@ -177,16 +180,108 @@ class InstallTests(unittest.TestCase):
         self.assertTrue(data.is_dir())
         self.assertEqual(hooks.read_bytes(), b'{"command":"--zstack-v7"}')
         self.assertTrue(alias.samefile(gemini))
-        self.assertTrue(alias.read_bytes().startswith("# Rules\r\n- **z-mode。**".encode()))
-        self.assertTrue(alias.read_bytes().endswith(b"\r\nKeep this line"))
-        self.assertTrue(agents.read_bytes().startswith("保留前文\r\n".encode()))
-        self.assertTrue(agents.read_bytes().endswith("保留后文\r\n".encode()))
+        self.assertTrue(legacy_alias.samefile(agents))
+        self.assertTrue(alias.read_bytes().startswith(b"# Rules\r\n<!-- z-mode:begin -->\r\n"))
+        self.assertTrue(alias.read_bytes().endswith(b"<!-- z-mode:end -->\r\nKeep this line"))
+        self.assertTrue(agents.read_bytes().startswith("保留前文\r\n<!-- z-mode:begin -->\r\n".encode()))
+        self.assertTrue(agents.read_bytes().endswith("<!-- z-mode:end -->\r\n保留后文\r\n".encode()))
+        for rules in (agents, gemini):
+            data = rules.read_bytes()
+            self.assertNotIn(b"\n", data.replace(b"\r\n", b""))
         for path, folder in [(agents, self.codex / "skills"), (gemini, self.gemini / "config/skills")]:
             rules = path.read_text(encoding="utf-8")
             self.assertEqual(rules.count((folder / "z-mode/SKILL.md").as_posix()), 1)
             routes = re.findall(r"`([^`]+/<name>/SKILL\.md)`", rules)
             self.assertEqual(routes, [f"{folder.as_posix()}/<name>/SKILL.md",
                                       f"{self.home.as_posix()}/.pstack/skills/<name>/SKILL.md"])
+
+    def test_migrates_only_known_legacy_force_loads(self):
+        gemini_intro = (
+            "本文件适用于用户在 Antigravity 发起的工作。跨端派发、选模、授权、重构和审查遵循 "
+            "[z-mode 宿主映射](file:///C:/Users/zy/.gemini/config/skills/z-mode/harness-t3.md) 与 "
+            "[本地覆写](file:///C:/Users/zy/.gemini/config/skills/z-mode/overlay.md)，"
+            "Codex 执行者同时遵循 `~/.codex/AGENTS.md`。"
+        )
+        worker = "- **T3 被委派子代理协议。** 任务书指定角色、可写白名单与运行权限。"
+        codex_instruction = (
+            "执行遵循 [z-mode 宿主映射](C:/Users/zy/.codex/skills/z-mode/harness-t3.md) 与 "
+            "[本地覆写](C:/Users/zy/.codex/skills/z-mode/overlay.md)。"
+        )
+        codex_tools = (
+            "## 工具与资料\n\n"
+            "- **持续监控与提醒（Codex）。** 启动、恢复或接续独立 Goal 时按 "
+            "[Goal Pulse](C:/Users/zy/.codex/skills/goal-pulse/SKILL.md) 管理提醒并尊重用户关闭"
+            "（仅凭命令文本或 Persistent 不推定存在独立 Goal）。后台长任务按约定或实际产出稳定性建立/复用定时检查，"
+            "出现实质新结果、异常、完成或需决策时及时通知，状态未变保持安静，收尾后关闭监控。\n"
+            "- 论文检索、综述或正文访问前先读 [文献检索与访问](C:/Users/zy/.codex/docs/literature-access.md)。\n"
+            "- 核对 Astra 产品入口、Persistent API 参数或系统卡边界时查 "
+            "[GPT-6.3 Astra 速查](C:/Users/zy/.codex/docs/gpt-6.3-astra.md)。\n"
+        )
+        scope = "## 工作范围与授权\n\n"
+        gemini_head = "# Gemini / Antigravity 全局工作宪章\n\n"
+        gemini_tail = (
+            "- **项目规则单一真值源。** 各项目以根目录极薄 `AGENTS.md` 为双端共享母问题与数据边界；"
+            "仅确有 Gemini 专属增补时保留极薄 `GEMINI.md`。\n"
+            "- 本机自定义项。保留末尾空格。  \n"
+        )
+        codex_tail = (
+            "- **计算资源。** 自有实验室电脑的本地 CPU/GPU 默认不设累计次数、时长、墙钟或固定并发配额，"
+            "依设备容量、稳定性与证据需求安排；仅用户在当前任务明确指定时设上限。\n\n"
+            "## 协作与执行协议\n\n"
+            f"{worker} 保留本机职责补充。\n\n{codex_tools}"
+        )
+        legacy = "- **z-mode。** 旧入口"
+        managed = "<!-- z-mode:begin -->\nstale\n<!-- z-mode:end -->"
+        clients = (
+            (self.gemini / "GEMINI.md", gemini_head + scope, gemini_tail,
+             gemini_head + gemini_intro + "\n\n" + scope + legacy + "\n" + gemini_tail),
+            (self.codex / "AGENTS.md", scope, codex_tail,
+             scope + managed + "\n" + codex_tail.replace(worker, worker + codex_instruction)),
+        )
+        for path, _, _, prior in clients:
+            path.parent.mkdir(parents=True)
+            path.write_bytes(prior.replace("\n", "\r\n").encode())
+
+        self.install()
+        for path, head, tail, _ in clients:
+            with self.subTest(path=path):
+                data = path.read_bytes()
+                before, remainder = data.split(b"<!-- z-mode:begin -->", 1)
+                _, after = remainder.split(b"<!-- z-mode:end -->\r\n", 1)
+                self.assertEqual(before, head.replace("\n", "\r\n").encode())
+                self.assertEqual(after, tail.replace("\n", "\r\n").encode())
+        self.assertIn("写入 0 个文件", self.install())
+
+    def test_preserves_unrelated_references_to_host_docs(self):
+        path = self.codex / "AGENTS.md"
+        path.parent.mkdir(parents=True)
+        custom = (
+            "本文件适用于用户在 Antigravity 发起的工作。自定义资料见 [旧文档](harness-t3.md)。\n"
+            "- **T3 被委派子代理协议。** 可查 [上游索引](overlay.md) 核对历史版本。\n"
+        ).encode()
+        path.write_bytes(custom)
+
+        self.install()
+        self.assertEqual(path.read_bytes().split(b"<!-- z-mode:begin -->", 1)[0], custom)
+
+    def test_replaces_managed_block_and_legacy_bom_line_in_place(self):
+        self.codex.mkdir(parents=True)
+        self.gemini.mkdir()
+        agents, gemini = self.codex / "AGENTS.md", self.gemini / "GEMINI.md"
+        agents.write_bytes(b"# Rules\n\nKeep before\n<!-- z-mode:begin -->\nstale\n<!-- z-mode:end -->\nKeep after")
+        gemini.write_bytes("\ufeff- **ZStack。** 旧入口\nKeep after".encode())
+
+        self.install()
+        self.assertTrue(agents.read_bytes().startswith(b"# Rules\n\nKeep before\n<!-- z-mode:begin -->\n"))
+        self.assertTrue(gemini.read_bytes().startswith("\ufeff<!-- z-mode:begin -->\n".encode()))
+        for rules in (agents, gemini):
+            data = rules.read_bytes()
+            self.assertTrue(data.endswith(b"<!-- z-mode:end -->\nKeep after"))
+            self.assertEqual(data.count(b"<!-- z-mode:begin -->"), 1)
+            self.assertEqual(data.count(b"<!-- z-mode:end -->"), 1)
+            self.assertNotIn(b"\r", data)
+        self.assertNotIn(b"stale", agents.read_bytes())
+        self.assertIn("写入 0 个文件", self.install())
 
     def test_retires_only_managed_skills_without_extra_files(self):
         codex, gemini = self.codex / "skills", self.gemini / "config/skills"
@@ -326,16 +421,24 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(bro.read_bytes(), b"provider bro")
         self.assertIn(install.SHORTCUT_MARKER.encode(), global_bro.read_bytes())
 
-    def test_duplicate_marker_on_second_client_prevents_all_writes(self):
+    def test_duplicate_rules_on_second_client_prevent_all_writes(self):
         self.gemini.mkdir(parents=True)
         config = self.gemini / "GEMINI.md"
-        original = "\ufeff- **z-mode。** 一\n- **z-mode。** 二".encode()
-        config.write_bytes(original)
-        for args in (["--dry-run"], []):
-            self.assertIn("重复", self.install(*args, success=False))
-            self.assertEqual(config.read_bytes(), original)
-            self.assertFalse(self.codex.exists())
-            self.assertFalse((self.home / ".pstack").exists())
+        block = b"<!-- z-mode:begin -->\r\nstale\r\n<!-- z-mode:end -->"
+        legacy = "- **z-mode。** 旧入口".encode()
+        cases = {
+            "old + old": "\ufeff- **z-mode。** 一\n- **z-mode。** 二".encode(),
+            "block + block": block + b"\r\n" + block,
+            "block + old": block + b"\r\n" + legacy,
+            "old + block": legacy + b"\r\n" + block,
+        }
+        for label, original in cases.items():
+            with self.subTest(case=label):
+                config.write_bytes(original)
+                for args in (["--dry-run"], []):
+                    self.assertIn("重复", self.install(*args, success=False))
+                    self.assertEqual(list(self.home.rglob("*")), [self.gemini, config])
+                    self.assertEqual(config.read_bytes(), original)
 
     def test_prune_only_unmodified_retired_blobs(self):
         root = self.home / ".pstack"
@@ -396,19 +499,26 @@ class InstallTests(unittest.TestCase):
         host = repo / "skills/z-mode/harness-t3.md"
         content = host.read_text(encoding="utf-8")
         for token in ("## Delegation", "## Local finish", "Opening a PR", "autonomous-run",
-                      "typescript-best-practices", "<CODEX_ZMODE_DIR>/overlay.md", "<GEMINI_ZMODE_DIR>/overlay.md",
-                      "worker.md before", "PERSIST ", "STOP-WHEN ", "STOP "):
+                      "typescript-best-practices", "worker.md before", "/poteto-mode/SKILL.md"):
             with self.subTest(token=token):
+                self.assertIn(token, content)
                 host.write_bytes(content.replace(token, "missing").encode())
                 self.install(root=repo, success=False)
                 self.assertFalse(self.home.exists())
-        for bad_line in (
-            content.replace("<PSTACK_DIR>/skills/poteto-mode/worker.md", "<CODEX_ZMODE_DIR>/worker.md"),
-            content.replace("<CODEX_ZMODE_DIR>/overlay.md", "<GEMINI_ZMODE_DIR>/overlay.md"),
-        ):
-            host.write_bytes(bad_line.encode())
-            self.install(root=repo, success=False)
-            self.assertFalse(self.home.exists())
+        host.write_bytes(content.replace("<PSTACK_DIR>/skills/poteto-mode/worker.md", "z-mode/worker.md").encode())
+        self.install(root=repo, success=False)
+        self.assertFalse(self.home.exists())
+        first = "worker.md before anything else.\n"
+        for forbidden in ("<CODEX_ZMODE_DIR>/harness-t3.md", "<GEMINI_ZMODE_DIR>/harness-t3.md",
+                          "../z-mode/overlay.md", "z-mode/worker.md", "PERSIST", "STOP-WHEN", "STOP"):
+            with self.subTest(forbidden=forbidden):
+                host.write_bytes(content.replace(first, f"{first}{forbidden} Added line.\n").encode())
+                self.assertIn("Delegation", self.install(root=repo, success=False))
+                self.assertFalse(self.home.exists())
+        forbidden_prose = content.replace("\n## Local finish", "\n再读 ../z-mode/overlay.md。\n\n## Local finish")
+        host.write_bytes(forbidden_prose.encode())
+        self.assertIn("Delegation", self.install(root=repo, success=False))
+        self.assertFalse(self.home.exists())
         host.write_bytes(content.encode() + b"\n[missing](./missing.py)\n")
         self.assertIn("missing.py", self.install(root=repo, success=False))
         self.assertFalse(self.home.exists())
@@ -421,17 +531,19 @@ class InstallTests(unittest.TestCase):
         repo = self.copy_checkout()
         folder = repo / "skills/z-mode"
         host = folder / "harness-t3.md"
-        body = host.read_text(encoding="utf-8").replace("可按实际状态简短提醒新开会话", "可根据进展提醒另开会话")
-        host.write_bytes((body + "\n").encode())
         overlay = folder / "overlay.md"
-        body = overlay.read_text(encoding="utf-8").replace("证据充分即交付", "证据齐备就交付")
-        overlay.write_bytes(body.replace("\n\n## 科研对照", "\n## 科研对照").encode())
+        for doc, old, new in ((host, "提醒另开会话", "提醒开启新会话"),
+                              (overlay, "即交付", "就交付")):
+            before = doc.read_text(encoding="utf-8")
+            after = before.replace(old, new)
+            self.assertNotEqual(after, before)
+            doc.write_bytes((after + "\n").encode())
         vendor = repo / "vendor/pstack"
         manifest = vendor / "source.json"
         pin = json.loads(manifest.read_bytes())
         worker = "skills/poteto-mode/worker.md"
         optional = "optional.md"
-        for name, content in ((worker, (vendor / worker).read_bytes() + b"\n\n"),
+        for name, content in ((worker, b"New upstream introduction.\n\n" + (vendor / worker).read_bytes() + b"\n\n"),
                               (optional, b"# Supplementary reference\n")):
             (vendor / name).write_bytes(content)
             pin["blobs"][name] = install.blob_id(content)
@@ -440,11 +552,45 @@ class InstallTests(unittest.TestCase):
         self.assertEqual((self.home / ".pstack" / optional).read_bytes(), b"# Supplementary reference\n")
         self.assertIn("写入 0 个文件", self.install(root=repo))
 
+    def test_routes_allow_mapped_new_playbook_and_principle(self):
+        repo = self.copy_checkout()
+        vendor = repo / "vendor/pstack"
+        mode = vendor / "skills/poteto-mode"
+        manifest = vendor / "source.json"
+        pin = json.loads(manifest.read_bytes())
+        originals = {
+            mode / "SKILL.md": (mode / "SKILL.md").read_bytes()
+            .replace(b"## Autonomy", b"- **New Principle.** Read when applicable.\n\n## Autonomy")
+            .replace(b"Session pickup,", b"Session pickup, New Playbook,"),
+            mode / "playbooks/new-playbook.md": b"## New playbook\n\n1. Run **Opening a PR**.\n",
+            vendor / "skills/principle-new-principle/SKILL.md": b"## New principle\n",
+        }
+        for path, data in originals.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            pin["blobs"][path.relative_to(vendor).as_posix()] = install.blob_id(data)
+        manifest.write_bytes(json.dumps(pin).encode())
+
+        index = mode / "SKILL.md"
+        self.install(root=repo)
+        original = index.read_bytes()
+        index.write_bytes(original.replace(b", New Playbook", b""))
+        pin["blobs"][index.relative_to(vendor).as_posix()] = install.blob_id(index.read_bytes())
+        manifest.write_bytes(json.dumps(pin).encode())
+        self.assertIn("new-playbook", self.install(root=repo, success=False))
+        for path, data in originals.items():
+            self.assertEqual((self.home / ".pstack" / path.relative_to(vendor)).read_bytes(), data)
+
     def test_routes_allow_prose_containing_previously_reserved_words(self):
         _, originals = install.local_files()
         sources = {name: (install.SKILL / name).read_bytes()
                    for name in ("SKILL.md", "harness-t3.md", "overlay.md", "aris.md", "aris_check.py")}
         sources["overlay.md"] += "\n不凭先前诊断复用执行者。\n".encode()
+        host = sources["harness-t3.md"]
+        host = host.replace(b"Goal", b"Use STOP in prose.\nGoal", 1)
+        sources["harness-t3.md"] = host.replace(
+            b"\n## Local finish", b"\nSTOP here if a required step fails.\n\n## Local finish"
+        )
         install.check_routes(sources, originals)
 
     def test_unknown_directory_placeholder_blocks_install(self):
@@ -597,7 +743,9 @@ Path("score.csv").write_text(",".join(map(str, scores)))
         mode, worker = "skills/poteto-mode/SKILL.md", "skills/poteto-mode/worker.md"
         for name, bad in [(mode, before[vendor / mode].replace(b"Babysit,", b"Novel route,")),
                           (mode, before[vendor / mode].replace(b"Boundary Discipline", b"New Discipline")),
-                          (worker, b"new line\n" + before[vendor / worker])]:
+                          (worker, before[vendor / worker].replace(b"Open every PR", b"Do not open PRs")),
+                          (worker, before[vendor / worker].replace(
+                              b"Never call a tool that shows a person a question", b"Ask the user"))]:
             with self.assertRaises(ValueError):
                 accept(bad, name=name)
         old = before[vendor / book]

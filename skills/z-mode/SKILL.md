@@ -1,10 +1,14 @@
 ---
 name: z-mode
-description: Codex 与 Antigravity 的端到端交付、接续、纠偏、方向质疑与交付判断入口。
+description: Codex 与 Antigravity 的复杂交付、接续、纠偏和交付判断入口。
 ---
 
-# Z Mode
+主控读 `<PSTACK_DIR>/skills/poteto-mode/SKILL.md`、[宿主映射](harness-t3.md)与[本地覆写](overlay.md)。换环境或压缩后重核。接续遇历史文档与代码或验收冲突，以母问题、现役正式入口和受保护的可执行验收为准。按上游剧本编排，依[模板](harness-t3.md#delegation)派单。
 
-主控读 `<PSTACK_DIR>/skills/poteto-mode/SKILL.md`、[宿主映射](harness-t3.md)和[本地覆写](overlay.md)。换环境或丢失上下文时重读。按交付物选最窄剧本，无匹配时用 `<PSTACK_DIR>/skills/figure-it-out/SKILL.md`。
-
-接续按 session-pickup 核对最新目标、停点、Git 差异、正式入口与可执行验收。普通重构守住可观察行为和项目 `verify-*`，仅变更评价或下科研结论时展开完整[科研对照](overlay.md)。按剧本更新待办，依[模板](harness-t3.md#delegation)委派，按[本机交付](harness-t3.md#local-finish)收口。
+| 约束 | 执行器 |
+| --- | --- |
+| 受管路由与原件 | `install.py` |
+| 项目数据边界与核账 | 项目 `verify-*` |
+| ARIS 预检与回执 | [aris_check.py](aris_check.py) |
+| 派单粒度与复用 | `tests/scenarios.py` 与轨迹验收 |
+| 科研取舍与阻断裁决 | 主控判断 |
