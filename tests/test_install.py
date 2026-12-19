@@ -130,9 +130,10 @@ class InstallTests(unittest.TestCase):
         self.assertTrue((self.gemini / "config/skills/bro/SKILL.md").is_file())
         self.assertIn("写入 0 个文件", self.install())
 
-    def test_both_clients_deploy_the_upstream_worker_kickoff(self):
+    def test_both_clients_deploy_routes(self):
         self.install()
         mode = self.home / ".pstack/skills/poteto-mode"
+        writing = mode.parent / "technical-writing/SKILL.md"
         self.assertTrue((mode / "worker.md").is_file())
         for skills in (self.codex / "skills", self.gemini / "config/skills"):
             folder = skills / "z-mode"
@@ -140,8 +141,10 @@ class InstallTests(unittest.TestCase):
             self.assertIn(f"{mode.as_posix()}/SKILL.md", entry)
             self.assertIn("(overlay.md)", entry)
             host = (folder / "harness-t3.md").read_text(encoding="utf-8")
-            for marker in ("<PSTACK_DIR>", "<CODEX_ZMODE_DIR>", "<GEMINI_ZMODE_DIR>", "<ZMODE_DIR>"):
-                self.assertNotIn(marker, host)
+            overlay = (folder / "overlay.md").read_text(encoding="utf-8")
+            for doc in (host, overlay):
+                self.assertNotRegex(doc, r"<[A-Z][A-Z_]*_DIR>")
+            self.assertIn(writing.as_posix(), overlay)
             delegation = host.partition("\n## Delegation\n")[2].partition("\n## ")[0]
             kickoff = delegation.partition("```text\n")[2].partition("\n```")[0]
             self.assertEqual(kickoff.splitlines()[0], f"Read {mode.as_posix()}/worker.md before anything else.")
@@ -482,7 +485,8 @@ class InstallTests(unittest.TestCase):
         manifest = repo / "vendor/pstack/source.json"
         pin = json.loads(manifest.read_bytes())
         for name in ("skills/bro/SKILL.md", "skills/poteto-mode/playbooks/hillclimb.md",
-                     "skills/principle-sequence-verifiable-units/SKILL.md", "skills/poteto-mode/worker.md"):
+                     "skills/principle-sequence-verifiable-units/SKILL.md", "skills/poteto-mode/worker.md",
+                     "skills/technical-writing/SKILL.md"):
             with self.subTest(name=name):
                 path = manifest.parent / name
                 path.unlink()
