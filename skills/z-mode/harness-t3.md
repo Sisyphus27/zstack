@@ -11,8 +11,8 @@
 | `pstack-models.mdc`、`setup-pstack`、模型名 | 按下列路由和授权选档。 |
 | `resume`、`agent-transcripts/` | 默认新派并传产物路径。续用见[覆写](overlay.md)。获准用 `t3_thread_read` 查记录。 |
 | `cloud`、`cloud_base_branch`、worktree | 跳过云端。用 `shared` 分区写入，冲突则串行。必需隔离不可用则停该项。 |
-| `control-ui`、`control-cli`、`typescript-best-practices` | 用项目 `.agents/skills/verify-*/SKILL.md` 和真实入口，TypeScript 另查项目规范和类型。 |
-| `create-skill`、`.cursor/skills/` | Codex 用 `skill-creator`。项目技能放 `.agents/skills/`，按授权维护验收。 |
+| `control-ui`、`control-cli`、`typescript-best-practices` | 用项目 `.agents/skills/verify-*/SKILL.md` 和真实入口。正式入口改名、改参数或迁产物格式时，核对并实跑受影响的验证步骤，说明或脚本失配如实报缺口。TypeScript 另查项目规范和类型。 |
+| `create-skill`、`.cursor/skills/` | Codex 用 `skill-creator`。项目技能放 `.agents/skills/`。用户点名（如 `/maintain-verification-skill`）并授权写验收目录后才改验收技能。 |
 | `deslop`、`no-comments` | 交付或提交前逐 diff 删可信内部路径的多余防御、冗余异常捕获、单调用转发层、无消费者死代码及无要求的总表和哈希核对。保留有意义的注释。 |
 | `Opening a PR` | [本机交付](#local-finish) |
 | 跳过剧本 | `babysit`、`shipping`、`autonomous-run`、`autopilot-full`、`autopilot-stack`、`worktree-cleanup` |
@@ -39,4 +39,4 @@ STOP      禁读禁写对象、禁止操作和待交回决定。
 
 ## Local finish
 
-主控用用户目标和项目验收核对正式入口、所需产物、原始证据及差异，交付可打开的成果并说明未验项。真实大阶段落盘或发生上下文压缩时，可按实际状态简短提醒新开会话。纯方案只报方案状态。
+交付可执行行为、正式产物或判断能否交付时，主控须实跑受影响的项目 `verify-*` 或既有可执行验收。仅入口、输入、实现和判据一致且原件可核时复用实跑证据。按目标核对差异，交付可打开的成果，写明实际命令、退出码、证据位置和未验项。真实大阶段落盘或发生上下文压缩时，按实际状态简短提醒新开会话。纯方案只报方案状态。
