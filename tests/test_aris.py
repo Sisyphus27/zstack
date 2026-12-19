@@ -154,7 +154,27 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(paper["required_options"]["assurance"], "submission")
         self.assertEqual(paper["declared_tools"], ["spawn_agent"])
         self.assertEqual(paper["review_limit"], "provisional")
-        if sys.version_info >= (3, 11):
-            (self.checker.parents[2] / "config.toml").write_text(
-                f'[[skills.config]]\npath = "{child.as_posix()}"\nenabled = false\n', encoding="utf-8")
-            self.assertIn("disabled", str(self.invoke(*cmd)["missing"]))
+
+    @unittest.skipIf(sys.version_info < (3, 11), "skills.config requires tomllib")
+    def test_preflight_honors_codex_skill_disable_rules(self):
+        name = "auto-review-loop"
+        skill = self.project / ".agents/skills" / name / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.touch()
+        tools = self.project / ".aris/tools"
+        tools.mkdir(parents=True)
+        (tools / "reviewer_route.py").write_text(
+            '''print('{"transport":"native","host":"codex","backend":"codex",'''
+            '''"fresh_tool":"spawn_agent","continuation_tool":"send_input"}')''')
+        config = self.checker.parents[2] / "config.toml"
+        cmd = ("preflight", name, "--allow", "spawn_agent", "send_input")
+        for selector, disabled in (
+            (f'path = "{skill.as_posix()}"', True),
+            (f'name = "{name}"', True),
+            (f'name = "aris:{name}"', True),
+            (f'name = "pages:{name}"', False),
+        ):
+            with self.subTest(selector=selector):
+                config.write_text(f"[[skills.config]]\n{selector}\nenabled = false\n", encoding="utf-8")
+                result = self.invoke(*cmd, code=int(disabled))
+                self.assertEqual(result["missing"], [f"{name} disabled in {config}"] if disabled else [])

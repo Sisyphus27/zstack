@@ -84,7 +84,8 @@ def preflight(args):
             missing.append(f"Check REQUIRED_PHASES in {gate}")
         skills.update(phases)
 
-    disabled = set()
+    disabled_paths = set()
+    disabled_names = set()
     config = Path(os.getenv("CODEX_HOME", Path.home() / ".codex")) / "config.toml"
     if args.host == "codex" and config.is_file():
         try:
@@ -93,13 +94,15 @@ def preflight(args):
             missing.append("Check skills.config with Python 3.11+ or inspect " + str(config))
         else:
             entries = tomllib.loads(config.read_text(encoding="utf-8-sig")).get("skills", {}).get("config", [])
-            disabled = {Path(e["path"]).expanduser().resolve() for e in entries
-                        if e.get("path") and e.get("enabled") is False}
+            disabled_entries = [entry for entry in entries if entry.get("enabled") is False]
+            disabled_paths = {Path(entry["path"]).expanduser().resolve() for entry in disabled_entries
+                              if entry.get("path")}
+            disabled_names = {entry["name"] for entry in disabled_entries if isinstance(entry.get("name"), str)}
     for name in sorted(skills):
         skill = project / ".agents/skills" / name / "SKILL.md"
         if not skill.is_file():
             missing.append(str(skill))
-        elif skill.resolve() in disabled:
+        elif skill.resolve() in disabled_paths or name in disabled_names or f"aris:{name}" in disabled_names:
             missing.append(f"{name} disabled in {config}")
 
     router = helper(project, "reviewer_route.py")
