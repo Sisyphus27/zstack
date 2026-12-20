@@ -59,6 +59,7 @@ class InstallTests(unittest.TestCase):
                 self.assertTrue(any(line.startswith("- **z-mode。**") for line in lines))
                 self.assertTrue(any(line.startswith("- **授权与安全。**") for line in lines))
                 self.assertIn("授权内自选最简通解（禁特判凑数），存疑小测", "\n".join(lines))
+                self.assertIn("被质疑先核原件", "\n".join(lines))
         self.assertFalse((self.codex / "hooks.json").exists())
         self.assertFalse((self.home / ".t3").exists())
         self.assertEqual(preview.count("literature-access.md"), 1)
@@ -149,13 +150,13 @@ class InstallTests(unittest.TestCase):
             kickoff = delegation.partition("```text\n")[2].partition("\n```")[0]
             self.assertEqual(kickoff.splitlines()[0], f"Read {mode.as_posix()}/worker.md before anything else.")
             self.assertIn(f"{mode.as_posix()}/SKILL.md", kickoff)
+            self.assertIn("自检默认只报异常", kickoff)
             for forbidden in ("z-mode/worker.md", "harness-t3.md", "overlay.md", "PERSIST", "STOP-WHEN"):
                 self.assertNotIn(forbidden, kickoff)
 
     def test_rule_budget(self):
-        names = ("SKILL.md", "harness-t3.md", "overlay.md", "aris.md")
-        total = sum((ROOT / "skills/z-mode" / name).stat().st_size for name in names)
-        self.assertLessEqual(total, 5_600)
+        total = sum(path.stat().st_size for path in (ROOT / "skills/z-mode").glob("*.md"))
+        self.assertLessEqual(total, 5_446)
 
     def test_deployed_aris_guide_documents_preflight_arguments(self):
         self.install()
