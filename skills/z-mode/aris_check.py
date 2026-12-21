@@ -169,7 +169,8 @@ def receipt(path, verify=False):
         if verify:
             data = verifier(Path.cwd(), path.resolve())
         elif not report.is_file():
-            return dict(row, attention=["No final report here. Check stage and any author pause."])
+            return dict(row, attention=["No final report here. Check stage and any author pause."],
+                        verdict_ceiling="attention_required")
         else:
             data = read(report)
             row["source"] = str(report)
@@ -178,6 +179,7 @@ def receipt(path, verify=False):
     else:
         data = read(path)
     notes = []
+    provisional_note = None
     if "audits" in data:
         row.update(data)
         if data.get("assurance") != "submission" or data.get("overall_assurance") != "accepted":
@@ -207,36 +209,79 @@ def receipt(path, verify=False):
         row["response_path"] = response_path(path, data)
         if row["response_path"] is None:
             notes.append("Review response body missing")
-        missing = data.get("missing_evidence")
-        if (isinstance(missing, str) and missing.strip()) or (
-                isinstance(missing, list) and any(
-                    item.strip() if isinstance(item, str) else item for item in missing)):
-            notes.append("Missing evidence reported")
-        if data.get("pending_external_review") is True:
+        claims = data.get("claims")
+        claims = claims if isinstance(claims, list) else []
+        unsupported = []
+        warnings = []
+        for index, claim in enumerate(claims, 1):
+            if not isinstance(claim, dict):
+                raise ValueError(f"Expected a claim object at position {index} in {path}")
+            claim_id = claim.get("claim_id") or claim.get("id") or f"#{index}"
+            if claim.get("claim_supported") not in ("yes", True):
+                unsupported.append(claim_id)
+            if "integrity_status" in claim and str(claim["integrity_status"]).lower() != "pass":
+                warnings.append(claim_id)
+        reviews = (data, *claims)
+        for review in reviews:
+            missing = review.get("missing_evidence")
+            if (isinstance(missing, str) and missing.strip()) or (
+                    isinstance(missing, list) and any(
+                        item.strip() if isinstance(item, str) else item for item in missing)):
+                notes.append("Missing evidence reported")
+                break
+        if unsupported:
+            row["unsupported_claims"] = unsupported
+            notes.append("Claims not established: " + ", ".join(map(str, unsupported)))
+        if warnings:
+            row["integrity_warnings"] = warnings
+            notes.append("Check claim integrity: " + ", ".join(map(str, warnings)))
+
+        complete_statuses = ("ok", "success", "completed", "fallback_used")
+        positive_verdicts = ("pass", "yes", "ready", "accepted", "proceed", "keep")
+        if any(review.get("pending_external_review") is True for review in reviews):
             notes.append("External review pending")
-        if (data.get("status") not in ("ok", "success", "completed", "fallback_used")
-                or data.get("review_completed") is not True or data.get("review_scope_complete") is not True):
+        review_flags = ("review_completed", "review_scope_complete")
+        if (data.get("status") not in complete_statuses
+                or any(data.get(key) is not True for key in review_flags)
+                or any(claim.get("status", "ok") not in complete_statuses
+                       or any(claim.get(key, True) is not True for key in review_flags) for claim in claims)):
             notes.append("Incomplete or unconfirmed review")
-        if data.get("review_positive") is not True:
+        if data.get("review_positive") is not True or any(
+                claim.get("review_positive", True) is not True for claim in claims):
             notes.append("No positive review")
-        elif str(data.get("verdict", "")).strip().lower() not in ("pass", "yes", "ready", "accepted", "proceed", "keep"):
+        elif any(str(review.get("verdict", "")).strip().lower() not in positive_verdicts
+                 for review in reviews if review is data or "verdict" in review):
             notes.append("Read the qualified or workflow-specific verdict")
-        claim = "claim_supported" in data or data.get("purpose") == "claim-review"
-        if claim and data.get("claim_supported") not in ("yes", True):
+        has_top_claim = "claim_supported" in data
+        is_claim_review = has_top_claim or bool(claims) or data.get("purpose") == "claim-review"
+        if (has_top_claim or (is_claim_review and not claims)) and data.get("claim_supported") not in ("yes", True):
             notes.append("Claim not established")
-        if claim and data.get("confidence") == "low":
+        if is_claim_review and any(review.get("confidence") == "low" for review in reviews):
             notes.append("Low confidence in claim review")
         if "integrity_status" in data and str(data["integrity_status"]).lower() != "pass":
             notes.append("Check integrity audit")
-        if data.get("acceptance_status") != "accepted" or data.get("review_independence") != "cross-family":
-            notes.append("Acceptance unconfirmed or provisional")
-        elif (data.get("independence_verified") is not True
-              or data.get("reviewer_model_source") not in ("backend-reported", "host-session-event")
-              or data.get("reported_reviewer_model") in (None, "", "unknown")):
-            notes.append("Independent identity unverified. Preserve the recorded verdict.")
+        if (data.get("acceptance_status") != "accepted" or data.get("review_independence") != "cross-family"
+                or any(claim.get("acceptance_status", "accepted") != "accepted"
+                       or claim.get("review_independence", "cross-family") != "cross-family" for claim in claims)):
+            provisional_note = "Acceptance unconfirmed or provisional"
+        elif any(
+            review.get("independence_verified", data.get("independence_verified")) is not True
+            or review.get("reviewer_model_source", data.get("reviewer_model_source"))
+            not in ("backend-reported", "host-session-event")
+            or not isinstance(model := review.get("reported_reviewer_model", data.get("reported_reviewer_model")), str)
+            or not model.strip()
+            or model.strip().lower() == "unknown"
+            for review in reviews
+        ):
+            provisional_note = "Independent identity unverified. Preserve the recorded verdict."
+        if provisional_note:
+            notes.append(provisional_note)
     if row.get("root_in_summary") is False:
         notes.append("Output traces absent from project summary")
-    return dict(row, attention=notes)
+    ceiling = "accepted"
+    if notes:
+        ceiling = "provisional" if notes == [provisional_note] else "attention_required"
+    return dict(row, attention=notes, verdict_ceiling=ceiling)
 
 
 def main():

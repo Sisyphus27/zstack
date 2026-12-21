@@ -54,6 +54,65 @@ class HandoffTests(unittest.TestCase):
         call.write_text(json.dumps(data))
         self.invoke("receipt", call)
 
+    def test_multiclaim_verdict_exposes_unsupported_claims_and_integrity_warnings(self):
+        call = self.project / "CLAIM_VERDICT.json"
+        call.write_text(json.dumps(dict(claims=[
+            dict(claim_id="C1", claim_supported="yes", integrity_status="PASS"),
+            dict(claim_id="C2", claim_supported=True),
+            dict(claim_id="C4", claim_supported="no", integrity_status="warn",
+                 acceptance_status="provisional", review_independence="same-family"),
+            dict(claim_id="C5", claim_supported="no", integrity_status="warn",
+                 acceptance_status="provisional", review_independence="same-family"),
+        ])))
+        row = self.invoke("receipt", call, code=1)[0]
+        self.assertEqual(row["unsupported_claims"], ["C4", "C5"])
+        self.assertEqual(row["integrity_warnings"], ["C4", "C5"])
+        self.assertEqual(row["verdict_ceiling"], "attention_required")
+        self.assertIn("Claims not established: C4, C5", row["attention"])
+        self.assertIn("Check claim integrity: C4, C5", row["attention"])
+
+    def test_nested_verdict_ceiling_uses_the_only_remaining_attention(self):
+        call = self.project / "review.meta.json"
+        (self.project / "review.response.md").write_text("Review evidence and verdict.")
+        data = dict(status="ok", purpose="claim-review", review_completed=True,
+                    review_scope_complete=True, review_positive=True, verdict="pass",
+                    acceptance_status="accepted", review_independence="cross-family",
+                    independence_verified=True, reported_reviewer_model="other-family",
+                    reviewer_model_source="backend-reported")
+        provisional = "Acceptance unconfirmed or provisional"
+        unverified = "Independent identity unverified. Preserve the recorded verdict."
+        missing = "Missing evidence reported"
+        for child, review, notes, ceiling in (
+            ({}, {}, [], "accepted"),
+            (dict(missing_evidence=["", None], reviewer_model_source="host-session-event"), {}, [], "accepted"),
+            (dict(missing_evidence=["comparison"]), {}, [missing], "attention_required"),
+            (dict(missing_evidence="comparison"), {}, [missing], "attention_required"),
+            (dict(confidence="low"), {}, ["Low confidence in claim review"], "attention_required"),
+            (dict(acceptance_status="provisional"), {}, [provisional], "provisional"),
+            (dict(review_independence="same-family"), {}, [provisional], "provisional"),
+            (dict(independence_verified=False), {}, [unverified], "provisional"),
+            (dict(reviewer_model_source="requested"), {}, [unverified], "provisional"),
+            (dict(reported_reviewer_model=""), {}, [unverified], "provisional"),
+            (dict(reported_reviewer_model="   "), {}, [unverified], "provisional"),
+            (dict(reported_reviewer_model=False), {}, [unverified], "provisional"),
+            (dict(reported_reviewer_model="unknown"), {}, [unverified], "provisional"),
+            (dict(reported_reviewer_model=None), {}, [unverified], "provisional"),
+            ({}, dict(independence_verified=False), [unverified], "provisional"),
+            (dict(review_completed=False), dict(independence_verified=False),
+             ["Incomplete or unconfirmed review", unverified], "attention_required"),
+            (dict(review_positive=False, review_independence="same-family"), {},
+             ["No positive review", provisional], "attention_required"),
+        ):
+            with self.subTest(child=child, review=review):
+                claims = [dict(claim_id="C1", claim_supported="yes"),
+                          dict(claim_id="C2", claim_supported="yes", **child)]
+                call.write_text(json.dumps({**data, **review, "claims": claims}))
+                row = self.invoke("receipt", call, code=int(bool(notes)))[0]
+                self.assertEqual(row["attention"], notes)
+                self.assertEqual(row["verdict_ceiling"], ceiling)
+                self.assertNotIn("unsupported_claims", row)
+                self.assertNotIn("integrity_warnings", row)
+
     def test_complete_receipt_requires_body_and_evidence(self):
         call = self.project / "complete.meta.json"
         data = dict(status="ok", review_completed=True, review_scope_complete=True,
@@ -107,6 +166,7 @@ class HandoffTests(unittest.TestCase):
                 phases=[dict(phase="review", status="provisional")])))
             row = self.invoke("receipt", state)[0]
             self.assertIs(row["policy"]["provisional_advances"], advances)
+            self.assertEqual(row["verdict_ceiling"], "attention_required")
 
     def test_checkpoint_and_warning_are_not_an_accepted_paper(self):
         folder = self.project / "paper"
@@ -114,7 +174,9 @@ class HandoffTests(unittest.TestCase):
         meta.mkdir(parents=True)
         (meta / "assurance.txt").write_text("submission")
         (folder / "PAPER_PLAN.md").touch()
-        self.assertIn("PAPER_PLAN.md", self.invoke("receipt", folder)[0]["evidence"])
+        checkpoint = self.invoke("receipt", folder)[0]
+        self.assertIn("PAPER_PLAN.md", checkpoint["evidence"])
+        self.assertEqual(checkpoint["verdict_ceiling"], "attention_required")
         (meta / "audit-verifier-report.json").write_text(json.dumps(dict(
             submission_blocking=False, overall_assurance="provisional", assurance="submission",
             audits=[dict(audit="kill-argument", status="OK", verdict="WARN", stale=False)])))

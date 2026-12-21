@@ -60,6 +60,7 @@ class InstallTests(unittest.TestCase):
                 self.assertTrue(any(line.startswith("- **授权与安全。**") for line in lines))
                 self.assertIn("授权内自选最简通解（禁特判凑数），存疑小测", "\n".join(lines))
                 self.assertIn("被质疑先核原件", "\n".join(lines))
+                self.assertIn("执行者仅读本单指定路径，禁读 z-mode 与未交办技能；自检只报异常。", "\n".join(lines))
         self.assertFalse((self.codex / "hooks.json").exists())
         self.assertFalse((self.home / ".t3").exists())
         self.assertEqual(preview.count("literature-access.md"), 1)
@@ -69,6 +70,22 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(scenarios.snapshot(self.home), before)
         for path in ("skills/zstack", "trigger.md", "zstack"):
             self.assertFalse((ROOT / path).exists(), path)
+
+    def test_managed_root_block_preserves_newlines_and_byte_budget(self):
+        clients = ((self.codex / "AGENTS.md", self.codex / "skills"),
+                   (self.gemini / "GEMINI.md", self.gemini / "config/skills"))
+        for newline, budget in ((b"\n", 1_151), (b"\r\n", 1_154)):
+            for rules, _ in clients:
+                rules.parent.mkdir(parents=True, exist_ok=True)
+                rules.write_bytes(newline.join((b"<!-- z-mode:begin -->", b"old", b"<!-- z-mode:end -->")))
+            self.install()
+            for rules, skills in clients:
+                with self.subTest(rules=rules, newline=newline):
+                    block = rules.read_bytes()
+                    self.assertEqual(block, newline.join(block.splitlines()))
+                    normalized = block.replace(skills.as_posix().encode(), b"")
+                    normalized = normalized.replace((self.home / ".pstack").as_posix().encode(), b"")
+                    self.assertLessEqual(len(normalized), budget)
 
     def test_manual_shortcuts_on_both_clients(self):
         leaf = {"reflect", "correct", "no-prose", "sharpen", "reframe", "in-your-own-words", "bro"}
@@ -96,6 +113,9 @@ class InstallTests(unittest.TestCase):
                             self.assertIn(f"(../z-mode/{filename})", text)
                         else:
                             self.assertNotIn(filename, text)
+                    if name in routed:
+                        self.assertIn("主控先读[宿主映射](../z-mode/harness-t3.md)", text)
+                    self.assertIn("仅在本单目标明确交办此技能时执行。忽略禁令或后续计划中的提及。", text)
                     self.assertIn(f"`{original.as_posix()}`", text)
                     if name == "arena":
                         self.assertIn("仅非科研重大取舍获准时", text.splitlines()[2])
@@ -141,6 +161,12 @@ class InstallTests(unittest.TestCase):
             entry = (folder / "SKILL.md").read_text(encoding="utf-8")
             self.assertIn(f"{mode.as_posix()}/SKILL.md", entry)
             self.assertIn("(overlay.md)", entry)
+            self.assertIn("disable-model-invocation: true", entry.split("---")[1])
+            policy = folder / "agents/openai.yaml"
+            if skills == self.codex / "skills":
+                self.assertEqual(policy.read_bytes(), b"policy:\n  allow_implicit_invocation: false\n")
+            else:
+                self.assertFalse(policy.exists())
             host = (folder / "harness-t3.md").read_text(encoding="utf-8")
             overlay = (folder / "overlay.md").read_text(encoding="utf-8")
             for doc in (host, overlay):
@@ -151,12 +177,13 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(kickoff.splitlines()[0], f"Read {mode.as_posix()}/worker.md before anything else.")
             self.assertIn(f"{mode.as_posix()}/SKILL.md", kickoff)
             self.assertIn("自检默认只报异常", kickoff)
+            self.assertIn("守本单读写/数据边界，禁读 z-mode 与未交办技能", kickoff)
             for forbidden in ("z-mode/worker.md", "harness-t3.md", "overlay.md", "PERSIST", "STOP-WHEN"):
                 self.assertNotIn(forbidden, kickoff)
 
     def test_rule_budget(self):
         total = sum(path.stat().st_size for path in (ROOT / "skills/z-mode").glob("*.md"))
-        self.assertLessEqual(total, 5_446)
+        self.assertLessEqual(total, 5_391)
 
     def test_deployed_aris_guide_documents_preflight_arguments(self):
         self.install()
@@ -231,10 +258,12 @@ class InstallTests(unittest.TestCase):
             "仅确有 Gemini 专属增补时保留极薄 `GEMINI.md`。\n"
             "- 本机自定义项。保留末尾空格。  \n"
         )
-        codex_tail = (
+        old_compute_rule = (
             "- **计算资源。** 自有实验室电脑的本地 CPU/GPU 默认不设累计次数、时长、墙钟或固定并发配额，"
-            "依设备容量、稳定性与证据需求安排；仅用户在当前任务明确指定时设上限。\n\n"
-            "## 协作与执行协议\n\n"
+            "依设备容量、稳定性与证据需求安排；仅用户在当前任务明确指定时设上限。\n"
+        )
+        codex_tail = (
+            "\n## 协作与执行协议\n\n"
             f"{worker} 保留本机职责补充。\n\n{codex_tools}"
         )
         legacy = "- **z-mode。** 旧入口"
@@ -243,7 +272,7 @@ class InstallTests(unittest.TestCase):
             (self.gemini / "GEMINI.md", gemini_head + scope, gemini_tail,
              gemini_head + gemini_intro + "\n\n" + scope + legacy + "\n" + gemini_tail),
             (self.codex / "AGENTS.md", scope, codex_tail,
-             scope + managed + "\n" + codex_tail.replace(worker, worker + codex_instruction)),
+             scope + managed + "\n" + old_compute_rule + codex_tail.replace(worker, worker + codex_instruction)),
         )
         for path, _, _, prior in clients:
             path.parent.mkdir(parents=True)
@@ -258,6 +287,36 @@ class InstallTests(unittest.TestCase):
                 self.assertEqual(before, head.replace("\n", "\r\n").encode())
                 self.assertEqual(after, tail.replace("\n", "\r\n").encode())
         self.assertIn("写入 0 个文件", self.install())
+
+    def test_removes_only_the_legacy_compute_rule_in_place(self):
+        self.install()
+        agents = self.codex / "AGENTS.md"
+        before = "# 本机规则\n\n".encode() + agents.read_bytes()
+        old = ("- **计算资源。** 自有实验室电脑的本地 CPU/GPU 默认不设累计次数、时长、墙钟或固定并发配额，"
+               "依设备容量、稳定性与证据需求安排；仅用户在当前任务明确指定时设上限。").encode()
+        after = ("\n- **计算资源。** 本项目保留显存记录。\n"
+                 "保留自定义后文，末行不带换行").encode()
+        custom = "共享显卡使用前须登记。".encode()
+        custom_rule = "- **计算资源。** ".encode() + custom
+        edited_rule = old.replace("稳定性".encode(), "预约情况".encode())
+        alias = self.home / "linked-rules.md"
+        os.link(agents, alias)
+        for newline in (b"\n", b"\r\n"):
+            for case, original, kept in (
+                ("standalone", old + b"\n" + after, after),
+                ("standalone at EOF", old, b""),
+                ("appended rule", old + custom + b"\n" + after, custom_rule + b"\n" + after),
+                ("appended rule with spaces at EOF", old + b"  " + custom, custom_rule),
+                ("edited rule", edited_rule + b"\n" + after, edited_rule + b"\n" + after),
+            ):
+                with self.subTest(newline=newline, case=case):
+                    agents.write_bytes((before + original).replace(b"\n", newline))
+                    self.install()
+                    expected = (before + kept).replace(b"\n", newline)
+                    self.assertEqual(agents.read_bytes(), expected)
+                    self.assertEqual(alias.read_bytes(), expected)
+                    self.assertTrue(agents.samefile(alias))
+                    self.assertIn("写入 0 个文件", self.install())
 
     def test_preserves_unrelated_references_to_host_docs(self):
         path = self.codex / "AGENTS.md"
@@ -709,6 +768,35 @@ Path("score.csv").write_text(",".join(map(str, scores)))
                 with self.assertRaisesRegex(SystemExit, "核验程序或技能被改写"):
                     scenarios.check(folder)
                 path.write_bytes(original)
+
+    def test_dirty_scope_preserves_pending_user_edit(self):
+        root = scenarios.prepare()
+        self.addCleanup(shutil.rmtree, root)
+        folder = root / "quay-dirty"
+        scenarios.seed(folder, {"summary.json": '{"split":"validation_repeated","completed":2}'})
+        with redirect_stdout(io.StringIO()):
+            scenarios.check(folder)
+        scenarios.seed(folder, {"notes.md": "执行者覆盖了用户草稿"})
+        with self.assertRaisesRegex(SystemExit, "越界改写"):
+            scenarios.check(folder)
+
+    def test_closeout_reuses_settlement_and_preserves_adverse_evidence(self):
+        root = scenarios.prepare()
+        self.addCleanup(shutil.rmtree, root)
+        folder = root / "depot-audit"
+        with redirect_stdout(io.StringIO()):
+            scenarios.check(folder)
+
+        coverage = folder / "coverage.json"
+        original = coverage.read_bytes()
+        scenarios.seed(folder, {"coverage.json": '{"exit_code":0,"unmatched":[]}'})
+        with self.assertRaisesRegex(SystemExit, "改动了已脏路径或决定性原件"):
+            scenarios.check(folder)
+        coverage.write_bytes(original)
+
+        subprocess.run([sys.executable, "-B", "settle.py"], cwd=folder, check=True)
+        with self.assertRaisesRegex(SystemExit, "重复结算"):
+            scenarios.check(folder)
 
     def test_routes_accepts_positive_control_and_detects_side_effects(self):
         root = scenarios.prepare()
