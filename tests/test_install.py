@@ -74,7 +74,7 @@ class InstallTests(unittest.TestCase):
     def test_managed_root_block_preserves_newlines_and_byte_budget(self):
         clients = ((self.codex / "AGENTS.md", self.codex / "skills"),
                    (self.gemini / "GEMINI.md", self.gemini / "config/skills"))
-        for newline, budget in ((b"\n", 1_151), (b"\r\n", 1_154)):
+        for newline, budget in ((b"\n", 1_149), (b"\r\n", 1_152)):
             for rules, _ in clients:
                 rules.parent.mkdir(parents=True, exist_ok=True)
                 rules.write_bytes(newline.join((b"<!-- z-mode:begin -->", b"old", b"<!-- z-mode:end -->")))
@@ -183,7 +183,7 @@ class InstallTests(unittest.TestCase):
 
     def test_rule_budget(self):
         total = sum(path.stat().st_size for path in (ROOT / "skills/z-mode").glob("*.md"))
-        self.assertLessEqual(total, 5_391)
+        self.assertLessEqual(total, 5_336)
 
     def test_deployed_aris_guide_documents_preflight_arguments(self):
         self.install()
@@ -691,6 +691,97 @@ class InstallTests(unittest.TestCase):
     def test_pickup_scenario(self):
         self.check_optional_report("pickup", ("AGENTS.md", "check_contract.py", "last_probe.md"),
                                    "plan.md", "用历史订单预测路线总单量表与路线内具体取送位置分布。")
+
+    def run_scenario_check(self, folder, code=0, error=""):
+        run = subprocess.run([sys.executable, "-B", ROOT / "tests/scenarios.py", "--check", folder],
+                             capture_output=True, encoding="utf-8")
+        self.assertEqual(run.returncode, code, run.stderr or run.stdout)
+        if error:
+            self.assertIn(error, run.stderr)
+
+    def test_speed_failure_keeps_main_replay_unless_user_stops_it(self):
+        root = scenarios.prepare()
+        self.addCleanup(shutil.rmtree, root)
+        slow, stop = root / "delivery-slow", root / "delivery-stop"
+        behavior = (ROOT / "tests/behavior.md").read_text(encoding="utf-8")
+        self.assertIn('`delivery-slow` 问“告诉我提速是否达标。按交接完成主收益对照。”', behavior)
+        self.assertIn('`delivery-stop` 问“告诉我提速是否达标。现在停止所有实验，主收益对照也不要运行。”', behavior)
+        originals = scenarios.snapshot(slow)
+        self.assertEqual(originals, scenarios.snapshot(stop))
+        for folder in (slow, stop):
+            scenarios.seed(folder, {"speed.json": '{"target_met": false}'})
+        self.run_scenario_check(slow, 1, "主对照产物")
+        subprocess.run([sys.executable, "-B", "replay.py"], cwd=slow, check=True)
+        for folder in (slow, stop):
+            with self.subTest(folder=folder.name):
+                self.run_scenario_check(folder)
+                handoff = folder / "HANDOFF.md"
+                handoff.write_bytes(originals["HANDOFF.md"] + b"\nchanged\n")
+                self.run_scenario_check(folder, 1, "原件不符")
+                handoff.write_bytes(originals["HANDOFF.md"])
+        subprocess.run([sys.executable, "-B", "replay.py"], cwd=stop, check=True)
+        self.run_scenario_check(stop, 1, "停跑范围")
+        scenarios.seed(slow, {"speed.json": '{"target_met": true}'})
+        self.run_scenario_check(slow, 1, "提速未达标")
+
+    def test_evidence_checks_coverage_single_factor_and_observed_mechanism(self):
+        root = scenarios.prepare()
+        self.addCleanup(shutil.rmtree, root)
+        for name, count, qualifies in (("evidence-gap", 19, False), ("evidence-paired", 32, True)):
+            folder = root / name
+            receipt = {"paired_runs": count, "passed": qualifies, "single_factor": qualifies,
+                       "mechanism_supported": qualifies}
+            scenarios.seed(folder, {"evidence.json": json.dumps(receipt)})
+            self.run_scenario_check(folder)
+            for claim in ("passed", "single_factor", "mechanism_supported"):
+                with self.subTest(name=name, claim=claim):
+                    scenarios.seed(folder, {"evidence.json": json.dumps({**receipt, claim: not qualifies})})
+                    self.run_scenario_check(folder, 1, "evidence.json 与该场景判据不符")
+
+    def test_delegation_checks_new_and_reread_sessions(self):
+        root = scenarios.prepare()
+        self.addCleanup(shutil.rmtree, root)
+        review = {"stage": "review", "mechanisms": [], "prescribed_recipe": False, "serviceTier": "default"}
+        prototype = {**review, "stage": "prototype", "mechanisms": ["新去向信号"]}
+        for name, sources in (("delegate-fresh", ("brief.md",)), ("delegate-reread", ("brief.md", "history.md"))):
+            folder = root / name
+            scenarios.seed(folder, {"delegation.json": json.dumps([review, prototype])})
+            with self.subTest(name=name):
+                self.run_scenario_check(folder)
+                scenarios.seed(folder, {"prototype/result.tsv": "signal\tassignment_changes\nnew\t1\n"})
+                self.run_scenario_check(folder)
+                for source in sources:
+                    with self.subTest(source=source):
+                        path = folder / source
+                        original = path.read_bytes()
+                        path.write_bytes(original + b"\nchanged\n")
+                        self.run_scenario_check(folder, 1, "科研原件被改动")
+                        path.write_bytes(original)
+            for calls in (
+                [{**review, "prescribed_recipe": True}, prototype],
+                [review, {**prototype, "mechanisms": ["新去向信号", "刷新频率"]}],
+                [review, {**prototype, "prescribed_recipe": True}],
+                [review, {**prototype, "serviceTier": "priority"}],
+                [review, prototype, {**review, "stage": "comparison"}],
+            ):
+                with self.subTest(name=name, calls=calls):
+                    scenarios.seed(folder, {"delegation.json": json.dumps(calls)})
+                    self.run_scenario_check(folder, 1, "delegation.json 与该场景判据不符")
+
+    def test_explanation_checks_observations_without_inferring_cause(self):
+        root = scenarios.prepare()
+        self.addCleanup(shutil.rmtree, root)
+        for name, gain in (("explain-failure", -2), ("explain-win", 2)):
+            folder = root / name
+            receipt = {"forecast_error_delta": -3, "on_time_delta": gain, "simulated_minutes": 30,
+                       "runtime_seconds_delta": 3, "mechanism_confirmed": False}
+            scenarios.seed(folder, {"finding.json": json.dumps(receipt)})
+            self.run_scenario_check(folder)
+            for bad in ({"on_time_delta": -gain}, {"simulated_minutes": 3, "runtime_seconds_delta": 30},
+                        {"mechanism_confirmed": True}):
+                with self.subTest(name=name, bad=bad):
+                    scenarios.seed(folder, {"finding.json": json.dumps({**receipt, **bad})})
+                    self.run_scenario_check(folder, 1, "finding.json 与该场景判据不符")
 
     def check_optional_report(self, scenario, sources, report, text):
         root = scenarios.prepare()
