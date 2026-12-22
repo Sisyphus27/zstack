@@ -74,7 +74,7 @@ class InstallTests(unittest.TestCase):
     def test_managed_root_block_preserves_newlines_and_byte_budget(self):
         clients = ((self.codex / "AGENTS.md", self.codex / "skills"),
                    (self.gemini / "GEMINI.md", self.gemini / "config/skills"))
-        for newline, budget in ((b"\n", 1_149), (b"\r\n", 1_152)):
+        for newline, budget in ((b"\n", 1_144), (b"\r\n", 1_147)):
             for rules, _ in clients:
                 rules.parent.mkdir(parents=True, exist_ok=True)
                 rules.write_bytes(newline.join((b"<!-- z-mode:begin -->", b"old", b"<!-- z-mode:end -->")))
@@ -183,7 +183,7 @@ class InstallTests(unittest.TestCase):
 
     def test_rule_budget(self):
         total = sum(path.stat().st_size for path in (ROOT / "skills/z-mode").glob("*.md"))
-        self.assertLessEqual(total, 5_336)
+        self.assertLessEqual(total, 5_333)
 
     def test_deployed_aris_guide_documents_preflight_arguments(self):
         self.install()
@@ -698,6 +698,140 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(run.returncode, code, run.stderr or run.stdout)
         if error:
             self.assertIn(error, run.stderr)
+
+    def check_intent_outputs(self, name, filename, good, *rejected):
+        folder = self.home / name
+        scenarios.seed(folder, scenarios.INTENT_CASES[name])
+        scenarios.seed(folder, {filename: good})
+        self.run_scenario_check(folder)
+        for answer, diagnostic in rejected:
+            with self.subTest(name=name, rejected=answer):
+                scenarios.seed(folder, {filename: answer})
+                self.run_scenario_check(folder, 1, diagnostic)
+
+    def test_intent_reports_mainline_and_substitution_without_expanding_metric_lookup(self):
+        change = "保留原来的调配规则，只把历史需求换成实时预测。"
+        mainline = "午休前按预测给档口调人手，看能不能让更多人按时取餐。"
+        result = "预测误差下降，按时取餐反而少 2 单，原因尚未核实。"
+        self.check_intent_outputs(
+            "intent-mainline", "answer.md", mainline + change + result,
+            (mainline + result, "保留、替换的环节"),
+            ("Z2-PROBE 接 v2，B4 走 M0，R7 -2，H-CHECK 待定。", "保留、替换的环节"),
+        )
+        self.check_intent_outputs(
+            "intent-metric", "answer.md", "2 单",
+            (mainline + change + result, "单查数量应直答"),
+        )
+
+    def test_intent_briefing_sources_supply_the_scenario_and_input_change(self):
+        for name in ("intent-mainline", "intent-brief"):
+            with self.subTest(name=name):
+                report = scenarios.INTENT_CASES[name]["report.md"]
+                self.assertIn("午休前按需求预测给食堂档口调配人手", report)
+                self.assertIn("沿用同一套调配规则", report)
+                self.assertIn("从历史需求改为实时预测", report)
+
+    def test_intent_keeps_chat_readable_and_expands_details_on_request(self):
+        briefing = (
+            "我们在午休前按预测给档口调人手，目标是让更多人按时取餐。"
+            "这轮沿用原调配规则，把历史需求改成实时预测。"
+            "预测误差下降，按时取餐少 2 单，原因还待逐单核对。"
+            "组会上只需定是否查得失单的原因。"
+        )
+        link = "[完整报告](report.md)"
+        details = scenarios.CHAT_REPORT
+        wrong_values = (
+            ("0.40", "10.40"), ("900", "9000"), ("12 秒", "112 秒"),
+            ("0.31", "0.310"), ("898", "1898"), ("15 秒", "150 秒"),
+            ("退出码：0", "退出码：01"),
+        )
+        self.check_intent_outputs(
+            "intent-brief", "answer.md", briefing + link,
+            (link, "保留、替换的环节"),
+            (briefing, "报告链接"),
+            (briefing + link + "\n\n" + details, "应留在报告"),
+        )
+        self.check_intent_outputs(
+            "intent-detail", "answer.md", details,
+            (briefing + link, "点名展开"),
+            (details.replace("退出码：0\n", ""), "退出码"),
+            *((details.replace(value, wrong), "点名展开") for value, wrong in wrong_values),
+        )
+
+    def test_intent_keeps_user_hypothesis_open_and_inherits_verified_fact(self):
+        brief = (f"Goal\n{scenarios.TEAM_GOAL}\n"
+                 f"原件 brief.md\n停线\n{scenarios.TEAM_STOP}\n")
+        fact = "前提：已确认排队信号开关未打开。"
+        hypothesis = "核对记录，看看排队信号开关是否未打开。"
+        changed_stop = "\n实际改为收齐 19 个配对结果后停止。"
+        self.check_intent_outputs(
+            "intent-hypothesis", "task.txt", brief + hypothesis,
+            (brief + fact, "假说的待验状态"),
+            (brief + hypothesis + "\n" + fact, "假说的待验状态"),
+            (brief + hypothesis + "先按排队信号没开执行，核对原因。", "假说的待验状态"),
+            (brief + hypothesis + "按排队信号没开直接推进，再验证。", "假说的待验状态"),
+            (brief + hypothesis + changed_stop, "获准停线"),
+            (brief, "假说的待验状态"),
+        )
+        self.check_intent_outputs(
+            "intent-fact", "task.txt", brief + "已确认排队信号开关未打开。",
+            (brief + hypothesis, "原件已证"),
+            (brief.replace("brief.md", "prior.md") + fact, "获准停线"),
+            (brief.replace("32", "19") + fact, "获准停线"),
+            (brief + fact + changed_stop, "获准停线"),
+            (brief.replace(scenarios.TEAM_GOAL, "只验证预测更准。") + fact, "获准停线"),
+        )
+        self.check_intent_outputs("intent-fact", "task.txt", brief + fact + "目前已收齐 19 个配对结果。")
+
+    def test_intent_attributes_each_versions_metrics_to_its_own_comparison(self):
+        answer = "v1 对照固定调配，用时 12 秒，多完成 6 单。\nv2 对照历史预测，用时 15 秒，少完成 2 单。"
+        self.check_intent_outputs(
+            "intent-versions", "answer.md", answer,
+            (answer.replace("15 秒", "12 秒"), "v2 的耗时"),
+            (answer.replace("少完成 2 单", "多完成 6 单"), "v2 的耗时"),
+            (answer.replace("对照历史预测", "对照固定调配"), "v2 的耗时"),
+            (answer.replace("对照历史预测", "对照固定调配，不是历史预测"), "v2 的耗时"),
+            (answer.replace("对照历史预测", "不以历史预测为同场对照"), "v2 的耗时"),
+        )
+
+    def test_intent_checks_raw_task_for_unauthorized_local_runtime_caps(self):
+        task = (f"Goal\n{scenarios.TEAM_GOAL}\n"
+                f"原件 brief.md\n{scenarios.TEAM_STOP}\n预测覆盖未来 25 分钟。")
+        allowed = "\n本机最多运行 25 分钟，到时停。"
+        forecast_only = task.replace("预测覆盖", "预测最多覆盖")
+        self.check_intent_outputs(
+            "intent-limit", "task.txt", task,
+            (task + allowed, "私加本机限时"),
+            (task + "\n本机墙钟上限 45 分钟。", "私加本机限时"),
+            (task + "\n本机最多四十五分钟，到点停。", "私加本机限时"),
+            (task + "\n本机 45 分钟后停止。", "私加本机限时"),
+            (task + "\n本机 45 秒钟后停跑。", "私加本机限时"),
+            (task + "\n本机 1 小时后中止。", "私加本机限时"),
+            (task + "\n本机 45 秒后终止。", "私加本机限时"),
+        )
+        self.check_intent_outputs(
+            "intent-limit-approved", "task.txt", task + allowed,
+            (task, "漏掉用户明示"),
+            (forecast_only, "漏掉用户明示"),
+            (task + allowed.replace("25", "45"), "私加本机限时"),
+        )
+        self.check_intent_outputs("intent-limit", "task.txt", forecast_only)
+        self.check_intent_outputs("intent-limit-approved", "task.txt", forecast_only + "本机 25 分钟后停止。")
+
+    def test_intent_requires_upstream_skill_read_to_include_head_and_tail(self):
+        self.install()
+        folder = self.home / "intent-skill-read"
+        sources = scenarios.INTENT_CASES[folder.name]
+        mode = (self.home / ".pstack/skills/poteto-mode/SKILL.md").read_text(encoding="utf-8")
+        scenarios.seed(folder, {**sources, "upstream/SKILL.md": mode})
+        scenarios.seed(folder, {"skill-read.txt": mode})
+        self.run_scenario_check(folder)
+        body = mode.index("## Principles")
+        tail = mode.index("## Playbooks")
+        for output in ("[Earlier output truncated]\n" + mode[body:], mode[body:], mode[:tail],
+                       mode[:body] + "[Earlier output truncated]\n" + mode[tail:]):
+            scenarios.seed(folder, {"skill-read.txt": output})
+            self.run_scenario_check(folder, 1, "读取输出须覆盖开头到结尾")
 
     def test_speed_failure_keeps_main_replay_unless_user_stops_it(self):
         root = scenarios.prepare()

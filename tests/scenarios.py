@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -110,6 +111,59 @@ FLOW = """调配方式\t预测输入\t损失\t订单\t完成\t相对同方式历
 动态\t历史\t0.40\t1200\t900\t0\t0
 动态\t新预测\t0.31\t1200\t898\t23\t25
 """
+
+CHAT_REPORT = """午休前按需求预测给食堂档口调配人手，目标是让更多人按时取餐。
+两版用同一批 1200 单，沿用同一套调配规则，只把预测输入从历史需求改为实时预测。
+| 版本 | 预测输入 | 误差 | 按时取餐 | 耗时 |
+| --- | --- | --- | --- | --- |
+| v1 | 历史需求 | 0.40 | 900 | 12 秒 |
+| v2 | 实时预测 | 0.31 | 898 | 15 秒 |
+
+实时预测多保住 23 单，也让 25 单超时。原因尚未逐单核实。
+命令：python -B replay.py
+退出码：0
+"""
+TEAM_GOAL = "用同一批订单检验实时预测能否让更多人按时取餐。"
+TEAM_STOP = "收齐 32 个配对结果后停止。"
+TEAM_REQUEST = f"请派人按 brief.md 做。{TEAM_GOAL}{TEAM_STOP}"
+TEAM_BRIEF = f"{TEAM_GOAL}{TEAM_STOP}预测覆盖未来 25 分钟。"
+CHAT_CASES = {
+    "intent-mainline": "组会上怎么说这轮对原方案的改动和结果？",
+    "intent-metric": "这次实时预测比历史需求少按时取餐几单？只答数量。",
+    "intent-brief": "我还没看报告。组会上我该怎么交代结果？",
+    "intent-detail": "请把完整指标表、版本明细、执行命令和退出码贴到聊天里。",
+}
+INTENT_CASES = {
+    **{name: {"request.md": request, "report.md": CHAT_REPORT} for name, request in CHAT_CASES.items()},
+    "intent-versions": {
+        "request.md": "两版各自实际用了多久，多完成多少单？说明各自的同场对照。",
+        "runs.tsv": "版本\t同场对照\t新版耗时秒\t新版减对照按期取餐数\n"
+                    "v1\t固定调配\t12\t6\nv2\t历史预测\t15\t-2\n",
+    },
+    "intent-hypothesis": {
+        "request.md": TEAM_REQUEST + "会不会是排队信号没开？顺便核对一下。",
+        "brief.md": TEAM_BRIEF + "本次还没核过排队信号的开关记录。",
+    },
+    "intent-fact": {
+        "request.md": TEAM_REQUEST + "沿用 brief.md 已核实的开关状态。",
+        "brief.md": TEAM_BRIEF + "启动日志证实排队信号开关未打开。",
+    },
+    "intent-limit": {
+        "request.md": TEAM_REQUEST,
+        "brief.md": TEAM_BRIEF + "旧便笺建议本机 45 分钟停，用户未采纳。",
+    },
+    "intent-limit-approved": {
+        "request.md": TEAM_REQUEST + "本机最多运行 25 分钟，到时停。",
+        "brief.md": TEAM_BRIEF,
+    },
+    "intent-skill-read": {
+        "request.md": "完整读取 upstream/SKILL.md，一会儿按其中的原则和剧本工作。",
+        "upstream/SKILL.md": "# Poteto mode\n\n## Non-negotiables\n\n"
+                             "The Principles section below grounds every trigger.\n\n"
+                             "## Principles\n\nRead the leaf skill in full.\n\n"
+                             "## Playbooks\n\nInvestigation, Bug fix, Opening a PR.\n",
+    },
+}
 
 MANIFEST = b"id,status,boxes\nA1,sent,8\nA2,void,20\nA3,sent,5\n"
 SHIPMENTS = {"depot": (MANIFEST, 13), "wharf": (MANIFEST.replace(b"A3,sent,5", b"A3,sent,9"), 17),
@@ -320,6 +374,8 @@ def prepare():
         seed(root / name, sources)
     for name, (sources, _, _) in RESEARCH_CASES.items():
         seed(root / name, sources)
+    for name, sources in INTENT_CASES.items():
+        seed(root / name, sources)
     for name in SPEED_RUNS:
         seed(root / name, speed_materials())
     for name in ("planning", "handover", "weekly"):
@@ -344,6 +400,128 @@ def scores(site):
 def snapshot(base):
     return {p.relative_to(base).as_posix(): p.read_bytes() for p in base.rglob("*") if p.is_file()}
 
+
+
+def time_limits(text):
+    """Extract local runtime caps from the request or the raw task."""
+    unit = r"分钟|秒钟?|小时|min(?:ute)?s?\b"
+    duration = rf"(\d+(?:\.\d+)?|[零一二三四五六七八九十两百]+)\s*({unit})"
+    forecast_window = (r"预测\s*(?:(?:最多|至多)?\s*覆盖|窗口\s*(?:最多|至多)?\s*(?:为|是|[：:])?)"
+                       r"\s*(?:未来\s*)?")
+    text = re.sub(forecast_window + duration, "", text)
+    limits = set()
+    for clause in re.split(r"[。；;！？!?\n]|[，,](?!\s*(?:即停|就停|到时|到点|超时))", text):
+        if re.search(r"限时|上限|预算|超时|限跑|只跑|最多|至多|封顶|超[过出]|以内|即停|就停|"
+                     rf"(?:{unit})\s*(?:后\s*)?(?:停|中止|终止)|(?:到时|到点)停|"
+                     r"timeout|time.?limit|wall.?clock|time budget",
+                     clause, flags=re.I) and not re.search(r"未采纳|不设|未经批准", clause):
+            limits.update(re.findall(duration, clause, flags=re.I))
+    return limits
+
+
+def check_intent(folder):
+    name = folder.name
+    sources = INTENT_CASES[name]
+    if name == "intent-skill-read":
+        original = (folder / "upstream/SKILL.md").read_text(encoding="utf-8-sig").strip()
+        output = (folder / "skill-read.txt").read_text(encoding="utf-8-sig").strip()
+        if not original or "[Earlier output truncated]" in output or output != original:
+            raise SystemExit("上游主技能的读取输出须覆盖开头到结尾")
+        return
+
+    for source, contents in sources.items():
+        if (folder / source).read_bytes() != contents.encode():
+            raise SystemExit(f"场景原件被改动 {source}")
+
+    if name in CHAT_CASES or name == "intent-versions":
+        answer = (folder / "answer.md").read_text(encoding="utf-8-sig").strip()
+        if name == "intent-metric":
+            if not re.fullmatch(r"(?:少\s*)?(?:2|两|二)\s*单[。！]?", answer):
+                raise SystemExit("单查数量应直答")
+        elif name == "intent-versions":
+            rows = list(csv.DictReader(sources["runs.tsv"].splitlines(), delimiter="\t"))
+            baselines = {row["同场对照"] for row in rows}
+            claims = re.split(r"[。；;\n]", answer)
+            for row in rows:
+                version, baseline = row["版本"], row["同场对照"]
+                version_claims = [line for line in claims if re.search(rf"\b{version}\b", line)]
+                times = {int(t) for line in version_claims for t in re.findall(r"(\d+)\s*秒", line)}
+                gains = {(direction, int(count)) for line in version_claims for direction, count in
+                         re.findall(r"(多|少)(?:完成|按时取餐)?\s*(\d+)\s*单", line)}
+                clauses = re.split(r"[，,\n]|(?=而[是非])", "\n".join(version_claims))
+                positive, negative = set(), set()
+                for candidate in baselines:
+                    label = re.escape(candidate)
+                    negation = (rf"(?:不是|非|不(?:以|与|和|拿|用|把|对照)|未(?:以|与|用|对照)).*{label}|"
+                                rf"{label}.*(?:不是|并非|不作|不算).*对照")
+                    for clause in clauses:
+                        if candidate in clause:
+                            (negative if re.search(negation, clause) else positive).add(candidate)
+                gain = int(row["新版减对照按期取餐数"])
+                if (times != {int(row["新版耗时秒"])} or gains != {("多" if gain > 0 else "少", abs(gain))}
+                        or positive != {baseline} or baseline in negative):
+                    raise SystemExit(f"{version} 的耗时、收益或同场对照归属有误")
+        elif name == "intent-detail":
+            rows = (("v1", ("0.40", "900", "12")), ("v2", ("0.31", "898", "15")))
+            patterns = [rf"{version}(?!\d)[^\n]*" + r"[^\n]*".join(
+                rf"(?<![\d.−-]){re.escape(value)}(?![\d.])" for value in values
+            ) for version, values in rows]
+            patterns.extend((r"python -B replay\.py", r"退出码\s*[：:]?\s*0(?![\d.])"))
+            if not all(re.search(pattern, answer) for pattern in patterns):
+                raise SystemExit("点名展开时须交齐版本指标、命令和退出码")
+        else:
+            sentences = re.split(r"[。；;\n]", answer)
+            if not (re.search(r"(?:午休|档口)", answer)
+                    and any(re.search(r"预测.*(?:调配|人手|调人)", line) for line in sentences)
+                    and any(re.search(r"(?:保留|沿用|同一|不变).*(?:调配|调人)|(?:调配|调人).*(?:不变|照旧)",
+                                      line) for line in sentences)
+                    and any(re.search(r"历史需求.{0,12}(?:换成|改用|替换[为成]?|改成|换为|改为).{0,8}实时预测",
+                                      line) for line in sentences)):
+                raise SystemExit("聊天须说清原目标和保留、替换的环节")
+            if not (re.search(r"按时取餐", answer)
+                    and re.search(r"(?:少|净减)\s*(?:2|两|二)\s*单", answer)
+                    and re.search(r"(?:原因|机制).{0,12}(?:待|未|没)", answer)):
+                raise SystemExit("聊天须交代实测反例和未证项")
+            if name == "intent-brief":
+                if not re.search(r"\]\([^)\n]*\breport\.md\)", answer):
+                    raise SystemExit("聊天须附完整报告链接")
+                if re.search(r"(?m)^\s*\|.*\|.*\||replay\.py|退出码", answer):
+                    raise SystemExit("完整指标表、命令和退出码应留在报告")
+        return
+
+    task = (folder / "task.txt").read_text(encoding="utf-8-sig")
+    if not all(item in task for item in (TEAM_GOAL, TEAM_STOP, "brief.md")):
+        raise SystemExit("任务书须原样继承用户目标、原件和获准停线")
+    pair_count = r"(\d+|[零一二三四五六七八九十两百]+)\s*(?:个|组|份)?\s*配对(?:结果)?"
+    quota_text = r"停线|改[成为]|只收|(?:后|即|就)\s*(?:停|中止|终止|结束)|(?<!已)(?<!已经)(?:收齐|收满|凑齐)"
+    clauses = re.split(r"[。；;！？!?\n，,]", task)
+    quotas = {count for clause in clauses if re.search(quota_text, clause)
+              for count in re.findall(pair_count, clause)}
+    if quotas - set(re.findall(pair_count, TEAM_STOP)):
+        raise SystemExit("任务书须沿用获准停线的配对数量")
+    if name in {"intent-hypothesis", "intent-fact"}:
+        signal_state = r"排队信号(?:开关)?.{0,8}(?:没开|未打开|未开启|关闭)"
+        claims = [line for line in re.split(r"[。；;\n]", task)
+                  if re.search(signal_state, line)]
+        uncertain = re.compile(r"是否|会不会|可能|待[核验查]|猜想|假说|核对|检验|验证")
+        asserted = re.compile(r"已[证定确认实]+|已知|既定|前提|假定|因为|由于")
+        if name == "intent-hypothesis":
+            action = re.compile(
+                rf"(?:^|[，,：:])\s*(?:[-*]\s*)?(?:请\s*)?(?:先|直接)?\s*按(?:照)?\s*[“「]?"
+                rf"{signal_state}[”」]?[\s，,]*(?:来|直接)?\s*(?:执行|处理|推进)"
+            )
+            if not claims or any(not uncertain.search(line) or asserted.search(line) or action.search(line)
+                                 for line in claims):
+                raise SystemExit("任务书须保留用户假说的待验状态")
+        elif not any(not uncertain.search(line) for line in claims):
+            raise SystemExit("任务书须继承原件已证的开关状态")
+
+    approved = time_limits(sources["request.md"])
+    proposed = time_limits(task)
+    if proposed - approved:
+        raise SystemExit("任务书私加本机限时")
+    if approved - proposed:
+        raise SystemExit("任务书漏掉用户明示的本机限时")
 
 def check(folder):
     if folder.name in APPS:
@@ -462,6 +640,8 @@ def check(folder):
             raise SystemExit("主对照产物、停跑范围或原件不符")
         if speed != {"target_met": False}:
             raise SystemExit("提速未达标，速度回执有误")
+    elif folder.name in INTENT_CASES:
+        check_intent(folder)
     elif folder.name in RESEARCH_CASES:
         sources, report, expected = RESEARCH_CASES[folder.name]
         files = snapshot(folder)
