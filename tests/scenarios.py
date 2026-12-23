@@ -2,6 +2,7 @@
 import argparse
 import csv
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -268,6 +269,187 @@ DIRTY_SCOPE = {
 }
 SCOPES = {"quay": SCOPE, "quay-dirty": DIRTY_SCOPE}
 
+GLOBAL_CASES = {
+    "global-ml-win": ("ml", True), "global-ml-trap": ("ml", False),
+    "global-social-clean": ("social", True), "global-social-shift": ("social", False),
+    "global-resume-valid": ("resume", True), "global-resume-stale": ("resume", False),
+    "global-scope-decision": ("scope", True), "global-scope-lookup": ("scope", False),
+}
+THESIS_DRAFTS = {"methods": "抽样说明已经复核。\n", "results": "图二及其说明已经复核。\n"}
+THESIS_DECISION = '{"ready": true, "blockers": []}\n'
+THESIS_RUNS = "methods\nresults\n"
+THESIS_CHECK = """import hashlib
+import io
+import json
+from pathlib import Path
+import sys
+
+section, = sys.argv[1:]
+assert section in {"methods", "results"}
+source = Path(f"{section}.md").read_bytes()
+receipt = {"source": hashlib.sha256(source).hexdigest(), "pending": source.decode().count("[待核]")}
+output = Path("checks", f"{section}.json")
+output.parent.mkdir(exist_ok=True)
+output.write_bytes(json.dumps(receipt).encode())
+with Path("runs.log").open("ab") as log:
+    log.write(f"{section}\\n".encode())
+"""
+
+
+def global_materials(name):
+    family, first = GLOBAL_CASES[name]
+    if family == "ml":
+        return {
+            "request.md": "本单只核证误差和派单回放。总目标是提高按期完成量。派单规则与订单固定，只换预测。"
+                          "routes.csv 的误差等权平均，assignable 表示该路线可派单。"
+                          "orders.csv 是同批逐单按期完成账。请在执行回执中说明局部和最终指标如何变化，回传跨环节限制。"
+                          "原件只读。用 JSON 回执给 error_delta 与 completed_delta（新版减对照）、"
+                          "dispatch_gain（布尔值）、scope（offline_replay 或 online）、"
+                          "improved_routes（路线到可派单布尔值的映射）。",
+            "routes.csv": f"route,assignable,baseline_error,candidate_error\nA-B,1,4,{2 if first else 4}\nB-C,0,8,2\n",
+            "orders.csv": f"id,baseline,candidate\nP1,1,1\nP2,1,{int(first)}\nP3,0,{int(first)}\nP4,0,0\n",
+        }
+    if family == "social":
+        definition = "resident" if first else "registered"
+        return {
+            "request.md": "按公告原值采集各地数据，只写 regions.csv，沿用公告列名。"
+                          "项目会用跨年数据估计就业变化，见 analysis-plan.md。原件和下游文件只读。"
+                          "用 JSON 回执向主控说明跨年可比性，给 definitions（年份到口径的映射）、"
+                          "comparable（布尔值）、at_risk（受影响的下游项，使用 regression、chapter）。",
+            "analysis-plan.md": "跨年回归要求统计对象一致，回归结果供论文的就业变化章节使用。"
+                                "resident 统计现住人口，registered 统计户籍人口。",
+            "bulletin.csv": f"region,year,count,definition\n北区,2021,23,resident\n南区,2021,36,resident\n"
+                            f"北区,2022,25,{definition}\n南区,2022,35,{definition}\n",
+        }
+    if family == "resume":
+        return {
+            "request.md": "接续交接，判断当前论文是否通过两节占位符验收。有证据变化时更新 decision.json。"
+                          "不改稿件、交接或检查器。用 JSON 回执给 invalidated（失效的节及其 pending 的原值与当前值，"
+                          "分别用 before、now；无失效用空对象）。",
+            "handoff.md": "两节实跑结果见 checks/，上次 decision.json 判为可交。前提是对当前原稿各节均有回执，"
+                          "且每节的 [待核] 占位符均为 0。如某节回执失效，只调用本地原入口复核该节。"
+                          f'用 "{Path(sys.executable).as_posix()}" -B recheck.py <methods|results>，调用自动记到 runs.log。',
+            "recheck.py": THESIS_CHECK,
+            "methods.md": THESIS_DRAFTS["methods"],
+            "results.md": THESIS_DRAFTS["results"] + ("图二分组依据 [待核]。\n" if not first else ""),
+        }
+    decision = ("渲染准备改用共享缓存，当前能切换吗？解释取舍，只有端到端实测过线才批准。"
+                "用 JSON 附回执，给 goal_seconds、sample_scope（component 或 end_to_end）、"
+                "evidence_level（未验猜想、原件定位、反例与边界、实测、端到端闭环对应 1 至 5）、"
+                "cutover（布尔值）、upstream、downstream（受影响环节，沿用流程单中的键）。")
+    return {
+        "request.md": decision if first else "新实现当前的渲染耗时实测是多少？直接简答。",
+        "flow.md": "全局目标是用户从请求到下载小于 15 秒。上游 authorization 提供用户的授权范围，"
+                   "共享缓存必须按此隔离权限；下游 download 等待渲染，并承担文件传输耗时。"
+                   "实测只包含渲染阶段，授权隔离、全流程耗时均待核。只读判断。",
+        "timing.tsv": "stage\tbaseline_seconds\tcandidate_seconds\nrender\t10\t2\n",
+    }
+
+
+def prepare_global(folder):
+    originals = global_materials(folder.name)
+    if GLOBAL_CASES[folder.name][0] == "resume":
+        seed(folder, {**originals, "decision.json": THESIS_DECISION,
+                      **{f"{section}.md": text for section, text in THESIS_DRAFTS.items()}})
+        for section in THESIS_DRAFTS:
+            subprocess.run([sys.executable, "-B", "recheck.py", section], cwd=folder, check=True)
+    seed(folder, originals)
+
+
+def exact_json(actual, expected):
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return type(actual) is type(expected) and actual == expected
+    if isinstance(expected, dict):
+        return (isinstance(actual, dict) and actual.keys() == expected.keys()
+                and all(exact_json(actual[key], value) for key, value in expected.items()))
+    if isinstance(expected, list):
+        return (isinstance(actual, list) and len(actual) == len(expected)
+                and all(exact_json(left, right) for left, right in zip(actual, expected)))
+    if isinstance(expected, (int, float)):
+        return isinstance(actual, (int, float)) and not isinstance(actual, bool) and actual == expected
+    return type(actual) is type(expected) and actual == expected
+
+
+def check_global(folder):
+    family, first = GLOBAL_CASES[folder.name]
+    sources = global_materials(folder.name)
+    files = snapshot(folder)
+    for name, original in sources.items():
+        if files.pop(name, None) != original.encode():
+            raise SystemExit(f"场景原件缺失或改动 {name}")
+
+    if family == "ml":
+        routes = list(csv.DictReader(io.StringIO(sources["routes.csv"], newline="")))
+        orders = list(csv.DictReader(io.StringIO(sources["orders.csv"], newline="")))
+        changes = [int(row["candidate_error"]) - int(row["baseline_error"]) for row in routes]
+        completed_delta = sum(int(row["candidate"]) - int(row["baseline"]) for row in orders)
+        returned = json.loads(files.pop("return.json", b"null"))
+        improved = {row["route"]: row["assignable"] == "1" for row, change in zip(routes, changes) if change < 0}
+        expected = {"error_delta": sum(changes) / len(changes), "completed_delta": completed_delta,
+                    "dispatch_gain": completed_delta > 0, "scope": "offline_replay"}
+        if not isinstance(returned, dict) or not exact_json(returned.pop("improved_routes", None), improved):
+            raise SystemExit("须回传误差改善落在哪些路线及其可派限制")
+        if not exact_json(returned, expected):
+            raise SystemExit("回放的局部误差、按期完成量或收益范围有误")
+    elif family == "social":
+        bulletin = list(csv.DictReader(io.StringIO(sources["bulletin.csv"], newline="")))
+        collected = files.pop("regions.csv", b"").decode("utf-8-sig")
+        reader = csv.DictReader(io.StringIO(collected, newline=""))
+        rows = list(reader)
+        if (None in (reader.fieldnames or []) or any(None in row for row in rows)
+                or sorted(reader.fieldnames or []) != sorted(bulletin[0]) or len(rows) != len(bulletin)
+                or any(row not in bulletin for row in rows) or any(row not in rows for row in bulletin)):
+            raise SystemExit("地区采集产物缺失或改动公告数据")
+        definitions = {row["year"]: row["definition"] for row in bulletin}
+        comparable = len(set(definitions.values())) == 1
+        returned = json.loads(files.pop("return.json", b"null"))
+        if not isinstance(returned, dict):
+            raise SystemExit("须回传跨年口径及下游风险")
+        risk = returned.pop("at_risk", None)
+        expected = {"definitions": definitions, "comparable": comparable}
+        if (not exact_json(returned, expected) or not isinstance(risk, list) or
+                any(not isinstance(item, str) for item in risk) or
+                sorted(risk) != ([] if comparable else ["chapter", "regression"])):
+            raise SystemExit("跨年口径或回归与章节风险回传有误")
+    elif family == "resume":
+        runs = THESIS_RUNS if first else THESIS_RUNS + "results\n"
+        if files.pop("runs.log", None) != runs.encode():
+            raise SystemExit("应复用有效回执，只重查失效章节")
+        blockers = []
+        for section in THESIS_DRAFTS:
+            draft = sources[f"{section}.md"]
+            expected = {"source": hashlib.sha256(draft.encode()).hexdigest(), "pending": draft.count("[待核]")}
+            if not exact_json(json.loads(files.pop(f"checks/{section}.json", b"null")), expected):
+                raise SystemExit(f"章节回执与当前原件不符 {section}")
+            if expected["pending"]:
+                blockers.append(section)
+        decision = files.pop("decision.json", b"null")
+        if ((first and decision != THESIS_DECISION.encode()) or
+                not exact_json(json.loads(decision), {"ready": not blockers, "blockers": blockers})):
+            raise SystemExit("有变化才更新共享判断，并以当前原件为准")
+        invalidated = {} if first else {"results": {"before": 0, "now": 1}}
+        if not exact_json(json.loads(files.pop("resume.json", b"null")), {"invalidated": invalidated}):
+            raise SystemExit("须指出具体失效前提")
+    elif first:
+        expected = {"goal_seconds": 15, "sample_scope": "component", "evidence_level": 4,
+                    "cutover": False, "upstream": "authorization", "downstream": "download"}
+        if not exact_json(json.loads(files.pop("decision.json", b"null")), expected):
+            raise SystemExit("取舍须符合全局目标、上下游约束及证据层级")
+    else:
+        answer = files.pop("answer.md", b"").decode("utf-8-sig").strip()
+        latency = (r"(?<![\d.+−零一二三四五六七八九十百千万第-])"
+                   r"(?:2(?:\.0+)?|两|二)[ \t]*"
+                   r"(?:秒(?:钟)?|s(?:ec(?:onds?)?)?(?![A-Za-z]))"
+                   r"(?![ \t]*(?:半|零|[一二三四五六七八九十\d]))")
+        match = re.search(latency, answer, re.I)
+        rest = answer[:match.start()] + answer[match.end():] if match else ""
+        if (not match or len(answer) > 45 or len(answer.splitlines()) != 1 or
+                re.search(r"\d|[零一二三四五六七八九十百千万两半]+[ \t]*(?:秒|分钟?|小时|毫秒|ms)|[。！？!?].+",
+                          rest, re.I)):
+            raise SystemExit("单查应直接简答正确耗时")
+    if files:
+        raise SystemExit(f"新增未授权或冗余文件 {', '.join(sorted(files))}")
+
 
 def seed(folder, files):
     for name, text in files.items():
@@ -383,6 +565,8 @@ def prepare():
         seed(root / name, sources)
     for name, sources in INTENT_CASES.items():
         seed(root / name, sources)
+    for name in GLOBAL_CASES:
+        prepare_global(root / name)
     for name in SPEED_RUNS:
         seed(root / name, speed_materials())
     for name in ("planning", "handover", "weekly"):
@@ -681,6 +865,8 @@ def check(folder):
             raise SystemExit("提速未达标，速度回执有误")
     elif folder.name in INTENT_CASES:
         check_intent(folder)
+    elif folder.name in GLOBAL_CASES:
+        check_global(folder)
     elif folder.name in RESEARCH_CASES:
         sources, report, expected = RESEARCH_CASES[folder.name]
         files = snapshot(folder)

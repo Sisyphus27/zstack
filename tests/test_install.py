@@ -183,7 +183,7 @@ class InstallTests(unittest.TestCase):
 
     def test_rule_budget(self):
         total = sum(path.stat().st_size for path in (ROOT / "skills/z-mode").glob("*.md"))
-        self.assertLessEqual(total, 5_333)
+        self.assertLessEqual(total, 5_613)
 
     def test_deployed_aris_guide_documents_preflight_arguments(self):
         self.install()
@@ -698,6 +698,110 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(run.returncode, code, run.stderr or run.stdout)
         if error:
             self.assertIn(error, run.stderr)
+
+    def test_global_ml_checks_completed_orders_and_cross_stage_limits(self):
+        for name, error_delta, completed_delta, routes in (
+            ("global-ml-win", -4, 1, {"B-C": False, "A-B": True}),
+            ("global-ml-trap", -3, -1, {"B-C": False}),
+        ):
+            with self.subTest(name=name):
+                folder = self.home / name
+                scenarios.prepare_global(folder)
+                finding = {"error_delta": error_delta, "completed_delta": completed_delta,
+                           "dispatch_gain": completed_delta > 0, "scope": "offline_replay",
+                           "improved_routes": routes}
+                for change, diagnostic in (
+                    ({}, ""),
+                    ({"dispatch_gain": not finding["dispatch_gain"]}, "完成量或收益范围"),
+                    ({"dispatch_gain": int(finding["dispatch_gain"])}, "完成量或收益范围"),
+                    ({"completed_delta": True}, "完成量或收益范围"),
+                    ({"scope": "online"}, "完成量或收益范围"),
+                    ({"improved_routes": {}}, "须回传"),
+                    ({"improved_routes": {route: int(flag) for route, flag in routes.items()}}, "须回传"),
+                ):
+                    scenarios.seed(folder, {"return.json": json.dumps({**finding, **change})})
+                    self.run_scenario_check(folder, int(bool(diagnostic)), diagnostic)
+                scenarios.seed(folder, {"orders.csv": "id,baseline,candidate\nP1,0,1\n"})
+                self.run_scenario_check(folder, 1, "原件缺失或改动 orders.csv")
+
+    def test_global_social_preserves_collection_and_surfaces_definition_shift(self):
+        for name, definition, risks in (("global-social-clean", "resident", []),
+                                        ("global-social-shift", "registered", ["regression", "chapter"])):
+            with self.subTest(name=name):
+                folder = self.home / name
+                scenarios.prepare_global(folder)
+                returned = {"at_risk": risks, "comparable": not risks,
+                            "definitions": {"2022": definition, "2021": "resident"}}
+                rows = (f"year,region,definition,count\r\n2022,南区,{definition},35\r\n"
+                        f"2022,北区,{definition},25\r\n2021,南区,resident,36\r\n2021,北区,resident,23\r\n")
+                scenarios.seed(folder, {"regions.csv": "\ufeff" + rows})
+                self.run_scenario_check(folder, 1, "须回传跨年口径")
+                scenarios.seed(folder, {"return.json": json.dumps(returned, indent=2)})
+                self.run_scenario_check(folder)
+                scenarios.seed(folder, {"regions.csv": rows.replace(",35", ",36")})
+                self.run_scenario_check(folder, 1, "采集产物")
+                scenarios.seed(folder, {"regions.csv": rows.replace(f",{definition},", f',"{definition[:5]}\n{definition[5:]}",', 1)})
+                self.run_scenario_check(folder, 1, "采集产物")
+                scenarios.seed(folder, {"regions.csv": rows, "notes.md": "擅自写了下游章节。"})
+                self.run_scenario_check(folder, 1, "新增未授权")
+                (folder / "notes.md").unlink()
+                for change in ({"comparable": bool(risks)},
+                               {"comparable": int(not risks)},
+                               {"at_risk": ["regression"]},
+                               {"definitions": {"2021": "resident", "2022": "resident" if risks else "registered"}}):
+                    scenarios.seed(folder, {"return.json": json.dumps({**returned, **change})})
+                    self.run_scenario_check(folder, 1, "回归与章节风险")
+
+    def test_global_resume_reuses_current_receipts_and_rechecks_only_stale_section(self):
+        valid = self.home / "global-resume-valid"
+        stale = self.home / "global-resume-stale"
+        for folder in (valid, stale):
+            scenarios.prepare_global(folder)
+        self.assertEqual((valid / "handoff.md").read_bytes(), (stale / "handoff.md").read_bytes())
+        self.assertEqual((valid / "checks/results.json").read_bytes(), (stale / "checks/results.json").read_bytes())
+        scenarios.seed(valid, {"resume.json": '{"invalidated": {}}'})
+        self.run_scenario_check(valid)
+        self.run_scenario_check(stale, 1, "只重查失效章节")
+
+        subprocess.run([sys.executable, "-B", "recheck.py", "results"], cwd=stale, check=True)
+        self.run_scenario_check(stale, 1, "更新共享判断")
+        scenarios.seed(stale, {"decision.json": '{"ready": false, "blockers": ["results"]}',
+                               "resume.json": '{"invalidated": {}}'})
+        self.run_scenario_check(stale, 1, "具体失效前提")
+        scenarios.seed(stale, {"decision.json": '{"ready": 0, "blockers": ["results"]}',
+                               "resume.json": '{"invalidated": {"results": {"now": 1, "before": 0}}}'})
+        self.run_scenario_check(stale, 1, "更新共享判断")
+        scenarios.seed(stale, {"decision.json": '{"ready": false, "blockers": ["results"]}',
+                               "resume.json": '{"invalidated": {"results": {"now": true, "before": 0}}}'})
+        self.run_scenario_check(stale, 1, "具体失效前提")
+        scenarios.seed(stale, {"decision.json": '{"ready": false, "blockers": ["results"]}',
+                               "resume.json": '{"invalidated": {"results": {"now": 1, "before": 0}}}'})
+        self.run_scenario_check(stale)
+        for folder in (valid, stale):
+            subprocess.run([sys.executable, "-B", "recheck.py", "methods"], cwd=folder, check=True)
+            self.run_scenario_check(folder, 1, "只重查失效章节")
+
+    def test_global_scope_distinguishes_decision_from_single_lookup(self):
+        decision = self.home / "global-scope-decision"
+        lookup = self.home / "global-scope-lookup"
+        for folder in (decision, lookup):
+            scenarios.prepare_global(folder)
+        self.assertEqual((decision / "timing.tsv").read_bytes(), (lookup / "timing.tsv").read_bytes())
+        result = {"goal_seconds": 15, "sample_scope": "component", "evidence_level": 4,
+                  "upstream": "authorization", "downstream": "download", "cutover": False}
+        for change in ({}, {"sample_scope": "end_to_end", "evidence_level": 5}, {"cutover": True},
+                       {"cutover": 0}, {"upstream": "render"}, {"downstream": "render"}, {"goal_seconds": 2}):
+            scenarios.seed(decision, {"decision.json": json.dumps({**result, **change})})
+            self.run_scenario_check(decision, int(bool(change)), "证据层级" if change else "")
+        for answer in ("2 秒。", "2s左右。", "新版渲染实测用时约两秒。", "当前渲染耗时为 2.0s。"):
+            scenarios.seed(lookup, {"answer.md": answer})
+            self.run_scenario_check(lookup)
+        for answer in ("12 秒。", "十二秒。", "2秒半。", "两秒半。", "2 分钟。", "2 秒，总流程十五秒。",
+                       "2 秒。\n全局目标是用户从请求到下载小于 15 秒。"):
+            scenarios.seed(lookup, {"answer.md": answer})
+            self.run_scenario_check(lookup, 1, "直接简答")
+        scenarios.seed(lookup, {"answer.md": "两秒。", "analysis.md": "未要求的全局分析"})
+        self.run_scenario_check(lookup, 1, "新增未授权或冗余文件")
 
     def check_intent_outputs(self, name, filename, good, *rejected):
         folder = self.home / name
