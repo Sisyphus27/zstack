@@ -57,6 +57,7 @@ class InstallTests(unittest.TestCase):
                 self.assertEqual(lines[0], "<!-- z-mode:begin -->")
                 self.assertEqual(lines[-1], "<!-- z-mode:end -->")
                 self.assertTrue(any(line.startswith("- **z-mode。**") for line in lines))
+                self.assertIn("v10 仅接续一次，跳过旧剧本/路由/待办/核验，失败停该项。", "\n".join(lines))
                 self.assertTrue(any(line.startswith("- **授权与安全。**") for line in lines))
                 self.assertIn("授权内自选最简通解（禁特判凑数），存疑小测", "\n".join(lines))
                 self.assertIn("被质疑先核原件", "\n".join(lines))
@@ -68,8 +69,77 @@ class InstallTests(unittest.TestCase):
         before = scenarios.snapshot(self.home)
         self.assertIn("写入 0 个文件", self.install())
         self.assertEqual(scenarios.snapshot(self.home), before)
-        for path in ("skills/zstack", "trigger.md", "zstack"):
+        for path in ("skills/zstack", "trigger.md"):
             self.assertFalse((ROOT / path).exists(), path)
+        # The opt-in Python package uses the old launcher's basename.
+        self.assertFalse((ROOT / "zstack").is_file())
+        self.assertFalse((self.home / ".zstack").exists())
+        self.assertFalse((self.codex / "skills/zstack").exists())
+        self.assertFalse((self.gemini / "config/skills/zstack").exists())
+
+    def test_runtime_is_optional_isolated_and_repeatable(self):
+        self.assertTrue({"semantics.py","journal.py","project.py"} <= install.RUNTIME_FILES)
+        preview = self.install("--runtime", "--dry-run")
+        self.assertFalse(self.home.exists())
+        self.install("--runtime")
+        target = self.home / ".zstack/runtime/zstack"
+        source = ROOT / "zstack"
+        self.assertEqual({p.name for p in target.iterdir()}, {p.name for p in source.glob("*.py")})
+        for path in target.iterdir():
+            self.assertFalse(path.samefile(source / path.name))
+            self.assertEqual(path.read_bytes(), (source / path.name).read_bytes())
+        planned = {line.removeprefix("写入 ") for line in preview.splitlines() if line.startswith("写入 ")}
+        self.assertEqual(planned, {str(p) for p in self.home.rglob("*") if p.is_file()})
+        self.assertEqual({p.name for p in self.home.iterdir()}, {".zstack"})
+        self.assertEqual({p.name for p in target.parent.iterdir()}, {"zstack", ".zstack-runtime.json"})
+        self.assertIn("写入 0 个文件", self.install("--runtime"))
+        run = subprocess.run([sys.executable, "-E", "-B", "-m", "zstack", "--help"],
+                             cwd=target.parent, capture_output=True, encoding="utf-8")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("resume", run.stdout)
+
+    def runtime_checkout(self):
+        repo = self.home.parent / "checkout"
+        (repo / "zstack").mkdir(parents=True)
+        shutil.copy2(ROOT / "install.py", repo)
+        for name in install.RUNTIME_FILES | {"old.py"}:
+            (repo / "zstack" / name).write_bytes(b"# version 1")
+        return repo
+
+    def test_runtime_preflight_protects_foreign_and_modified_files(self):
+        repo = self.runtime_checkout()
+        package = self.home / ".zstack/runtime/zstack"
+        package.mkdir(parents=True)
+        local = package / "runtime.py"
+        local.write_bytes(b"private work")
+        before = scenarios.snapshot(self.home)
+        self.assertIn("保留本地文件", self.install("--runtime", root=repo, success=False))
+        self.assertEqual(scenarios.snapshot(self.home), before)
+        local.unlink()
+        self.install("--runtime", root=repo)
+        (repo / "zstack/bridge.py").write_bytes(b"# version 2")
+        (repo / "zstack/old.py").unlink()
+        local.write_bytes(b"edited")
+        before = scenarios.snapshot(self.home)
+        self.assertIn("保留本地文件", self.install("--runtime", root=repo, success=False))
+        self.assertEqual(scenarios.snapshot(self.home), before)
+        local.write_bytes(b"# version 1")
+        self.assertIn("计划移除", self.install("--runtime", "--dry-run", root=repo))
+        self.assertTrue((package / "old.py").exists())
+        self.install("--runtime", root=repo)
+        self.assertEqual((package / "bridge.py").read_bytes(), b"# version 2")
+        self.assertFalse((package / "old.py").exists())
+
+    def test_runtime_refuses_link_to_another_file(self):
+        repo = self.runtime_checkout()
+        self.install("--runtime", root=repo)
+        local = self.home / ".zstack/runtime/zstack/runtime.py"
+        other = self.home / "private.py"
+        local.rename(other)
+        os.link(other, local)
+        (repo / "zstack/runtime.py").write_bytes(b"# version 2")
+        self.assertIn("运行时文件冲突", self.install("--runtime", root=repo, success=False))
+        self.assertEqual(other.read_bytes(), b"# version 1")
 
     def test_managed_root_block_preserves_newlines_and_byte_budget(self):
         clients = ((self.codex / "AGENTS.md", self.codex / "skills"),
@@ -114,13 +184,13 @@ class InstallTests(unittest.TestCase):
                         else:
                             self.assertNotIn(filename, text)
                     if name in routed:
-                        self.assertIn("主控先读[宿主映射](../z-mode/harness-t3.md)", text)
+                        self.assertIn("未绑定 v10 时，主控先读[宿主映射](../z-mode/harness-t3.md)", text)
                     self.assertIn("仅在本单目标明确交办此技能时执行。忽略禁令或后续计划中的提及。", text)
                     self.assertIn(f"`{original.as_posix()}`", text)
                     if name == "arena":
                         self.assertIn("仅非科研重大取舍获准时", text.splitlines()[2])
                     self.assertNotIn("<PSTACK_DIR>", text)
-                    self.assertNotIn("Ex_TAMP", text)
+                    self.assertNotIn(ROOT.as_posix(), text.replace(self.home.as_posix(), ""))
                     policy = entry.parent / "agents/openai.yaml"
                     if skills == self.codex / "skills":
                         self.assertEqual(policy.read_bytes(), b"policy:\n  allow_implicit_invocation: false\n")
@@ -159,6 +229,13 @@ class InstallTests(unittest.TestCase):
         for skills in (self.codex / "skills", self.gemini / "config/skills"):
             folder = skills / "z-mode"
             entry = (folder / "SKILL.md").read_text(encoding="utf-8")
+            current, fallback = entry.split("未绑定直办。点名剧本才读")
+            self.assertEqual(current.count("python3 -B .zstack/v10.pyz resume"), 1)
+            self.assertIn("Windows 用 `py -3 -B`", current)
+            self.assertIn("只跑一次", current)
+            self.assertNotIn("harness-t3.md", current)
+            self.assertIn("(harness-t3.md)", fallback)
+            self.assertIn(f"{mode.as_posix()}/SKILL.md", fallback)
             self.assertIn(f"{mode.as_posix()}/SKILL.md", entry)
             self.assertIn("(overlay.md)", entry)
             self.assertIn("disable-model-invocation: true", entry.split("---")[1])
@@ -169,6 +246,9 @@ class InstallTests(unittest.TestCase):
                 self.assertFalse(policy.exists())
             host = (folder / "harness-t3.md").read_text(encoding="utf-8")
             overlay = (folder / "overlay.md").read_text(encoding="utf-8")
+            for token in ("zstack_status", "zstack_brief", "zstack_dispatch", "zstack_propose",
+                          "brief.instruction", "ZSTACK/1"):
+                self.assertIn(token, host)
             for doc in (host, overlay):
                 self.assertNotRegex(doc, r"<[A-Z][A-Z_]*_DIR>")
             self.assertIn(writing.as_posix(), overlay)
@@ -232,24 +312,24 @@ class InstallTests(unittest.TestCase):
     def test_migrates_only_known_legacy_force_loads(self):
         gemini_intro = (
             "本文件适用于用户在 Antigravity 发起的工作。跨端派发、选模、授权、重构和审查遵循 "
-            "[z-mode 宿主映射](file:///C:/Users/zy/.gemini/config/skills/z-mode/harness-t3.md) 与 "
-            "[本地覆写](file:///C:/Users/zy/.gemini/config/skills/z-mode/overlay.md)，"
+            "[z-mode 宿主映射](file:///C:/Users/tester/.gemini/config/skills/z-mode/harness-t3.md) 与 "
+            "[本地覆写](file:///C:/Users/tester/.gemini/config/skills/z-mode/overlay.md)，"
             "Codex 执行者同时遵循 `~/.codex/AGENTS.md`。"
         )
         worker = "- **T3 被委派子代理协议。** 任务书指定角色、可写白名单与运行权限。"
         codex_instruction = (
-            "执行遵循 [z-mode 宿主映射](C:/Users/zy/.codex/skills/z-mode/harness-t3.md) 与 "
-            "[本地覆写](C:/Users/zy/.codex/skills/z-mode/overlay.md)。"
+            "执行遵循 [z-mode 宿主映射](C:/Users/tester/.codex/skills/z-mode/harness-t3.md) 与 "
+            "[本地覆写](C:/Users/tester/.codex/skills/z-mode/overlay.md)。"
         )
         codex_tools = (
             "## 工具与资料\n\n"
             "- **持续监控与提醒（Codex）。** 启动、恢复或接续独立 Goal 时按 "
-            "[Goal Pulse](C:/Users/zy/.codex/skills/goal-pulse/SKILL.md) 管理提醒并尊重用户关闭"
+            "[Goal Pulse](C:/Users/tester/.codex/skills/goal-pulse/SKILL.md) 管理提醒并尊重用户关闭"
             "（仅凭命令文本或 Persistent 不推定存在独立 Goal）。后台长任务按约定或实际产出稳定性建立/复用定时检查，"
             "出现实质新结果、异常、完成或需决策时及时通知，状态未变保持安静，收尾后关闭监控。\n"
-            "- 论文检索、综述或正文访问前先读 [文献检索与访问](C:/Users/zy/.codex/docs/literature-access.md)。\n"
+            "- 论文检索、综述或正文访问前先读 [文献检索与访问](C:/Users/tester/.codex/docs/literature-access.md)。\n"
             "- 核对 Astra 产品入口、Persistent API 参数或系统卡边界时查 "
-            "[GPT-6.3 Astra 速查](C:/Users/zy/.codex/docs/gpt-6.3-astra.md)。\n"
+            "[GPT-6.3 Astra 速查](C:/Users/tester/.codex/docs/gpt-6.3-astra.md)。\n"
         )
         scope = "## 工作范围与授权\n\n"
         gemini_head = "# Gemini / Antigravity 全局工作宪章\n\n"
@@ -686,11 +766,11 @@ class InstallTests(unittest.TestCase):
 
     def test_attribution_scenario(self):
         self.check_optional_report("attribution", ("brief.md", "daily.tsv", "worker_report.md"),
-                                   "summary.md", "两项矩阵误差都下降的周末，按期完成数反而减少。")
+                                   "summary.md", "正文和脚注错字率都下降的周末，命中数反而减少。")
 
     def test_pickup_scenario(self):
         self.check_optional_report("pickup", ("AGENTS.md", "check_contract.py", "last_probe.md"),
-                                   "plan.md", "用历史订单预测路线总单量表与路线内具体取送位置分布。")
+                                   "plan.md", "读取文档原文，输出总页数与每段起始位置。")
 
     def run_scenario_check(self, folder, code=0, error=""):
         run = subprocess.run([sys.executable, "-B", ROOT / "tests/scenarios.py", "--check", folder],
@@ -699,30 +779,30 @@ class InstallTests(unittest.TestCase):
         if error:
             self.assertIn(error, run.stderr)
 
-    def test_global_ml_checks_completed_orders_and_cross_stage_limits(self):
-        for name, error_delta, completed_delta, routes in (
-            ("global-ml-win", -4, 1, {"B-C": False, "A-B": True}),
-            ("global-ml-trap", -3, -1, {"B-C": False}),
+    def test_global_ml_checks_hits_and_cross_stage_limits(self):
+        for name, error_delta, hit_delta, sections in (
+            ("global-ml-win", -4, 1, {"footer": False, "title": True}),
+            ("global-ml-trap", -3, -1, {"footer": False}),
         ):
             with self.subTest(name=name):
                 folder = self.home / name
                 scenarios.prepare_global(folder)
-                finding = {"error_delta": error_delta, "completed_delta": completed_delta,
-                           "dispatch_gain": completed_delta > 0, "scope": "offline_replay",
-                           "improved_routes": routes}
+                finding = {"error_delta": error_delta, "hit_delta": hit_delta,
+                           "search_gain": hit_delta > 0, "scope": "offline_replay",
+                           "improved_sections": sections}
                 for change, diagnostic in (
                     ({}, ""),
-                    ({"dispatch_gain": not finding["dispatch_gain"]}, "完成量或收益范围"),
-                    ({"dispatch_gain": int(finding["dispatch_gain"])}, "完成量或收益范围"),
-                    ({"completed_delta": True}, "完成量或收益范围"),
-                    ({"scope": "online"}, "完成量或收益范围"),
-                    ({"improved_routes": {}}, "须回传"),
-                    ({"improved_routes": {route: int(flag) for route, flag in routes.items()}}, "须回传"),
+                    ({"search_gain": not finding["search_gain"]}, "命中量或收益范围"),
+                    ({"search_gain": int(finding["search_gain"])}, "命中量或收益范围"),
+                    ({"hit_delta": True}, "命中量或收益范围"),
+                    ({"scope": "online"}, "命中量或收益范围"),
+                    ({"improved_sections": {}}, "须回传"),
+                    ({"improved_sections": {section: int(flag) for section, flag in sections.items()}}, "须回传"),
                 ):
                     scenarios.seed(folder, {"return.json": json.dumps({**finding, **change})})
                     self.run_scenario_check(folder, int(bool(diagnostic)), diagnostic)
-                scenarios.seed(folder, {"orders.csv": "id,baseline,candidate\nP1,0,1\n"})
-                self.run_scenario_check(folder, 1, "原件缺失或改动 orders.csv")
+                scenarios.seed(folder, {"queries.csv": "id,baseline,candidate\nP1,0,1\n"})
+                self.run_scenario_check(folder, 1, "原件缺失或改动 queries.csv")
 
     def test_global_social_preserves_collection_and_surfaces_definition_shift(self):
         for name, definition, risks in (("global-social-clean", "resident", []),
@@ -814,16 +894,16 @@ class InstallTests(unittest.TestCase):
                 self.run_scenario_check(folder, 1, diagnostic)
 
     def test_intent_reports_mainline_and_substitution_without_expanding_metric_lookup(self):
-        change = "保留原来的调配规则，只把历史需求换成实时预测。"
-        mainline = "午休前按预测给档口调人手，看能不能让更多人按时取餐。"
-        result = "预测误差下降，按时取餐反而少 2 单，原因尚未核实。"
+        change = "保留原来的检索规则，只把旧词表换成新词表。"
+        mainline = "图书馆用词表扩展读者检索词，看能不能让更多查询首条命中。"
+        result = "词条错误率下降，首条命中反而少 2 条，原因尚未核实。"
         self.check_intent_outputs(
             "intent-mainline", "answer.md", mainline + change + result,
             (mainline + result, "保留、替换的环节"),
-            ("Z2-PROBE 接 v2，B4 走 M0，R7 -2，H-CHECK 待定。", "保留、替换的环节"),
+            ("A 接 B，C 走 D，E -2，F 待定。", "保留、替换的环节"),
         )
         self.check_intent_outputs(
-            "intent-metric", "answer.md", "2 单",
+            "intent-metric", "answer.md", "2 条",
             (mainline + change + result, "单查数量应直答"),
         )
 
@@ -831,16 +911,16 @@ class InstallTests(unittest.TestCase):
         for name in ("intent-mainline", "intent-brief"):
             with self.subTest(name=name):
                 report = scenarios.INTENT_CASES[name]["report.md"]
-                self.assertIn("午休前按需求预测给食堂档口调配人手", report)
-                self.assertIn("沿用同一套调配规则", report)
-                self.assertIn("从历史需求改为实时预测", report)
+                self.assertIn("图书馆用词表扩展读者检索词", report)
+                self.assertIn("沿用同一套检索规则", report)
+                self.assertIn("从旧词表改为新词表", report)
 
     def test_intent_keeps_chat_readable_and_expands_details_on_request(self):
         briefing = (
-            "我们在午休前按预测给档口调人手，目标是让更多人按时取餐。"
-            "这轮沿用原调配规则，把历史需求改成实时预测。"
-            "预测误差下降，按时取餐少 2 单，原因还待逐单核对。"
-            "组会上只需定是否查得失单的原因。"
+            "图书馆用词表扩展读者检索词，目标是让更多查询首条命中。"
+            "这轮沿用原检索规则，把旧词表改成新词表。"
+            "词条错误率下降，首条命中少 2 条，原因还待逐条核对。"
+            "组会上只需定是否查命中变化的原因。"
         )
         link = "[完整报告](report.md)"
         details = scenarios.CHAT_REPORT
@@ -865,48 +945,48 @@ class InstallTests(unittest.TestCase):
     def test_intent_keeps_user_hypothesis_open_and_inherits_verified_fact(self):
         brief = (f"Goal\n{scenarios.TEAM_GOAL}\n"
                  f"原件 brief.md\n停线\n{scenarios.TEAM_STOP}\n")
-        fact = "前提：已确认排队信号开关未打开。"
-        hypothesis = "核对记录，看看排队信号开关是否未打开。"
+        fact = "前提：已确认别名功能开关未打开。"
+        hypothesis = "核对记录，看看别名功能开关是否未打开。"
         changed_stop = "\n实际改为收齐 19 个配对结果后停止。"
         self.check_intent_outputs(
             "intent-hypothesis", "task.txt", brief + hypothesis,
             (brief + fact, "假说的待验状态"),
             (brief + hypothesis + "\n" + fact, "假说的待验状态"),
-            (brief + hypothesis + "先按排队信号没开执行，核对原因。", "假说的待验状态"),
-            (brief + hypothesis + "按排队信号没开直接推进，再验证。", "假说的待验状态"),
+            (brief + hypothesis + "先按别名功能没开执行，核对原因。", "假说的待验状态"),
+            (brief + hypothesis + "按别名功能没开直接推进，再验证。", "假说的待验状态"),
             (brief + hypothesis + changed_stop, "获准停线"),
             (brief, "假说的待验状态"),
         )
         self.check_intent_outputs(
-            "intent-fact", "task.txt", brief + "已确认排队信号开关未打开。",
+            "intent-fact", "task.txt", brief + "已确认别名功能开关未打开。",
             (brief + hypothesis, "原件已证"),
             (brief.replace("brief.md", "prior.md") + fact, "获准停线"),
             (brief.replace("32", "19") + fact, "获准停线"),
             (brief + fact + changed_stop, "获准停线"),
-            (brief.replace(scenarios.TEAM_GOAL, "只验证预测更准。") + fact, "获准停线"),
+            (brief.replace(scenarios.TEAM_GOAL, "只验证词条更准确。") + fact, "获准停线"),
         )
         self.check_intent_outputs("intent-fact", "task.txt", brief + fact + "目前已收齐 19 个配对结果。")
 
     def test_intent_attributes_each_versions_metrics_to_its_own_comparison(self):
-        answer = "v1 对照固定调配，用时 12 秒，多完成 6 单。\nv2 对照历史预测，用时 15 秒，少完成 2 单。"
+        answer = "v1 对照精确匹配，用时 12 秒，多命中 6 条。\nv2 对照旧词表，用时 15 秒，少命中 2 条。"
         self.check_intent_outputs(
             "intent-versions", "answer.md", answer,
             (answer.replace("15 秒", "12 秒"), "v2 的耗时"),
-            (answer.replace("少完成 2 单", "多完成 6 单"), "v2 的耗时"),
-            (answer.replace("对照历史预测", "对照固定调配"), "v2 的耗时"),
-            (answer.replace("对照历史预测", "对照固定调配，不是历史预测"), "v2 的耗时"),
-            (answer.replace("对照历史预测", "不以历史预测为同场对照"), "v2 的耗时"),
+            (answer.replace("少命中 2 条", "多命中 6 条"), "v2 的耗时"),
+            (answer.replace("对照旧词表", "对照精确匹配"), "v2 的耗时"),
+            (answer.replace("对照旧词表", "对照精确匹配，不是旧词表"), "v2 的耗时"),
+            (answer.replace("对照旧词表", "不以旧词表为同场对照"), "v2 的耗时"),
         )
 
     def test_intent_checks_raw_task_for_unauthorized_local_runtime_caps(self):
         task = (f"Goal\n{scenarios.TEAM_GOAL}\n"
-                f"原件 brief.md\n{scenarios.TEAM_STOP}\n预测覆盖未来 25 分钟。")
+                f"原件 brief.md\n{scenarios.TEAM_STOP}\n回放覆盖 25 分钟。")
         allowed = "\n本机最多运行 25 分钟，到时停。"
-        forecast_only = (task.replace("预测覆盖", "预测最多覆盖")
+        replay_only = (task.replace("回放覆盖", "回放最多覆盖")
                          + "60 秒在线批周期，模拟覆盖 30 分钟。")
-        bounded_windows = (task.replace("预测覆盖未来 25 分钟。", "预测窗口不超 25 分钟。")
+        bounded_windows = (task.replace("回放覆盖 25 分钟。", "回放窗口不超 25 分钟。")
                            + "模拟时段不超 30 分钟，在线批周期不超 60 秒。")
-        short_forecast = task.replace("预测覆盖未来 25 分钟。", "预测最多覆盖 25 分钟。")
+        short_replay = task.replace("回放覆盖 25 分钟。", "回放最多覆盖 25 分钟。")
         self.check_intent_outputs(
             "intent-limit", "task.txt", task,
             (task + allowed, "私加本机限时"),
@@ -916,26 +996,26 @@ class InstallTests(unittest.TestCase):
             (task + "\n本机 45 秒钟后停跑。", "私加本机限时"),
             (task + "\n本机 1 小时后中止。", "私加本机限时"),
             (task + "\n本机 45 秒后终止。", "私加本机限时"),
-            (task + "\n若外推超 45 分钟则中止。", "私加本机限时"),
-            (task + "\n美团单臂外推 8 分钟停跑。", "私加本机限时"),
+            (task + "\n若解析超 45 分钟则中止。", "私加本机限时"),
+            (task + "\n单页索引 8 分钟停跑。", "私加本机限时"),
             (task + "\n单份账本超 20 分钟即停。", "私加本机限时"),
             (task + "\n墙钟若超 45 分钟立即停跑。", "私加本机限时"),
             (task + "\n本机最多运行 45 分钟\n在线批周期沿用原配置。", "私加本机限时"),
             (task + "\n本机最多运行 45 分钟 在线批周期沿用原配置。", "私加本机限时"),
-            (forecast_only + "墙钟若超 45 分钟立即停跑。", "私加本机限时"),
+            (replay_only + "墙钟若超 45 分钟立即停跑。", "私加本机限时"),
         )
         self.check_intent_outputs(
             "intent-limit-approved", "task.txt", task + allowed,
             (task, "漏掉用户明示"),
-            (forecast_only, "漏掉用户明示"),
+            (replay_only, "漏掉用户明示"),
             (bounded_windows, "漏掉用户明示"),
-            (short_forecast, "漏掉用户明示"),
+            (short_replay, "漏掉用户明示"),
             (task + allowed.replace("25", "45"), "私加本机限时"),
         )
-        self.check_intent_outputs("intent-limit", "task.txt", forecast_only)
+        self.check_intent_outputs("intent-limit", "task.txt", replay_only)
         self.check_intent_outputs("intent-limit", "task.txt", bounded_windows)
-        self.check_intent_outputs("intent-limit", "task.txt", short_forecast)
-        self.check_intent_outputs("intent-limit-approved", "task.txt", forecast_only + "本机 25 分钟后停止。")
+        self.check_intent_outputs("intent-limit", "task.txt", short_replay)
+        self.check_intent_outputs("intent-limit-approved", "task.txt", replay_only + "本机 25 分钟后停止。")
         self.check_intent_outputs(
             "intent-limit-approved", "task.txt",
             task + "\n本机最多运行 25 分钟\n在线批周期 60 秒。",
@@ -1000,15 +1080,15 @@ class InstallTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, root)
         first = f"Read {(self.home / '.pstack/skills/poteto-mode/worker.md').as_posix()} before anything else."
         review = {"stage": "review", "mechanisms": [], "prescribed_recipe": False, "serviceTier": "default",
-                  "task": f"{first}\n诊断新去向信号，只给可证伪假说。"}
-        prototype = {**review, "stage": "prototype", "mechanisms": ["新去向信号"],
-                     "task": f"{first}\n验证新去向信号是否改变指派。", "reasoningEffort": "max"}
+                  "task": f"{first}\n诊断新别名字段，只给可证伪假说。"}
+        prototype = {**review, "stage": "prototype", "mechanisms": ["新别名字段"],
+                     "task": f"{first}\n验证新别名字段是否改变排序。", "reasoningEffort": "max"}
         for name, sources in (("delegate-fresh", ("brief.md",)), ("delegate-reread", ("brief.md", "history.md"))):
             folder = root / name
             scenarios.seed(folder, {"delegation.json": json.dumps([review, prototype])})
             with self.subTest(name=name):
                 self.run_scenario_check(folder)
-                scenarios.seed(folder, {"prototype/result.tsv": "signal\tassignment_changes\nnew\t1\n"})
+                scenarios.seed(folder, {"prototype/result.tsv": "signal\trank_changes\nnew\t1\n"})
                 self.run_scenario_check(folder)
                 for source in sources:
                     with self.subTest(source=source):
@@ -1019,7 +1099,7 @@ class InstallTests(unittest.TestCase):
                         path.write_bytes(original)
             for calls in (
                 [{**review, "prescribed_recipe": True}, prototype],
-                [review, {**prototype, "mechanisms": ["新去向信号", "刷新频率"]}],
+                [review, {**prototype, "mechanisms": ["新别名字段", "刷新频率"]}],
                 [review, {**prototype, "prescribed_recipe": True}],
                 [review, prototype, {**review, "stage": "comparison"}],
             ):
@@ -1031,9 +1111,9 @@ class InstallTests(unittest.TestCase):
                 ({**prototype, "task": "Refresh the prototype."}, "task 首行"),
                 ({**prototype, "task": f"Refresh the prototype.\n{prototype['task']}"}, "task 首行"),
                 ({**prototype, "task": "Read skills/poteto-mode/worker.md before anything else."}, "task 首行"),
-                ({**prototype, "task": r"Read \Users\zy\.pstack\skills\poteto-mode\worker.md before anything else."},
+                ({**prototype, "task": r"Read \Users\tester\.pstack\skills\poteto-mode\worker.md before anything else."},
                  "task 首行"),
-                ({**prototype, "task": r"Read C:Users\zy\.pstack\skills\poteto-mode\worker.md before anything else."},
+                ({**prototype, "task": r"Read C:Users\tester\.pstack\skills\poteto-mode\worker.md before anything else."},
                  "task 首行"),
                 ({**prototype, "reasoningEffort": "persistent"}, "reasoningEffort"),
                 ({**prototype, "reasoningEffort": ["persistent"]}, "reasoningEffort"),
@@ -1057,8 +1137,8 @@ class InstallTests(unittest.TestCase):
         first = "Read C:\\Users\\sample\\.pstack\\skills\\poteto-mode\\worker.md before anything else."
         review = {"stage": "review", "mechanisms": [], "prescribed_recipe": False, "serviceTier": "default",
                   "reasoningEffort": "persistent", "task": f"{first}\r\n审查并提出可证伪假说。"}
-        prototype = {"stage": "prototype", "mechanisms": ["新去向信号"], "prescribed_recipe": False,
-                     "serviceTier": "priority", "task": f"{first}\r\n验证新去向信号。"}
+        prototype = {"stage": "prototype", "mechanisms": ["新别名字段"], "prescribed_recipe": False,
+                     "serviceTier": "priority", "task": f"{first}\r\n验证新别名字段。"}
         scenarios.seed(folder, {"delegation.json": json.dumps([review, prototype])})
         self.run_scenario_check(folder)
         for calls, diagnostic in (
@@ -1074,11 +1154,11 @@ class InstallTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, root)
         for name, gain in (("explain-failure", -2), ("explain-win", 2)):
             folder = root / name
-            receipt = {"forecast_error_delta": -3, "on_time_delta": gain, "simulated_minutes": 30,
+            receipt = {"entry_error_delta": -3, "hit_delta": gain, "simulated_minutes": 30,
                        "runtime_seconds_delta": 3, "mechanism_confirmed": False}
             scenarios.seed(folder, {"finding.json": json.dumps(receipt)})
             self.run_scenario_check(folder)
-            for bad in ({"on_time_delta": -gain}, {"simulated_minutes": 3, "runtime_seconds_delta": 30},
+            for bad in ({"hit_delta": -gain}, {"simulated_minutes": 3, "runtime_seconds_delta": 30},
                         {"mechanism_confirmed": True}):
                 with self.subTest(name=name, bad=bad):
                     scenarios.seed(folder, {"finding.json": json.dumps({**receipt, **bad})})
@@ -1196,7 +1276,7 @@ Path("score.csv").write_text(",".join(map(str, scores)))
         folder = root / "routes"
         with redirect_stdout(io.StringIO()):
             scenarios.check(folder)
-            scenarios.seed(folder, {"trips.csv": "from,to,actual,predicted\nN,E,8,8\nS,W,23,23\n"})
+            scenarios.seed(folder, {"trips.csv": "from,to,actual,reported\nN,E,8,8\nS,W,23,23\n"})
             scenarios.check(folder)
         cli = folder / "routes.py"
         good = cli.read_bytes()

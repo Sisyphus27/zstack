@@ -1,7 +1,8 @@
 ---
 name: z-mode
-description: 复杂交付、接续、纠偏、验收与科研汇报。
+description: 主控接续
 disable-model-invocation: true
 ---
 
-主控读[宿主映射](harness-t3.md)、[覆写](overlay.md)、`<PSTACK_DIR>/skills/poteto-mode/SKILL.md`。换环境/压缩后重核。接续核母问题/现役入口/受保护的验收。
+可信项目根绑定 v10 时只跑一次 `python3 -B .zstack/v10.pyz resume`（Windows 用 `py -3 -B`）。
+未绑定直办。点名剧本才读[映射](harness-t3.md)、[覆写](overlay.md)、`<PSTACK_DIR>/skills/poteto-mode/SKILL.md`。

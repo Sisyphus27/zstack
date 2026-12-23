@@ -1,4 +1,4 @@
-"""Deploy z-mode offline or compare the selected pstack files with GitHub."""
+"""Install z-mode or its optional runtime offline, or compare pstack with GitHub."""
 import argparse
 import base64
 import hashlib
@@ -16,6 +16,9 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parent
 VENDOR = ROOT / "vendor/pstack"
 SKILL = ROOT / "skills/z-mode"
+RUNTIME_FILES = {"__init__.py", "__main__.py", "bridge.py", "intake.py", "local_t3.py", "executor.py",
+                 "plan.py", "runtime.py", "storage.py", "view.py", "station.py",
+                 "semantics.py", "journal.py", "project.py"}
 SHORTCUT_MARKER = "<!-- z-mode:shortcut -->"
 SHORTCUT_POLICY = b"policy:\n  allow_implicit_invocation: false\n"
 RETIRED_SKILLS = ("codex-orchestration", "architecture-checkpoint", "research-dialogue")
@@ -165,11 +168,12 @@ def rules(path, skill, target):
     block = newline.join((
         "<!-- z-mode:begin -->",
         f"- **z-mode。** 复杂交付/接续/纠偏/验收/科研汇报，主控读 [z-mode](<{link}>)。"
-        f"点名 $name 或 /name 依次查 `{skill.parent.as_posix()}/<name>/SKILL.md`、`{target.as_posix()}/skills/<name>/SKILL.md`，均无报未安装。"
-        "单查/进度/小改直办。问因/讨论/架构复盘只读，问因附证据/最小修法。追问不撤授权。"
+        "v10 仅接续一次，跳过旧剧本/路由/待办/核验，失败停该项。"
+        f"点名 $name 或 /name 查 `{skill.parent.as_posix()}/<name>/SKILL.md`、`{target.as_posix()}/skills/<name>/SKILL.md`，均无报未安装。"
+        "单查/进度/小改直办。问因/讨论/复盘只读，问因附证据/最小修法。追问不撤授权。"
         "执行者仅读本单指定路径，禁读 z-mode 与未交办技能；自检只报异常。"
-        "中文白话短句，主谓全，一句一事。禁自造长复合词，术语/符号先释义。"
-        "聊天先讲主线/改动/实测/未证，详单给链接。被质疑先核原件，改判给依据。"
+        "中文短句，术语/符号先释义。"
+        "先讲主线/改动/实测/未证，附链接。被质疑先核原件，改判给依据。"
         "T3 禁原生 LaTeX，用 Unicode 算式/代码块。文稿用 LaTeX。",
         "- **授权与安全。** 授权内换法照原标准验，禁绕过拒绝，只停受阻项。改目标/核心评价/降验收须获准。"
         "授权内自选最简通解（禁特判凑数），存疑小测。"
@@ -207,7 +211,7 @@ def shortcut(name, target, *, codex):
     # T3's Antigravity provider filters its startup list using this field.
     # Codex uses agents/openai.yaml instead.
     policy = "" if codex else "disable-model-invocation: true\n"
-    host = ("主控先读[宿主映射](../z-mode/harness-t3.md)和[本地覆写](../z-mode/overlay.md)。\n"
+    host = ("未绑定 v10 时，主控先读[宿主映射](../z-mode/harness-t3.md)和[本地覆写](../z-mode/overlay.md)。\n"
             if name in HOST_SHORTCUTS else "")
     return f"""---
 name: {name}
@@ -311,6 +315,95 @@ def is_junction(path):
 
 def is_link(path):
     return path.is_symlink() or is_junction(path)
+
+
+def install_runtime(home, dry_run):
+    """Install the Python package alone. Do not touch profiles or project state."""
+    root = home / ".zstack/runtime"
+    package = root / "zstack"
+    manifest = root / ".zstack-runtime.json"
+    for directory in (root.parent, root, package):
+        if is_link(directory) or (directory.exists() and not directory.is_dir()):
+            raise ValueError(f"运行时安装目录冲突 {directory}")
+
+    source = ROOT / "zstack"
+    if is_link(source):
+        raise ValueError(f"运行时源码目录异常 {source}")
+    files = {}
+    for path in sorted(source.glob("*.py")):
+        if not path.is_file() or is_link(path):
+            raise ValueError(f"运行时源码异常 {path}")
+        files[package / path.name] = path.read_bytes()
+    missing = RUNTIME_FILES - {path.name for path in files}
+    if missing:
+        raise ValueError(f"缺少运行时源码 {sorted(missing)}")
+
+    # Preflight every target before writing. Only local, unmodified files from
+    # our previous installation may be updated or retired. Never follow a
+    # filename supplied by a manifest.
+    def existing(path):
+        if is_link(path) or not path.is_file() or path.stat().st_nlink != 1:
+            raise ValueError(f"运行时文件冲突 {path}")
+        return path.read_bytes()
+
+    prior = {}
+    if os.path.lexists(manifest):
+        record = json.loads(existing(manifest))
+        if (not isinstance(record, dict) or record.get("format") != "zstack-runtime/1"
+                or not isinstance(record.get("files"), dict)):
+            raise ValueError(f"无法识别运行时清单 {manifest}")
+        prior = record["files"]
+    # On case-insensitive volumes glob("*.py") may miss a preexisting .PY.
+    present = set(package.glob("*.py"))
+    present.update(path for path in files if os.path.lexists(path))
+    for path in sorted(present):
+        if blob_id(existing(path)) != prior.get(path.name):
+            raise ValueError(f"保留本地文件，运行时未更新 {path}")
+
+    record = {"format": "zstack-runtime/1", "files": {p.name: blob_id(b) for p, b in files.items()}}
+    files[manifest] = (json.dumps(record, sort_keys=True, indent=2) + "\n").encode()
+    write_files(files, dry_run)
+    for path in sorted(present - files.keys()):
+        print("计划移除" if dry_run else "移除", path)
+        if not dry_run:
+            path.unlink()
+
+
+def sync(home, dry_run):
+    """Upgrade an existing pair of launchers and verify installed bytes offline."""
+    from examples.switch import switch
+    from zstack import __version__
+
+    entries = [home / d / "z-mode/SKILL.md" for d in
+               (".codex/skills", ".gemini/config/skills")]
+    if not all(p.is_file() for p in entries):
+        raise ValueError("缺少标准 z-mode 入口。请先检查首次安装范围：install.py --dry-run")
+    source = ROOT / "zstack"
+    if {p.name for p in source.glob("*.py")} != RUNTIME_FILES:
+        raise ValueError("运行时源码文件与发布清单不一致")
+    pending = switch(home, dry=True)
+    install_runtime(home, dry_run)
+    if dry_run:
+        print("计划切换", len(pending), "个入口")
+        return
+
+    changed = switch(home)
+    template = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    expected = template.replace("<PSTACK_DIR>", (home / ".pstack").as_posix()).encode()
+    if not all(p.read_bytes() == expected for p in entries):
+        raise ValueError("主控入口复核失败")
+    runtime = home / ".zstack/runtime/zstack"
+    hashes = {}
+    for name in sorted(RUNTIME_FILES):
+        data = (runtime / name).read_bytes()
+        if data != (source / name).read_bytes():
+            raise ValueError(f"运行时文件复核失败 {name}")
+        hashes[name] = hashlib.sha256(data).hexdigest()
+    # A portable fingerprint excludes user-specific paths.
+    hashes["SKILL.md"] = hashlib.sha256(template.encode()).hexdigest()
+    digest = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+    print(json.dumps(dict(version=__version__, launchers=["codex", "gemini"],
+                          switched=len(changed), modules=len(RUNTIME_FILES), sha256=digest)))
 
 
 def remove_link(path):
@@ -568,11 +661,21 @@ def main():
     parser.add_argument("--home", type=Path, default=Path.home(), help="指定安装用的用户根目录")
     parser.add_argument("--dry-run", action="store_true", help="只列出待改动路径")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--runtime", action="store_true",
+                      help="仅安装独立 Python 运行时，不修改客户端配置或数据库")
+    mode.add_argument("--sync", action="store_true",
+                      help="升级并核对独立运行时及已安装的标准主控入口")
     mode.add_argument("--check", action="store_true", help="只读比较上游 main")
     mode.add_argument("--accept", metavar="COMMIT", help="仅将上游完整提交同步到 vendor/pstack")
     args = parser.parse_args()
     if args.accept is not None and not re.fullmatch("[0-9a-f]{40}", args.accept):
         parser.error("--accept 需要完整的 40 位 Git 提交 SHA")
+    if args.sync:
+        sync(args.home.expanduser().resolve(), args.dry_run)
+        return
+    if args.runtime:
+        install_runtime(args.home.expanduser().resolve(), args.dry_run)
+        return
     pin, files = local_files()
     sources = {name: (SKILL / name).read_bytes()
                for name in ("SKILL.md", "harness-t3.md", "overlay.md", "aris.md", "aris_check.py")}

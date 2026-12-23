@@ -1,39 +1,100 @@
-# z-mode
+# zstack 10 · 跨会话任务管理
 
-在 T3 的 Codex 或 Antigravity/Neon 里直接说目标。复杂任务由主控读原版剧本、列待办、按授权委派并核验结果。查数、问进度和明确小改直接处理。只问原因时只读。
+版本 `10.0.0a5`。zstack 让多个主控接续同一项目，保留目标、待决问题、任务依赖和核验结果。日常讨论可以使用项目入口，涉及外部操作时由宿主程序核对授权与证据。
 
-## 三层分工
+## 快速体验
 
-- [上游原件](vendor/pstack/source.json)固定 [pstack](https://github.com/cursor/plugins/tree/main/pstack) 的主控、worker、15 个剧本、24 条原则及相关技能，保留 [MIT 许可](vendor/pstack/LICENSE)。不要改写原件。
-- [入口](skills/z-mode/SKILL.md)加载原件与[宿主映射](skills/z-mode/harness-t3.md)。开 PR 的步骤在本机核验交付。自动巡检、云端和 PR 流水线不启用。
-- [共享覆写](skills/z-mode/overlay.md)限定授权、中文交互和科研对照。项目验收按项目规定执行，只有选用 ARIS 时才走[交接与回执检查](skills/z-mode/aris.md)。
-
-两个客户端保留 13 个仅手动调用的快捷入口，如 `$in-your-own-words`、`$reflect`。同名外部技能仅在发生冲突的一端跳过。
-
-## 离线安装与换机
-
-用 Python 3.9+ 标准库在仓库根运行。Windows 可用 `py -3`，macOS 可用 `python3`。先用独立空目录试装。
+在仓库根目录运行以下命令。需要 Python 3.9 或更高版本，仅使用标准库。文中的 `python` 在 macOS 上可换成 `python3`，在 Windows 上可换成 `py -3`。
 
 ```sh
+python -B -m examples.rehearse
 python -B -m unittest discover -s tests -v
-python -B install.py --home <临时用户目录> --dry-run
-python -B install.py --home <临时用户目录>
 ```
 
-正式部署前备份将要改动的文件。各机器获取同一版本代码，各自在本机执行 `python -B install.py --dry-run` 核对范围，确认后去掉 `--dry-run`。重装应写入 0 个文件。开新会话按[行为验收](tests/behavior.md)核对实际触发。
+[离线演练](docs/acceptance.md)用文档检索示例演示交接。执行者报告首条检索结果没有变化，依赖这项改善的操作暂停。切换主控后，独立的导出任务仍可完成。演练使用临时目录和模拟的 T3 记录，实际运行 MCP 子进程、SQLite 事务及导出函数。
 
-安装器校验清单、Git blob SHA1、入口、剧本和原则。原件部署到 `~/.pstack/`，双端按本机路径生成以下入口。规则文件只原地更新一行，保留硬链接，重复标记会中止。退出清单的技能文件仅在与旧清单哈希一致时移除。
+## 选择入口
+
+| 用途 | 操作 | 影响范围 |
+| --- | --- | --- |
+| 换主控后继续讨论 | [绑定项目并读取讨论记录](docs/project.md) | 目标目录内的规则和项目包 |
+| 给任务设置前置条件 | [接入运行时](docs/runtime.md) | 指定状态库、宿主和执行器 |
+| 演练主控交班和领单 | [建立专用工作区](docs/station.md) | 新的空目录和绑定的任期 |
+| 手动调用 pstack 剧本 | [使用 z-mode](skills/z-mode/SKILL.md) | 当前用户的客户端配置 |
+
+## 安装和换机
+
+每台主机用实际运行客户端的系统用户执行安装。先核对仓库来源、提交号和工作区改动，再决定需要安装哪些组件。拉取代码不会自动改动已安装的入口、运行时或已绑定项目。
+
+### 一次同步已有安装
+
+已有标准 Codex 和 Antigravity 两个 z-mode 入口的设备，先预览改动，再同步并复核。macOS 使用以下命令。
+
+```sh
+python3 -B install.py --sync --dry-run
+python3 -B install.py --sync
+```
+
+Windows 使用以下命令。
+
+```powershell
+py -3 -B install.py --sync --dry-run
+py -3 -B install.py --sync
+```
+
+同步只更新独立运行时和匹配 v9 模板的入口。已更新的入口无需重复替换。入口缺失时先核对客户端目录及首次安装情况。自定义入口需人工核对差异。同步不覆盖项目已嵌入的运行时，不复制登录凭据和讨论记录。
+
+成功后最后一行 JSON 提供 `version`、`launchers`、`switched`、`modules` 和 `sha256`。跨机核对时比较 Git 提交号及 `sha256`。该摘要覆盖运行时模块和启动器模板，排除用户目录差异。再次同步相同版本时 `switched` 应为 0。新开会话检查提供方是否实际加载项目入口。
+
+### 仅更新已有的 v9 入口
+
+```sh
+python -B -m examples.switch --dry-run
+python -B -m examples.switch
+python -B -m examples.switch --dry-run
+```
+
+第一条列出可切换的文件。只在路径符合预期时运行第二条，然后复查。程序只替换与内置 v9 模板匹配的 z-mode 启动文件。遇到自定义版本会中止。空列表也可能表示入口尚未安装，需核对实际文件。更新后新开会话。已绑定的可信项目按规则运行一次 `resume`，未绑定时直接处理，点名剧本才加载相应工具。
+
+### 安装独立运行时
+
+```sh
+python -B install.py --runtime --dry-run
+python -B install.py --runtime
+```
+
+只安装到当前用户的 `~/.zstack/runtime/`。它不会覆盖项目已嵌入的 `.zstack/v10.pyz`，也不修改客户端入口或登录凭据。进入该运行时目录后运行 `python -B -m zstack --help` 检查模块能否启动。独立项目包自带运行时，可单独部署。
+
+### 全新安装双端技能
+
+需要部署 pstack、客户端规则和手动快捷入口时使用以下命令。此操作范围比入口切换更广。可加 `--home` 指定单独的试装目录。
+
+```sh
+python -B install.py --dry-run
+python -B install.py
+```
+
+先查看预览并备份受影响文件。安装器校验上游清单和原件，将原件安装到 `~/.pstack/`，按本机路径生成客户端文件。默认安装不包含独立运行时。
 
 | 客户端 | 技能 | 常驻规则 |
 | --- | --- | --- |
 | Codex | `~/.codex/skills/z-mode/` | `~/.codex/AGENTS.md` |
-| Antigravity/Neon | `~/.gemini/config/skills/z-mode/` | `~/.gemini/GEMINI.md` |
+| Antigravity | `~/.gemini/config/skills/z-mode/` | `~/.gemini/GEMINI.md` |
+
+[宿主映射](skills/z-mode/harness-t3.md)和[共享覆写](skills/z-mode/overlay.md)描述手动剧本的运行方式。选用 ARIS 时参阅[交接与回执检查](skills/z-mode/aris.md)。客户端验收见[行为检查](tests/behavior.md)。
+
+## 控制边界和数据保护
+
+- 发布仓库只分发通用代码和示例。项目包包含计划与证据，应留在授权范围内。不要把登录凭据、会话数据库、私有快照或生成的项目包提交到仓库。
+- 多个设备需要接续同一段讨论时，使用同一 T3 环境和同一工作区。不同主机的本地状态互相独立。
+- 讨论记录由主控主动提供。任务核验、签发和执行由可信宿主管理。程序只能约束接入执行器的操作，无法拦截任意 shell 命令。
+- 客户端、提供方和项目规则决定主控能否实际调用入口。部署后应分别验证每个提供方。
 
 ## 更新上游与回滚
 
-只有上游检查和同步需要访问 GitHub。
+[上游清单](vendor/pstack/source.json)固定 [pstack](https://github.com/cursor/plugins/tree/main/pstack) 的版本和文件，保留 [MIT 许可](vendor/pstack/LICENSE)。
 
-1. 运行 `python -B install.py --check`，查看上游完整提交号、已选文件变化、平台引用和路由缺口。
-2. 运行 `python -B install.py --accept <40位提交号> --dry-run`。复核变更，尤其是权限、worker 覆写和新工具。结构校验不能判断全部指令语义。
-3. 去掉 `--dry-run` 仅更新仓库内的 `vendor/pstack/`。新原件在内存通过校验后才写入。重跑测试、试装和受影响的行为场景，通过后再部署。
-4. 回滚时从已核准的上一版本源码重新试装、部署。需要恢复本地规则时用备份原地写回，保留硬链接和无关修改。仅清理本次新增且经核对未被修改的受管文件，再开新会话复核。
+1. 运行 `python -B install.py --check`，查看上游提交号、文件变化和路由缺口。上游检查和同步需要访问 GitHub。
+2. 用 `python -B install.py --accept <40位提交号> --dry-run` 预览。复核新增工具、权限和委派规则。去掉 `--dry-run` 只更新仓库内的上游原件。
+3. 重跑离线演练和测试，在独立目录试装后再部署。
+4. 回滚时从已核准的上一版本重新试装，按备份恢复受影响的配置，保留用户修改。撤回项目绑定见[项目接续](docs/project.md#撤回项目绑定)。

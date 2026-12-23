@@ -1,0 +1,41 @@
+{
+  "goal": "同义词能否让读者更容易找到文档",
+  "question": "加入同义词后，首条结果是否变化？",
+  "scope": "仅使用示例里的合成记录。允许核算和生成一次试用申请，禁止修改线上索引。",
+  "hypotheses": {
+    "decision": "同义词扩展会改变首条结果",
+    "comparison": "用同一批查询和同一份文档，能复现基线结果",
+    "cost": "批量检索耗时不超过一分钟"
+  },
+  "tasks": [
+    {
+      "id": "sensitivity", "kind": "probe", "title": "核对首条检索结果", "hypothesis": "decision",
+      "expected": "在同一份文档上，统计加入同义词后首条结果改变的查询批次数",
+      "requires": [], "workers": ["node-a","node-b"],
+      "checks": {"batches": ["gt",0], "changed": ["gt",0]},
+      "if_held": "词表覆盖了多少查询？哪些同义词实际进入了检索条件？"
+    },
+    {
+      "id": "baseline", "kind": "probe", "title": "复核基线覆盖范围", "hypothesis": "comparison",
+      "expected": "逐批核对样本和口径是否一致",
+      "requires": [], "workers": ["node-b","node-c"],
+      "checks": {"same_input": ["eq",true]},
+      "if_held": "应在哪些共同样本上重做对照？"
+    },
+    {
+      "id": "latency", "kind": "probe", "title": "记录批量检索延迟", "hypothesis": "cost",
+      "expected": "记录一次端到端延迟，单位为秒",
+      "requires": [], "workers": ["node-c"],
+      "checks": {"seconds": ["le",60]},
+      "if_held": "哪些查询拖慢了整批检索？"
+    },
+    {
+      "id": "expand", "kind": "action", "title": "申请扩大同义词试用范围", "hypothesis": "decision",
+      "expected": "只签发一份试用申请，不修改线上索引", "requires": ["sensitivity","baseline"]
+    },
+    {
+      "id": "export", "kind": "action", "title": "签发基线导出单", "hypothesis": "comparison",
+      "expected": "只签发同口径对照表导出单", "requires": ["baseline"]
+    }
+  ]
+}
