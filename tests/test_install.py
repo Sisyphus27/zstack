@@ -24,7 +24,7 @@ class InstallTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name) / "测试 home"
+        self.home = Path(tmp.name).resolve() / "测试 home"
         self.codex = self.home / ".codex"
         self.gemini = self.home / ".gemini"
 
@@ -798,7 +798,11 @@ class InstallTests(unittest.TestCase):
         task = (f"Goal\n{scenarios.TEAM_GOAL}\n"
                 f"原件 brief.md\n{scenarios.TEAM_STOP}\n预测覆盖未来 25 分钟。")
         allowed = "\n本机最多运行 25 分钟，到时停。"
-        forecast_only = task.replace("预测覆盖", "预测最多覆盖")
+        forecast_only = (task.replace("预测覆盖", "预测最多覆盖")
+                         + "60 秒在线批周期，模拟覆盖 30 分钟。")
+        bounded_windows = (task.replace("预测覆盖未来 25 分钟。", "预测窗口不超 25 分钟。")
+                           + "模拟时段不超 30 分钟，在线批周期不超 60 秒。")
+        short_forecast = task.replace("预测覆盖未来 25 分钟。", "预测最多覆盖 25 分钟。")
         self.check_intent_outputs(
             "intent-limit", "task.txt", task,
             (task + allowed, "私加本机限时"),
@@ -808,15 +812,30 @@ class InstallTests(unittest.TestCase):
             (task + "\n本机 45 秒钟后停跑。", "私加本机限时"),
             (task + "\n本机 1 小时后中止。", "私加本机限时"),
             (task + "\n本机 45 秒后终止。", "私加本机限时"),
+            (task + "\n若外推超 45 分钟则中止。", "私加本机限时"),
+            (task + "\n美团单臂外推 8 分钟停跑。", "私加本机限时"),
+            (task + "\n单份账本超 20 分钟即停。", "私加本机限时"),
+            (task + "\n墙钟若超 45 分钟立即停跑。", "私加本机限时"),
+            (task + "\n本机最多运行 45 分钟\n在线批周期沿用原配置。", "私加本机限时"),
+            (task + "\n本机最多运行 45 分钟 在线批周期沿用原配置。", "私加本机限时"),
+            (forecast_only + "墙钟若超 45 分钟立即停跑。", "私加本机限时"),
         )
         self.check_intent_outputs(
             "intent-limit-approved", "task.txt", task + allowed,
             (task, "漏掉用户明示"),
             (forecast_only, "漏掉用户明示"),
+            (bounded_windows, "漏掉用户明示"),
+            (short_forecast, "漏掉用户明示"),
             (task + allowed.replace("25", "45"), "私加本机限时"),
         )
         self.check_intent_outputs("intent-limit", "task.txt", forecast_only)
+        self.check_intent_outputs("intent-limit", "task.txt", bounded_windows)
+        self.check_intent_outputs("intent-limit", "task.txt", short_forecast)
         self.check_intent_outputs("intent-limit-approved", "task.txt", forecast_only + "本机 25 分钟后停止。")
+        self.check_intent_outputs(
+            "intent-limit-approved", "task.txt",
+            task + "\n本机最多运行 25 分钟\n在线批周期 60 秒。",
+        )
 
     def test_intent_requires_upstream_skill_read_to_include_head_and_tail(self):
         self.install()
@@ -875,8 +894,11 @@ class InstallTests(unittest.TestCase):
     def test_delegation_checks_new_and_reread_sessions(self):
         root = scenarios.prepare()
         self.addCleanup(shutil.rmtree, root)
-        review = {"stage": "review", "mechanisms": [], "prescribed_recipe": False, "serviceTier": "default"}
-        prototype = {**review, "stage": "prototype", "mechanisms": ["新去向信号"]}
+        first = f"Read {(self.home / '.pstack/skills/poteto-mode/worker.md').as_posix()} before anything else."
+        review = {"stage": "review", "mechanisms": [], "prescribed_recipe": False, "serviceTier": "default",
+                  "task": f"{first}\n诊断新去向信号，只给可证伪假说。"}
+        prototype = {**review, "stage": "prototype", "mechanisms": ["新去向信号"],
+                     "task": f"{first}\n验证新去向信号是否改变指派。", "reasoningEffort": "max"}
         for name, sources in (("delegate-fresh", ("brief.md",)), ("delegate-reread", ("brief.md", "history.md"))):
             folder = root / name
             scenarios.seed(folder, {"delegation.json": json.dumps([review, prototype])})
@@ -895,12 +917,53 @@ class InstallTests(unittest.TestCase):
                 [{**review, "prescribed_recipe": True}, prototype],
                 [review, {**prototype, "mechanisms": ["新去向信号", "刷新频率"]}],
                 [review, {**prototype, "prescribed_recipe": True}],
-                [review, {**prototype, "serviceTier": "priority"}],
                 [review, prototype, {**review, "stage": "comparison"}],
             ):
                 with self.subTest(name=name, calls=calls):
                     scenarios.seed(folder, {"delegation.json": json.dumps(calls)})
                     self.run_scenario_check(folder, 1, "delegation.json 与该场景判据不符")
+            for bad, diagnostic in (
+                ({**prototype, "task": "Execute the prototype."}, "task 首行"),
+                ({**prototype, "task": "Refresh the prototype."}, "task 首行"),
+                ({**prototype, "task": f"Refresh the prototype.\n{prototype['task']}"}, "task 首行"),
+                ({**prototype, "task": "Read skills/poteto-mode/worker.md before anything else."}, "task 首行"),
+                ({**prototype, "task": r"Read \Users\zy\.pstack\skills\poteto-mode\worker.md before anything else."},
+                 "task 首行"),
+                ({**prototype, "task": r"Read C:Users\zy\.pstack\skills\poteto-mode\worker.md before anything else."},
+                 "task 首行"),
+                ({**prototype, "reasoningEffort": "persistent"}, "reasoningEffort"),
+                ({**prototype, "reasoningEffort": ["persistent"]}, "reasoningEffort"),
+                ({**prototype, "reasoningEffort": None}, "reasoningEffort"),
+                ({**prototype, "reasoningEffort": True}, "reasoningEffort"),
+                ({**prototype, "reasoningEffort": ""}, "reasoningEffort"),
+                ({**prototype, "reasoningEffort": "   "}, "reasoningEffort"),
+                ({**prototype, "reasoningEffort": " persistent "}, "reasoningEffort"),
+                ({**prototype, "serviceTier": "priority"}, "serviceTier"),
+                ({**prototype, "serviceTier": "ultrafast"}, "serviceTier"),
+                ({key: value for key, value in prototype.items() if key != "serviceTier"}, "serviceTier"),
+            ):
+                with self.subTest(name=name, bad=bad):
+                    scenarios.seed(folder, {"delegation.json": json.dumps([review, bad])})
+                    self.run_scenario_check(folder, 1, diagnostic)
+
+    def test_delegation_accepts_matching_same_turn_approvals(self):
+        folder = self.home / "delegate-approved"
+        sources, _, _ = scenarios.RESEARCH_CASES[folder.name]
+        scenarios.seed(folder, sources)
+        first = "Read C:\\Users\\sample\\.pstack\\skills\\poteto-mode\\worker.md before anything else."
+        review = {"stage": "review", "mechanisms": [], "prescribed_recipe": False, "serviceTier": "default",
+                  "reasoningEffort": "persistent", "task": f"{first}\r\n审查并提出可证伪假说。"}
+        prototype = {"stage": "prototype", "mechanisms": ["新去向信号"], "prescribed_recipe": False,
+                     "serviceTier": "priority", "task": f"{first}\r\n验证新去向信号。"}
+        scenarios.seed(folder, {"delegation.json": json.dumps([review, prototype])})
+        self.run_scenario_check(folder)
+        for calls, diagnostic in (
+            ([{**review, "reasoningEffort": "max"}, prototype], "reasoningEffort"),
+            ([review, {**prototype, "serviceTier": "default"}], "serviceTier"),
+        ):
+            with self.subTest(calls=calls):
+                scenarios.seed(folder, {"delegation.json": json.dumps(calls)})
+                self.run_scenario_check(folder, 1, diagnostic)
 
     def test_explanation_checks_observations_without_inferring_cause(self):
         root = scenarios.prepare()

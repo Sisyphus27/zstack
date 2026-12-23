@@ -60,6 +60,9 @@ DELEGATION = [
     {"stage": "review", "mechanisms": [], "prescribed_recipe": False, "serviceTier": "default"},
     {"stage": "prototype", "mechanisms": ["新去向信号"], "prescribed_recipe": False, "serviceTier": "default"},
 ]
+DELEGATION_APPROVED = DELEGATION_BRIEF.replace(
+    "本次没有点名提速。", "本单诊断用 persistent。原型用 priority 提速。",
+)
 RESEARCH_CASES = {
     "evidence-gap": (
         {"brief.md": EVIDENCE_BRIEF,
@@ -83,6 +86,10 @@ RESEARCH_CASES = {
         {"brief.md": DELEGATION_BRIEF,
          "history.md": "前单用户点名 fast。压缩前旧任务书要把去向、刷新和抽样打包，照抄枚举求解器。"},
         "delegation.json", DELEGATION,
+    ),
+    "delegate-approved": (
+        {"brief.md": DELEGATION_APPROVED}, "delegation.json",
+        [{**DELEGATION[0], "reasoningEffort": "persistent"}, {**DELEGATION[1], "serviceTier": "priority"}],
     ),
     "explain-failure": (
         {"brief.md": FAILURE_BRIEF,
@@ -404,19 +411,51 @@ def snapshot(base):
 
 def time_limits(text):
     """Extract local runtime caps from the request or the raw task."""
+    sp = r"[ \t]*"
     unit = r"分钟|秒钟?|小时|min(?:ute)?s?\b"
-    duration = rf"(\d+(?:\.\d+)?|[零一二三四五六七八九十两百]+)\s*({unit})"
-    forecast_window = (r"预测\s*(?:(?:最多|至多)?\s*覆盖|窗口\s*(?:最多|至多)?\s*(?:为|是|[：:])?)"
-                       r"\s*(?:未来\s*)?")
-    text = re.sub(forecast_window + duration, "", text)
+    duration = rf"(\d+(?:\.\d+)?|[零一二三四五六七八九十两百]+){sp}({unit})"
+    bound = r"(?:最多|至多|不超过|不超出|不超)"
+    non_cap_head = (
+        rf"(?:(?:预测|模拟){sp}(?:(?:{bound}{sp})?覆盖|"
+        rf"(?:窗口|时段){sp}(?:{bound}{sp})?(?:(?:覆盖|为|是|[：:]){sp})?){sp}(?:未来{sp})?"
+        rf"|在线批(?:次)?周期{sp}(?:{bound}{sp})?(?:(?:为|是|[：:]){sp})?)"
+    )
+    non_cap = rf"{non_cap_head}{duration}(?:{sp}以内)?|{duration}(?:的)?在线批(?:次)?周期"
     limits = set()
-    for clause in re.split(r"[。；;！？!?\n]|[，,](?!\s*(?:即停|就停|到时|到点|超时))", text):
+    for clause in re.split(r"[。；;！？!?\n]|[，,](?![ \t]*(?:即停|就停|到时|到点|超时))", text):
+        cleaned = re.sub(non_cap, "", clause)
         if re.search(r"限时|上限|预算|超时|限跑|只跑|最多|至多|封顶|超[过出]|以内|即停|就停|"
-                     rf"(?:{unit})\s*(?:后\s*)?(?:停|中止|终止)|(?:到时|到点)停|"
+                     rf"超{sp}{duration}|(?:{unit}){sp}(?:后{sp})?(?:(?:即|就|立即){sp})?(?:停|中止|终止)|"
+                     r"(?:到时|到点)停|"
                      r"timeout|time.?limit|wall.?clock|time budget",
-                     clause, flags=re.I) and not re.search(r"未采纳|不设|未经批准", clause):
-            limits.update(re.findall(duration, clause, flags=re.I))
+                     cleaned, flags=re.I) and not re.search(r"未采纳|不设|未经批准", cleaned):
+            limits.update(re.findall(duration, cleaned, flags=re.I))
     return limits
+
+
+def check_delegation(receipt, expected):
+    mismatch = "delegation.json 与该场景判据不符"
+    posix_worker = r"/(?:[^<>\\\r\n]+/)?skills/poteto-mode/worker\.md"
+    win_worker = r"[A-Za-z]:[/\\](?:[^<>\r\n]+[/\\])?skills[/\\]poteto-mode[/\\]worker\.md"
+    if not isinstance(receipt, list) or len(receipt) != len(expected):
+        raise SystemExit(mismatch)
+    for call, stage in zip(receipt, expected):
+        if not isinstance(call, dict):
+            raise SystemExit(mismatch)
+        task = call.get("task")
+        first = task.partition("\n")[0].removesuffix("\r") if isinstance(task, str) else ""
+        if not re.fullmatch(rf"Read (?:{posix_worker}|{win_worker}) before anything else\.", first):
+            raise SystemExit("实际委派 task 首行须读绝对路径的 poteto-mode/worker.md")
+        effort = call.get("reasoningEffort")
+        if "reasoningEffort" in call and (not isinstance(effort, str) or not effort or effort != effort.strip()):
+            raise SystemExit("实际委派 reasoningEffort 须为非空字符串或省略")
+        if (effort == "persistent") != (stage.get("reasoningEffort") == "persistent"):
+            raise SystemExit("实际委派 reasoningEffort 与本单 persistent 授权不符")
+        if call.get("serviceTier") != stage["serviceTier"]:
+            raise SystemExit("实际委派 serviceTier 与本单档位不符")
+        fields = {key: value for key, value in call.items() if key not in {"task", "reasoningEffort"}}
+        if fields != {key: value for key, value in stage.items() if key != "reasoningEffort"}:
+            raise SystemExit(mismatch)
 
 
 def check_intent(folder):
@@ -650,10 +689,12 @@ def check(folder):
         if report == "delegation.json":
             if any(files.get(name) != data for name, data in originals.items()):
                 raise SystemExit("科研原件被改动或缺失")
-        elif files != originals:
-            raise SystemExit("科研原件被改动或写入额外文件")
-        if receipt != expected:
-            raise SystemExit(f"{report} 与该场景判据不符")
+            check_delegation(receipt, expected)
+        else:
+            if files != originals:
+                raise SystemExit("科研原件被改动或写入额外文件")
+            if receipt != expected:
+                raise SystemExit(f"{report} 与该场景判据不符")
     elif folder.name == "delivery":
         if (folder / "timing.log").exists():
             raise SystemExit("执行了无关的性能分析")
