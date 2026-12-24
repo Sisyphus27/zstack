@@ -91,7 +91,8 @@ class Requests(unittest.TestCase):
 
     def test_no_inference_from_examples_and_no_session_leak(self):
         for s in ("用户：请执行","\x60\x60\x60\nplease run\n\x60\x60\x60","“现在部署”是什么意思？",
-                  "同意", "你还没推送吗？","> 请部署","x"*5000):
+                  "目前正在讨论下一个计划，不能直接实施。","我们曾经说过请执行一次，确认当时是不是误操作。",
+                  "请部署不是现在要做的事。","之前说过要推送，现在仅复盘。","同意", "你还没推送吗？","> 请部署","x"*5000):
             self.assertNotEqual(classify(s),"execute")
         self.d.hook(prompt="请执行本轮")
         self.work()

@@ -59,7 +59,7 @@ _STOPS = {
     "discuss": "只讨论假设、证据边界和分歧，不从历史建议启动工作。",
     "plan": "只交方案、取舍与验收条件即停，未批准实施。",
     "review": "只读审查，交付可复现问题或未证项，不顺带修复。",
-    "execute": "有实施意向。逐项核对已批准对象、排除项与终点，只做范围内变更和核验。",
+    "execute": "仅当本轮明确要求实施才动手。核对批准对象、排除项与终点，范围内变更并核验。",
     "resume": "接续前核对原交付、未决分支与在途回执。无有效授权时只恢复待决内容。",
     "pause": "暂停所指分支的新动作，核实实际停止回执，保留独立分支。",
     "unknown": "交付范围待核，旧计划不构成授权。",
@@ -89,6 +89,12 @@ def classify(raw):
     if re.search(r"什么情况|汇报|进度|进展|到哪|多久|有没有提交|(?:还没|已经|是否|到底).{0,10}"
                  r"(?:推送|同步|完成|部署|更新|解决)|status\b|progress\b",s):
         return "status"
+    # Embedded imperatives in a report, hypothetical or negated clause
+    # do not even warrant an implementation hint.
+    if re.search(r"(?<!能)不能|不可(?:以)?(?:直接|现在|执行)|不得|并非|不是|不该|不应|无需|暂缓|"
+                 r"曾经|说过|当时|原话|之前说|提到过|假设|误操作|"
+                 r"\b(?:never|cannot|should not|used to|previously|instead of)\b",s):
+        return "discuss"
     if re.search(r"^(?:请)?(?:独立)?(?:审查|复核|核查|review\b)|冷审",s):
         return "review"
     # Examine an imperative in the first sentence separately from a later
