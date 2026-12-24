@@ -1,0 +1,191 @@
+"""Offline convergence for an existing, idle installation. No hook or trust edits.
+
+Run this file from an authenticated release with -I -S -B. The caller serializes
+upgrades, stops the observer and checks the controller is idle. Never install
+code from a project package. Keep all backups private, outside source control.
+"""
+import argparse
+from contextlib import redirect_stdout
+from io import BytesIO, StringIO
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import zipfile
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import install
+from examples import migrate_project as project
+from examples.switch import switch
+from zstack import __version__
+
+
+class ManualReview(ValueError):
+    """Files outside the supported automatic migration need attention."""
+
+
+def _check_rules(home):
+    # Full installation can retire skills and rewrite customized files.
+    # Compare only. In particular, never replace hard-linked provider rules.
+    base = home / ".pstack"
+    _, files = install.local_files()
+    expected = {base / n: data for n, data in files.items()}
+    for client, rules in ((".codex/skills", ".codex/AGENTS.md"),
+                          (".gemini/config/skills", ".gemini/GEMINI.md")):
+        skills = home / client
+        codex = client.startswith(".codex/")
+        skill = skills / "z-mode"
+        expected[home / rules] = install.rules(home / rules, skill, base)
+        if codex:
+            expected[skill / "agents/openai.yaml"] = install.SHORTCUT_POLICY
+        for name in ("harness-t3.md", "overlay.md", "aris.md", "aris_check.py"):
+            raw = (install.SKILL / name).read_bytes()
+            expected[skill / name] = raw.replace(b"<PSTACK_DIR>", base.as_posix().encode()).replace(
+                b"<ZMODE_DIR>", skill.as_posix().encode())
+        for name in install.SHORTCUTS:
+            path = skills / name / "SKILL.md"
+            if path.is_file() and install.SHORTCUT_MARKER.encode() not in path.read_bytes():
+                continue  # Installer leaves unrelated third-party skills alone.
+            expected[path] = install.shortcut(name, base, codex=codex)
+            if codex:
+                expected[path.parent / "agents/openai.yaml"] = install.SHORTCUT_POLICY
+    if any(not p.is_file() or p.read_bytes() != raw for p, raw in expected.items()):
+        raise ManualReview()
+
+
+def _render(home):
+    # Use the real --sync implementation in a disposable profile. No user
+    # profile writes during preflight, even for a version that adds files.
+    prefix = Path(".zstack/runtime")
+    launchers = [Path(d) / "z-mode/SKILL.md" for d in (".codex/skills", ".gemini/config/skills")]
+    if set(switch(home, dry=True)) - {home / p for p in launchers}:
+        raise ManualReview()
+    install.sync(home, True)
+    template = (install.SKILL / "SKILL.md").read_text(encoding="utf-8")
+    with tempfile.TemporaryDirectory() as temp:
+        stage = Path(temp).resolve()
+        for rel in launchers:
+            (stage / rel).parent.mkdir(parents=True)
+            (stage / rel).write_bytes(template.replace("<PSTACK_DIR>", (stage / ".pstack").as_posix()).encode())
+        with redirect_stdout(StringIO()) as out:
+            install.sync(stage, False)
+        digest = json.loads(out.getvalue().splitlines()[-1])["sha256"]
+        desired = {home / p.relative_to(stage): p.read_bytes() for p in (stage / prefix).rglob("*") if p.is_file()}
+    for rel in launchers:
+        desired[home / rel] = template.replace("<PSTACK_DIR>", (home / ".pstack").as_posix()).encode()
+    return desired, digest
+
+
+def _bytes(p):
+    if p.resolve(strict=True) != p or install.is_link(p):
+        raise ManualReview()
+    return project._required(p)
+
+
+def _preflight(home, root):
+    _check_rules(home)
+    desired, digest = _render(home)
+    existing = {p: _bytes(p) for p in desired}
+    runtime = home / ".zstack/runtime/zstack"
+    if {p.name for p in runtime.glob("*.py")} != install.RUNTIME_FILES:
+        raise ManualReview()
+    preview = project.migrate(root)
+    _, target = project._upgrade(project._snapshot(root))
+    with zipfile.ZipFile(BytesIO(target[".zstack/v10.pyz"])) as z:
+        code = {n: z.read(n) for n in z.namelist() if n != "project.json"}
+    package = project._hash(code)
+    # A local manifest alone cannot establish the provenance of old code.
+    installed = {"__main__.py": code["__main__.py"]}
+    for name in install.RUNTIME_FILES:
+        if code["zstack/" + name] != desired[runtime / name]:
+            raise ValueError("release mismatch")
+        installed["zstack/" + name] = existing[runtime / name]
+    if installed != code and project._hash(installed) not in project._RELEASES:
+        raise ManualReview()
+    manifest = {"format": "zstack-runtime/1", "files": {
+        n: install.blob_id(existing[runtime / n]) for n in install.RUNTIME_FILES}}
+    if existing[runtime.parent / ".zstack-runtime.json"] != (json.dumps(
+            manifest, sort_keys=True, indent=2) + "\n").encode():
+        raise ManualReview()
+    changes = [p for p in desired if existing[p] != desired[p]]
+    result = dict(version=__version__, sha256=digest, package_sha256=package, applied=False,
+                  host_pending=len(changes), pending=len(changes) + len(preview["changes"]))
+    return result, existing, desired, changes
+
+
+def update(action, directory, home, backup=None):
+    if install.is_link(directory) or install.is_link(home):
+        raise ManualReview()
+    root = directory.resolve(strict=True)
+    home = home.resolve(strict=True)
+    report, before, target, changes = _preflight(home, root)
+    if action == "check" or not report["pending"]:
+        return report
+    if action != "apply" or backup is None:
+        raise ValueError("new backup required")
+    folder = project._private(backup, root)
+    folder.mkdir(mode=0o700)
+    for p in changes:
+        saved = folder / "host" / p.relative_to(home)
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        with saved.open("xb") as f:
+            f.write(before[p])
+            f.flush()
+            os.fsync(f.fileno())
+    done = []
+    migrated = False
+    try:
+        if any(_bytes(p) != raw for p, raw in before.items()):
+            raise ValueError("concurrent host change")
+        for p in changes:
+            if _bytes(p) != before[p]:
+                raise ValueError("concurrent file change")
+            project._write(p, target[p])
+            done.append(p)
+        migrated = project.migrate(root, apply=True, backup=folder / "project")["applied"]
+        after = _preflight(home, root)[0]
+        if after != dict(report, pending=0, host_pending=0):
+            raise ValueError("postflight failed")
+        return dict(after, applied=True)
+    except BaseException:
+        try:
+            if migrated:
+                project.migrate(root, apply=True, rollback=folder / "project")
+        finally:
+            conflicts = []
+            for p in reversed(done):
+                try:
+                    raw = _bytes(p)
+                    if raw == target[p]:
+                        project._write(p, before[p])
+                    elif raw != before[p]:
+                        conflicts.append(p)
+                except (OSError, ValueError):
+                    conflicts.append(p)
+            if conflicts:
+                raise ManualReview()
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["check", "apply"])
+    parser.add_argument("--directory", type=Path, required=True)
+    parser.add_argument("--home", type=Path, default=Path.home())
+    parser.add_argument("--backup", type=Path)
+    args = parser.parse_args()
+    try:
+        with redirect_stdout(StringIO()):
+            result = update(**vars(args))
+    except Exception as error:
+        print(json.dumps({"error": "manual_review" if isinstance(error, ManualReview) else "update_failed"}))
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

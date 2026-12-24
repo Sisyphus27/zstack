@@ -1,0 +1,333 @@
+"""One signed release, independent local installations. No remote project data."""
+import argparse
+import concurrent.futures
+from contextlib import contextmanager
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from examples import release_channel as channel
+from zstack.local_t3 import _open
+from zstack.journal import _root
+
+HOME = Path.home() / ".zstack"
+ROOT = Path(__file__).resolve().parents[1]
+PY = [sys.executable, "-I", "-S", "-B"]
+HOOKS = (".codex/hooks.json", ".agents/hooks.json")
+ENTRY = b"""import sys
+sys.stdout.reconfigure(encoding="utf-8")
+if sys.argv[1]=='watch' and '--once' not in sys.argv:
+    from examples.fleet import supervise
+    supervise(sys.argv[2:])
+else:
+    from examples.daily import main
+    raise SystemExit(main())
+"""
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def folder(root):
+    return HOME / "deploy" / sha(os.path.normcase(str(root)).encode())
+
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def save(path, data):
+    handle, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(json.dumps(data, sort_keys=True).encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def run(*args):
+    proc = subprocess.run([*PY, *args], stdin=subprocess.DEVNULL, capture_output=True,
+                          timeout=40, creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+    if proc.returncode:
+        raise ValueError("local check failed")
+    return json.loads(proc.stdout.splitlines()[-1])
+
+
+@contextmanager
+def lock(base):
+    # OS releases this lock if the process dies. Never remove another owner's lock.
+    with (base/"update.lock").open("a+b") as stream:
+        stream.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def hooks(root):
+    return {n: sha((root/n).read_bytes()) for n in HOOKS}
+
+
+def idle(cfg):
+    # Consult lifecycle metadata only. Include unfinished direct workers even
+    # when the last parent turn has already ended.
+    terminal = ("completed","failed","error","cancelled","canceled","aborted","interrupted","rolled_back")
+    with _open(Path(cfg["t3"])) as db:
+        db.create_function("workspace_key",1,_root)
+        sql = """SELECT t.thread_id FROM orchestration_v2_projection_threads t
+            JOIN projection_projects p ON p.project_id=t.project_id
+            WHERE workspace_key(p.workspace_root)=? AND p.deleted_at IS NULL
+            AND t.deleted_at IS NULL AND t.archived_at IS NULL"""
+        ids = {r[0] for r in db.execute(sql,(_root(cfg["root"]),))}
+        if cfg.get("parent") and cfg["parent"] not in ids:
+            return False
+        if cfg.get("maintenance") and cfg["maintenance"]!=cfg.get("parent"):
+            ids.discard(cfg["maintenance"])
+        for tid in list(ids):
+            for child,phase,delivery in db.execute("""SELECT child_thread_id,status,completion_delivery_state
+                      FROM orchestration_v2_projection_subagents WHERE thread_id=?""",(tid,)):
+                if phase in ("queued","preparing","starting","running","waiting") or (
+                        phase=="completed" and delivery in ("pending","queued")):
+                    return False
+                if child:
+                    ids.add(child)
+        for tid in ids:
+            row = db.execute("""SELECT status FROM orchestration_v2_projection_runs
+                      WHERE thread_id=? ORDER BY ordinal DESC LIMIT 1""",(tid,)).fetchone()
+            if row and row[0] not in terminal:
+                return False
+    return True
+
+
+def clean(repo):
+    require(channel._git(repo,"symbolic-ref","HEAD")==channel.MAIN and
+            not channel._git(repo,"status","--porcelain","--untracked-files=all"),
+            "expected a clean main checkout")
+
+
+def archive(repo, commit, dest):
+    # Take bytes from the signed tree, never from untracked or ignored files.
+    raw = channel._run(repo, "git", "archive", "--format=zip", commit)
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        for item in z.infolist():
+            name = item.filename
+            require(not Path(name).is_absolute() and ".." not in Path(name).parts and
+                    "\\" not in name and ":" not in name and
+                    (item.external_attr >> 28) != 10, "unsafe release member")
+        z.extractall(dest)
+
+
+def pack(src):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as z:
+        def put(name, data):
+            z.writestr(zipfile.ZipInfo(name), data, compress_type=zipfile.ZIP_DEFLATED)
+        put("__main__.py",ENTRY)
+        put("examples/__init__.py",b"")
+        for name in ("fleet","release_channel","daily"):
+            put("examples/"+name+".py",(src/"examples"/(name+".py")).read_bytes())
+        for p in sorted((src/"zstack").glob("*.py")):
+            put("zstack/"+p.name,p.read_bytes())
+    return buffer.getvalue()
+
+
+def options(cfg):
+    scope = ["--parent",cfg["parent"]] if cfg.get("parent") else ["--first-since",cfg["since"]]
+    return ["--directory",cfg["root"],"--t3-db",cfg["t3"],"--epoch",str(cfg["epoch"]),
+            "--revision",str(cfg["revision"]),*scope]
+
+
+def apply(base, cfg, commit):
+    repo, root = Path(cfg["repo"]), Path(cfg["root"])
+    with lock(base), tempfile.TemporaryDirectory() as tmp:
+        active = read(base/"active.json") if (base/"active.json").exists() else None
+        if active:
+            channel._ancestor(repo,active["commit"],commit)
+        clean(repo)
+        channel._ancestor(repo,"HEAD",commit)
+        require(hooks(root)==cfg["hooks"],"review changed hooks")
+        require(idle(cfg),"busy")
+        src = Path(tmp).resolve()
+        archive(repo,commit,src)
+        script = src/"examples/managed_update.py"
+        preview = run(script,"check","--directory",root)
+        payload = pack(src)
+        candidate = base/(commit+".pyz")
+        if not candidate.exists():
+            with candidate.open("xb") as stream:
+                stream.write(payload)
+        require(not candidate.is_symlink() and candidate.read_bytes()==payload,"observer changed")
+        check = run(candidate,"check",*options(cfg))
+        require(check["status"] in ("waiting_for_first_parent","bound","ready"),"invalid binding")
+        sample = run(candidate,"watch",*options(cfg),"--once")
+        require(sample.get("status") in ("ok","waiting_for_first_parent"),"observer probe failed")
+        clean(repo)
+        require(idle(cfg) and hooks(root)==cfg["hooks"],"busy")
+        # The reviewed hook dispatches via active.json. Fetching or advancing
+        # the source cannot by itself change the active observer.
+        if channel._git(repo,"rev-parse","HEAD")!=commit:
+            channel._git(repo,"merge","--ff-only","--no-edit",commit)
+        require(channel._git(repo,"rev-parse","HEAD")==commit,"source changed")
+        require(idle(cfg),"busy")
+        backup = base/("backup-"+str(time.time_ns()))
+        result = run(script,"apply","--directory",root,"--backup",backup)
+        require(result["pending"]==0 and all(result[k]==preview[k] for k in
+                ("version","sha256","package_sha256")),"incomplete migration")
+        receipt = dict(commit=commit,digest=sha(payload),installed=int(time.time()),
+                       **{k:result[k] for k in ("version","sha256","package_sha256")})
+        save(base/"active.json",receipt)
+        return receipt
+
+
+def probe(cfg, current):
+    repo = Path(cfg["repo"])
+    hint = channel.tip(repo,cfg["origin"])
+    require(hint,"no release")
+    if hint==current:
+        return None
+    return channel.fetch(repo,cfg["origin"],cfg["public"])
+
+
+def supervise(argv):
+    root = Path(argv[argv.index("--directory")+1]).resolve()
+    base = folder(root)
+    cfg = read(base/"profile.json")
+    require(Path(cfg["root"])==root,"wrong root")
+    log = dict(pid=os.getpid(), channel="checking")
+    future = pending = None
+    due = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        while True:
+            start = time.monotonic()
+            try:
+                current = read(base/"active.json")
+                if future and future.done():
+                    job, future = future, None
+                    due = start + 300
+                    pending = job.result()
+                    log.update(channel="verified" if pending else "current",checked=int(time.time()))
+                if pending:
+                    if not idle(cfg):
+                        log.update(channel="waiting_idle")
+                    else:
+                        target, pending = pending, None
+                        current = apply(base,cfg,target)
+                        log.update(channel="current")
+                if not future and not pending and start>=due:
+                    future = pool.submit(probe,cfg,current["commit"])
+            except Exception as err:
+                log.update(channel="retry",reason=type(err).__name__)
+                due = start + 120
+            try:
+                current = read(base/"active.json")
+                package = base/(current["commit"]+".pyz")
+                require(sha(package.read_bytes())==current["digest"],"invalid observer")
+                result = run(package,"watch",*argv,"--once")
+                log.update(observer=result["status"],commit=current["commit"],tick=int(time.time()))
+            except Exception:
+                log.update(observer="unavailable")
+            try:
+                if log["channel"]!="retry":
+                    log.pop("reason",None)
+                save(base/"health.json",log)
+            except OSError:
+                pass
+            time.sleep(max(1,15-(time.monotonic()-start)))
+
+
+def status(root):
+    base = folder(root)
+    cfg, active, health = [read(base/n) for n in ("profile.json","active.json","health.json")]
+    observer = base/(active["commit"]+".pyz")
+    check = run(observer,"check",*options(cfg)) if sha(observer.read_bytes())==active["digest"] else {}
+    require(active["commit"]==channel._git(Path(cfg["repo"]),"rev-parse","HEAD"),"source differs")
+    verify = run(Path(cfg["repo"])/"examples/managed_update.py","check","--directory",root)
+    age = int(time.time())-health.get("tick",0)
+    ok = (0<=age<60 and active["commit"]==health.get("commit") and
+          active["commit"]==channel._git(Path(cfg["repo"]),"rev-parse","HEAD")
+          and health.get("observer") in ("ok","waiting_for_first_parent")
+          and health.get("channel")=="current" and 0<=time.time()-health.get("checked",0)<420
+          and hooks(root)==cfg["hooks"] and not verify["pending"] and
+          all(active[k]==verify[k] for k in ("sha256","package_sha256","version")) and
+          (check.get("status")=="waiting_for_first_parent" or
+           (check.get("status")=="bound" and check.get("observation")=="ok")))
+    return dict(active,health=health,age=age,ok=ok,as_of=check.get("as_of"))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action",required=True)
+    publish = sub.add_parser("publish")
+    publish.add_argument("--origin")
+    enroll = sub.add_parser("enroll")
+    enroll.add_argument("--origin",required=True)
+    enroll.add_argument("--public",required=True)
+    enroll.add_argument("--maintenance-thread")
+    enroll.add_argument("--epoch",type=int,required=True)
+    enroll.add_argument("--revision",type=int,required=True)
+    enroll.add_argument("--t3-db",type=Path,default=Path.home()/".t3/userdata/statev2.sqlite")
+    group = enroll.add_mutually_exclusive_group(required=True)
+    group.add_argument("--parent")
+    group.add_argument("--first-since")
+    check = sub.add_parser("status")
+    for command in (enroll,check):
+        command.add_argument("--directory",type=Path,required=True)
+    a = parser.parse_args()
+    if a.action=="publish":
+        if not a.origin:
+            origins = {d["origin"] for f in (HOME/"deploy").glob("*/profile.json")
+                       for d in [read(f)] if Path(d["repo"])==ROOT}
+            require(len(origins)==1,"specify the reviewed origin")
+            a.origin = origins.pop()
+        private = HOME/"release-signing/release"
+        public = " ".join(private.with_suffix(".pub").read_text().split()[:2])
+        require(os.name=="posix" and not private.stat().st_mode & 0o077,"private signing file needed")
+        return dict(published=channel.publish(ROOT,a.origin,private,public))
+    root = a.directory.resolve(strict=True)
+    if a.action=="status":
+        return status(root)
+    cfg = dict(repo=str(ROOT),root=str(root),public=a.public,origin=a.origin,hooks=hooks(root),
+               t3=str(a.t3_db.resolve(strict=True)),epoch=a.epoch,revision=a.revision,
+               since=a.first_since,parent=a.parent,maintenance=a.maintenance_thread)
+    base = folder(root)
+    require(not (base/"active.json").exists(),"already enrolled")
+    if (base/"profile.json").exists():
+        require(read(base/"profile.json")==cfg,"enrollment differs")
+    clean(ROOT)
+    commit = channel.fetch(ROOT,a.origin,a.public)
+    require(commit==channel._git(ROOT,"rev-parse","HEAD"),"first enroll from the signed checkout")
+    base.mkdir(mode=0o700,parents=True,exist_ok=True)
+    require(base.resolve()==base,"linked enrollment directory")
+    save(base/"profile.json",cfg)
+    return apply(base,cfg,commit)
+
+
+if __name__=="__main__":
+    try:
+        answer = main()
+        print(json.dumps(answer))
+        raise SystemExit(0 if answer.get("ok",True) else 1)
+    except (ValueError,KeyError,IndexError,OSError,subprocess.SubprocessError) as error:
+        sys.exit("Deployment not confirmed: "+str(error))

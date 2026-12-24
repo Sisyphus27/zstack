@@ -13,8 +13,29 @@ import sys
 import time
 
 if __name__ == "__main__" and __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     sys.stdout.reconfigure(encoding="utf-8")
+    if len(sys.argv) > 2 and sys.argv[1] in ("watch", "hook", "check") and "--directory" in sys.argv:
+        # Keep the reviewed command stable. Enrolled projects run the installed
+        # release even when this checkout has an ordinary development commit.
+        import hashlib
+        import runpy
+        root = Path(sys.argv[sys.argv.index("--directory")+1]).resolve()
+        identity = hashlib.sha256(os.path.normcase(str(root)).encode()).hexdigest()
+        folder = Path.home()/".zstack"/"deploy"/identity
+        if (folder/"active.json").is_file():
+            try:
+                active = json.loads((folder/"active.json").read_bytes())
+                bundle = folder / (active["commit"] + ".pyz")
+                if bundle.parent.resolve()!=folder.resolve() or bundle.is_symlink() or (
+                        hashlib.sha256(bundle.read_bytes()).hexdigest()!=active["digest"]):
+                    raise ValueError("invalid installed observer")
+                runpy.run_path(str(bundle),run_name="__main__")
+            except Exception:
+                if sys.argv[1]!="hook":
+                    raise
+                print("{}")
+            raise SystemExit(0)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from zstack import auto, context, monitor
 from zstack.intake import _identifier, _unique
