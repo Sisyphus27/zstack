@@ -103,7 +103,7 @@ def main():
             p.add_argument("--interval",type=float,default=5)
         if op=="call":
             p.add_argument("operation",choices=("brief","dispatch","bind","ingest","verify","release",
-                                                "focus","propose","handoff","revise","record","update"))
+                                                "focus","propose","handoff","revise","amend","reconcile","record","update"))
             p.add_argument("--input",default="-",help="UTF-8 JSON file or - for stdin")
     args=parser.parse_args()
     db,pr,op=args.db,args.project,args.action

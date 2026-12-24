@@ -174,6 +174,38 @@ class MonitorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.call("release",task="export")
 
+    def test_only_opted_in_same_assignment_can_resume_to_review(self):
+        self.turn(1,"start")
+        ticket = self.child()
+        tick(self.ledger,self.binding)
+        self.call("handoff",to="next",reason="change provider")
+        owner = dict(A,controller="next",epoch=2)
+        binding = _prepare(self.ledger,owner,self.root,"main",self.t3,self.since)
+        tick(self.ledger,binding)
+        self.assertNotIn("baseline",self.call("status")["available"])
+        self.assertFalse(self.call("status")["check"])
+        tick(self.ledger,binding,ingest=True)
+        state = self.call("status")
+        self.assertEqual(state["check"],["baseline"])
+        self.assertNotIn("export",state["eligible"])
+        self.assertEqual(next(t for t in state["tasks"] if t["id"]=="baseline")["attempt"],ticket["attempt"])
+        tick(self.ledger,binding,ingest=True)
+        self.assertEqual(self.call("status")["cursor"],state["cursor"])
+
+    def test_new_child_turn_cannot_resolve_old_handoff(self):
+        self.turn(1,"start")
+        self.child()
+        tick(self.ledger,self.binding)
+        self.call("handoff",to="next",reason="change provider")
+        self.turn(2,"later success",thread="b")
+        owner = dict(A,controller="next",epoch=2)
+        binding = _prepare(self.ledger,owner,self.root,"main",self.t3,self.since)
+        tick(self.ledger,binding,ingest=True)
+        state = self.call("status")
+        self.assertEqual(next(t for t in state["tasks"] if t["id"]=="baseline")["state"],"reconciling")
+        self.assertNotIn("baseline",state["available"])
+        self.assertNotIn("export",state["eligible"])
+
     def test_guard_and_gap_cannot_silently_disappear_on_restart_or_handoff(self):
         self.assertEqual(health(self.call("status"))["observation"],"not_configured")
         for n in range(1,11):

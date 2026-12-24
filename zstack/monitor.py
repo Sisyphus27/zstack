@@ -1,5 +1,6 @@
 """Host-owned observation journal; never use it as project authority."""
 import datetime as dt
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
@@ -50,6 +51,8 @@ def current(conn, state, *, now=None):
 # This observational domain is initialized only by an explicit monitor command.
 # No observations advance the user's decision cursor or grant capabilities.
 _SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS z_turn_sources(
+        id INTEGER PRIMARY KEY, digest TEXT NOT NULL, renderer INTEGER NOT NULL, display TEXT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS z_watch(
         project TEXT, epoch INTEGER, binding TEXT NOT NULL, heartbeat REAL, ttl INTEGER,
         body TEXT NOT NULL, emitted TEXT NOT NULL, PRIMARY KEY(project,epoch))""",
@@ -61,7 +64,113 @@ _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS z_context(
         project TEXT, epoch INTEGER, provider TEXT, session TEXT, stamp TEXT, emitted_at TEXT,
         PRIMARY KEY(project,epoch,provider,session))""",
+    """CREATE TABLE IF NOT EXISTS z_delegations(
+        project TEXT, event TEXT, version INTEGER, origin TEXT, child TEXT, ordinal INTEGER,
+        revision INTEGER, epoch INTEGER, body TEXT NOT NULL, disposition TEXT NOT NULL,
+        PRIMARY KEY(project,event,version))""",
+    """CREATE INDEX IF NOT EXISTS z_child_runs ON z_delegations(project,origin,child,ordinal)""",
 )
+
+
+def _digest(value):
+    return hashlib.sha256(encode(value).encode()).hexdigest()[:32]
+
+
+def _delegations(conn, project, origin=None):
+    """Last version of each child turn. Reading a legacy database never migrates it."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='z_delegations'").fetchone():
+        return []
+    sql = """SELECT d.* FROM z_delegations d WHERE project=?
+             AND NOT EXISTS(SELECT 1 FROM z_delegations n WHERE n.project=d.project
+                            AND n.event=d.event AND n.version>d.version)"""
+    if origin:
+        return conn.execute(sql+" AND origin=? AND ordinal IS NOT NULL ORDER BY ordinal, rowid",
+                            (project,origin))
+    return conn.execute(sql+" AND disposition NOT IN ('adopt','reject','superseded')", (project,))
+
+
+def pending_delegations(conn, state):
+    """Keep raw local lookup references separate from the anonymous feedback index."""
+    events, sources = [], {}
+    for row in _delegations(conn,state["project"]):
+        detail = json.loads(row["body"])
+        sources[row["event"]] = dict(thread=row["child"], run=detail["run"],
+                                     parent=detail["parent"], parent_run=detail["owner"],
+                                     delegation_id=detail["link"], attempt=detail["attempt"])
+        events.append(dict(key=row["event"],ref="D-"+row["event"][:10],
+                           task=detail["task"],status=detail["status"],delivery=detail["delivery"],
+                           version=row["version"],disposition=row["disposition"],
+                           revision=row["revision"],epoch=row["epoch"],
+                           disposition_seq=detail.get("disposition_seq")))
+    order = ("gap","failed","unknown","completed","waiting","running")
+    events.sort(key=lambda e:(e["disposition"]!="pending",order.index(e["status"]),e["key"]))
+    return events, sources
+
+
+def _advance(conn, previous, disposition, **changes):
+    """Keep the observation history distinct from the trusted host's decision log."""
+    body = dict(json.loads(previous["body"]), **changes)
+    if disposition == "pending":
+        body.pop("disposition_seq",None)
+    row = dict(previous, version=previous["version"]+1, body=encode(body), disposition=disposition)
+    conn.execute("""INSERT INTO z_delegations VALUES
+        (:project,:event,:version,:origin,:child,:ordinal,:revision,:epoch,:body,:disposition)""", row)
+
+
+def _children_seen(conn, state, origin, parent, children, cursors):
+    """Capture metadata changes. Neither a child run nor an ACK is a verified result."""
+    project = state["project"]
+
+    def save(child, item, *, historical=False, gap=False):
+        thread, run = item["thread"], item["run"]
+        slot = [(t,s["attempt"]) for t,s in state["slots"].items()
+                if s.get("thread")==thread and s.get("attempt")]
+        task, attempt = slot[0] if len(slot)==1 and item.get("ordinal")==1 and not gap else (None,None)
+        # A replayed turn has no trustworthy parent-run or delivery metadata.
+        owner, link = item.get("parent_run"), item.get("delegation_id")
+        event = _digest([origin,thread,owner,link,run,attempt,gap])
+        if not historical and not gap:
+            child["event"] = event
+        delivery = item.get("delivery")
+        if delivery not in (None,"pending","queued","disposed","delivered","acknowledged","failed"):
+            delivery = "unknown"
+        body = dict(run=run,parent=parent,owner=owner,link=link,task=task,attempt=attempt,phase=item.get("delegation"),
+                    status="gap" if gap else item["status"],delivery=delivery)
+        prior = conn.execute("""SELECT * FROM z_delegations WHERE project=? AND event=?
+                              ORDER BY version DESC LIMIT 1""", (project,event)).fetchone()
+        if prior:
+            old = json.loads(prior["body"])
+            old.pop("disposition_seq",None)
+            if old != body:
+                _advance(conn,prior,"pending",**body)
+            return
+        if run and not gap and not historical:
+            placeholder = _digest([origin,thread,owner,link,None,None,False])
+            pending = conn.execute("""SELECT * FROM z_delegations WHERE project=? AND event=?
+                                    ORDER BY version DESC LIMIT 1""",(project,placeholder)).fetchone()
+            if pending and pending["disposition"] not in ("adopt","reject","superseded"):
+                _advance(conn,pending,"superseded")
+        conn.execute("INSERT INTO z_delegations VALUES (?,?,?,?,?,?,?,?,?,?)",
+                     (project,event,1,origin,thread,None if gap else item.get("ordinal"),
+                      state["revision"],state["epoch"],encode(body),"pending"))
+
+    for child in children:
+        thread = child["thread"]
+        cursor = cursors.get(thread)
+        for earlier in child.pop("history",[]):
+            if cursor and earlier["run"] == cursor[1]:
+                # Do not transfer the latest delegation's ACK to its predecessor.
+                previous = conn.execute("""SELECT * FROM z_delegations WHERE project=? AND event=?
+                                        ORDER BY version DESC LIMIT 1""",(project,cursor[2])).fetchone()
+                old = json.loads(previous["body"])
+                if old["status"] in ("running","waiting"):
+                    status = earlier["status"] if earlier["status"] == "failed" else "unknown"
+                    _advance(conn,previous,"pending",status=status)
+            else:
+                save(child,earlier,historical=True)
+        if child.get("gap"):
+            save(child,child,gap=True)
+        save(child,child)
 
 
 def _state(conn, binding):
@@ -77,7 +186,7 @@ def _state(conn, binding):
 def _trusted(conn, state):
     # A discussion candidate, a new side task, or a heartbeat is not a decision.
     return conn.execute("""SELECT seq,at FROM events WHERE project=? AND revision=?
-        AND kind IN ('init','revised','handoff','baseline','memo','accepted','held','execution')
+        AND kind IN ('init','revised','amended','handoff','baseline','memo','accepted','held','execution')
         ORDER BY seq DESC LIMIT 1""", (state["project"],state["revision"])).fetchone()
 
 
@@ -133,10 +242,19 @@ def health(status):
 def recent(conn, state, limit=3):
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='z_turns'").fetchone():
         return []
-    rows = conn.execute("""SELECT id,epoch,body FROM z_turns WHERE project=? AND revision=?
-                         ORDER BY id DESC LIMIT ?""", (state["project"],state["revision"],limit))
-    return [dict(json.loads(row["body"]), id=row["id"], epoch=row["epoch"], verified=False)
-            for row in rows]
+    joined=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='z_turn_sources'").fetchone()
+    extra="LEFT JOIN z_turn_sources s ON t.id=s.id" if joined else ""
+    display="s.display" if joined else "NULL"
+    rows=conn.execute(f"""SELECT t.id,t.epoch,t.body,{display} FROM z_turns t {extra}
+                           WHERE project=? AND revision=? ORDER BY t.id DESC LIMIT ?""",
+                      (state["project"],state["revision"],limit))
+    result=[]
+    for i,epoch,body,shown in rows:
+        item=dict(json.loads(body),id=i,epoch=epoch,verified=False)
+        if shown is not None:
+            item["text"]=shown
+        result.append(item)
+    return result
 
 
 def _prepare(db, actor, directory, parent, t3, since, *, guard=False, required_context=None):
@@ -174,6 +292,25 @@ def _prepare(db, actor, directory, parent, t3, since, *, guard=False, required_c
     return binding
 
 
+def _same_assignment(db, binding, status, row, child):
+    """Automatic takeover requires the original local binding and child turn."""
+    old = status["retired_attempts"].get(row["attempt"])
+    if (not old or old["thread"] != child["thread"] or old["task"] != row["id"]
+            or child.get("ordinal") != 1 or not child.get("run")
+            or sum(t.get("thread")==old["thread"] for t in status["tasks"]) != 1):
+        return False
+    with transaction(db,read=True) as conn:
+        watch = _row(conn,binding["project"],old["epoch"])
+    if not watch:
+        return False
+    source = json.loads(watch["binding"])
+    if any(source.get(k) != binding[k] for k in ("directory","parent","t3","revision")):
+        return False
+    prior = next((c for c in json.loads(watch["body"])["children"] if c["thread"]==old["thread"]),None)
+    return bool(prior and prior.get("run") and all(prior.get(k)==child.get(k)
+                for k in ("run","parent_run","delegation_id")))
+
+
 def _ingest(db, binding, observation):
     """Opt-in synchronization of existing direct bindings only. Never dispatch or verify."""
     from .runtime import apply
@@ -187,16 +324,51 @@ def _ingest(db, binding, observation):
         raise ValueError("stale observer")
     for row in status["tasks"]:
         thread = row.get("thread")
-        if (row["kind"] != "probe" or row["state"] not in ("running","review","accepted","missing")
+        if (row["kind"] != "probe" or row["state"] not in ("running","review","accepted","missing","reconciling")
                 or thread not in children or not row.get("attempt")):
             continue
         try:
+            child = children[thread]
+            takeover = row["state"] == "reconciling"
+            if takeover and not _same_assignment(db,binding,status,row,child):
+                continue
             snap = snapshot(binding["t3"],thread)
-            apply(db,"ingest",dict(project=project, task=row["id"], attempt=row["attempt"],
-                  snapshot=snap, observer_epoch=binding["epoch"]))
+            data = dict(project=project, task=row["id"], attempt=row["attempt"],snapshot=snap)
+            if takeover:
+                if (snap["thread"].get("runId") != child["run"] or
+                        (snap["thread"]["status"] == "completed" and child["status"] != "completed")):
+                    continue
+                apply(db,"reconcile",dict(data,controller=binding["controller"],epoch=binding["epoch"]))
+            else:
+                apply(db,"ingest",dict(data,observer_epoch=binding["epoch"]))
         except (ValueError,sqlite3.Error):
             observation["status"]="degraded"
             observation["issues"].append("绑定工单未能同步，请重新核对交付")
+
+
+def _capture(conn,state,binding,frame,source,observation):
+    """Keep the original a6 frame immutable. Its excerpt is not a source digest."""
+    project,parent,run=state["project"],binding["parent"],frame["run"]
+    old=conn.execute("""SELECT t.id,t.body,s.digest,s.renderer,s.display FROM z_turns t
+                        LEFT JOIN z_turn_sources s ON s.id=t.id
+                        WHERE project=? AND parent=? AND run=?""",(project,parent,run)).fetchone()
+    if old and (old["body"]!=encode(frame) or
+                (old["digest"] and source and old["digest"]!=source[0])):
+        observation["issues"].append("同一轮次的公开摘录或原文发生变化，旧记录待核")
+        observation["status"]="degraded"
+        return 0
+    # A legacy row without a fingerprint cannot retroactively prove identity.
+    if old and not old["digest"]:
+        return 0
+    if not old:
+        rowid=conn.execute("""INSERT INTO z_turns(project,revision,epoch,parent,run,at,body)
+                    VALUES(?,?,?,?,?,?,?)""", (project,state["revision"],state["epoch"],parent,
+                                               run,frame["at"],encode(frame))).lastrowid
+    else:
+        rowid=old["id"]
+    if source and (not old or (old["renderer"],old["display"])!=source[1:]):
+        conn.execute("INSERT OR REPLACE INTO z_turn_sources VALUES(?,?,?,?)",(rowid,*source))
+    return int(not old)
 
 
 def tick(db, binding, *, interval=10, ingest=False, now=None):
@@ -206,13 +378,18 @@ def tick(db, binding, *, interval=10, ingest=False, now=None):
     from .feedback import assess
     now = now or _now()
     project, epoch = binding["project"],binding["epoch"]
+    origin = _digest([project,binding["parent"],binding["t3"]])
     with transaction(db,read=True) as conn:
         _state(conn,binding)
         previous = _row(conn,project,epoch)
         if previous and previous["binding"]!=encode(binding):
             raise ValueError("monitor scope changed")
+        cursors = {r["child"]:(r["ordinal"],json.loads(r["body"])["run"],r["event"])
+                   for r in _delegations(conn,project,origin)}
+    sources={}
     try:
-        observation = observe(binding["t3"],binding["directory"],binding["parent"],since=binding["since"])
+        observation = observe(binding["t3"],binding["directory"],binding["parent"],
+                              since=binding["since"],child_cursors=cursors,sources=sources)
     except (OSError,sqlite3.Error,ValueError):
         if not previous:
             raise ValueError("cannot confirm T3 binding; no observation initialized") from None
@@ -226,9 +403,9 @@ def tick(db, binding, *, interval=10, ingest=False, now=None):
         if (row and (row["binding"]!=encode(binding) or not previous or
                      row["heartbeat"]!=previous["heartbeat"] or row["heartbeat"]>now.timestamp())):
             raise ValueError("concurrent or newer observation; discard stale poll")
-        if not row:
-            for ddl in _SCHEMA:
-                conn.execute(ddl)
+        for ddl in _SCHEMA:
+            conn.execute(ddl)
+        _children_seen(conn,state,origin,binding["parent"],observation["children"],cursors)
         prior = json.loads(row["body"]) if row else {}
         captured = 0
         frames = observation.pop("excerpts")
@@ -240,17 +417,13 @@ def tick(db, binding, *, interval=10, ingest=False, now=None):
             if observation["status"]=="ok":
                 observation["status"]="degraded"
         for frame in frames:
-            old = conn.execute("SELECT body FROM z_turns WHERE project=? AND parent=? AND run=?",
-                               (project,binding["parent"],frame["run"])).fetchone()
-            if old:
-                if old["body"]!=encode(frame):
-                    observation["issues"].append("同一轮次的公开摘录发生变化，旧记录待核")
-                    observation["status"]="degraded"
-                continue
-            conn.execute("""INSERT INTO z_turns(project,revision,epoch,parent,run,at,body)
-                VALUES(?,?,?,?,?,?,?)""", (project,state["revision"],epoch,binding["parent"],
-                                           frame["run"],frame["at"],encode(frame)))
-            captured += 1
+            captured+=_capture(conn,state,binding,frame,sources.pop(frame["run"],None),observation)
+        # A replacement consisting entirely of code or quotes has no display.
+        for run in sources:
+            if conn.execute("SELECT 1 FROM z_turns WHERE project=? AND parent=? AND run=?",
+                            (project,binding["parent"],run)).fetchone():
+                observation["issues"].append("原公开摘录已不可见，旧记录待核")
+                observation["status"]="degraded"
         trusted = _trusted(conn,state)
         count=conn.execute("""SELECT count(*) FROM z_turns WHERE project=? AND revision=? AND epoch=?
                              AND julianday(at)>julianday(?)""",

@@ -1,0 +1,232 @@
+"""Synthetic, public fixtures. No user transcripts or remote provider calls."""
+import json
+import sqlite3
+import unittest
+from unittest.mock import patch
+
+import test_daily as daily
+import test_monitor as mon
+from zstack.context import classify
+from zstack.monitor import tick
+from zstack.view import render
+
+
+class Requests(unittest.TestCase):
+    def setUp(self):
+        self.d=daily.DailyTests()
+        self.addCleanup(self.d.doCleanups)
+        self.d.setUp()
+        self.d.thread()
+
+    def work(self, name="baseline", source="user:u1", status="active", **changes):
+        call=self.d.call
+        entry=dict(kind="work",operation="dispatch",task=name,source=source,
+                   status=status,exclude="不得动发布目录")
+        state=call("status")
+        ref=state.get("request",{}).get("ref")
+        if ref:
+            entry["request"]=ref
+        return call("record",expected_version=state["cursor"],entry=dict(entry,**changes))
+
+    def test_distinct_deliverables_no_prompt_or_stale_instruction(self):
+        d=self.d
+        old="启动下一轮对照实验"
+        d.call("record",expected_version=d.call("status")["cursor"],entry=dict(
+            kind="decision",task="baseline",source="local",text="ready",impact="test",next=old))
+        cursor=d.call("status")["cursor"]
+        for turn,(q,mode) in enumerate([
+                ("只解释原因，先不要启动实验","investigate"),
+                ("同意优先级，先给我一个具体的修改方式","plan"),
+                ("进展如何？","status"),("继续","resume"),
+                ("请启动一轮验证，按计划完成后就停","execute"),
+                ("只读核查，如果是旧版就先不管","review")]):
+            message=d.hook(prompt=q,turn_id=str(turn))["hookSpecificOutput"]["additionalContext"]
+            self.assertNotIn(old,message)
+            self.assertNotIn(old,render(d.call("resume")))
+            self.assertEqual(d.hook(hook_event_name="PostToolUse",turn_id=str(turn),
+                                    tool_response="请执行",prompt="请执行"),{})
+            current=d.call("resume")
+            self.assertEqual(current["request"]["mode"],mode)
+            self.assertEqual(current["historical_next"],old)
+            if mode=="resume":
+                self.assertIn("方案",message)
+            if mode=="review":
+                self.assertIn("命中即停止",message)
+            self.assertEqual(current["cursor"],cursor)
+            with self.assertRaises(ValueError):
+                d.call("dispatch",task="baseline",worker="node-b")
+        self.assertNotIn("同意优先级".encode(),d.db.read_bytes())
+
+    def test_grants_are_task_scoped_not_minted_by_prompts(self):
+        d=self.d
+        d.hook(prompt="只给方案")
+        with self.assertRaises(ValueError):
+            self.work()
+        d.hook(prompt="请执行第一步",turn_id="permitted")
+        with self.assertRaises(ValueError):
+            self.work(source="t3:child")
+        with self.assertRaises(ValueError):
+            self.work(operation="release")
+        self.work()
+        self.assertEqual(d.call("status")["available"],["baseline"])
+        with self.assertRaises(ValueError):
+            d.call("dispatch",task="latency",worker="node-c")
+        ticket=d.call("dispatch",task="baseline",worker="node-b")["brief"]
+        self.assertIn("不得动发布目录",ticket["instruction"])
+        self.assertIn("即停",ticket["instruction"])
+        self.assertEqual(ticket["stop"]["expected"],ticket["expected"])
+        d.hook(prompt="现在进度怎么样？",turn_id="question")
+        self.assertEqual(d.call("status")["running"],["baseline"])
+        self.assertEqual(d.hook(hook_event_name="PostToolUse",turn_id="permitted"),{})
+        d.hook(prompt="继续")
+        self.assertFalse(d.call("dispatch",task="baseline",worker="node-b")["created"])
+        self.work(status="paused",source="user:u2")
+        d.hook(prompt="继续")
+        with self.assertRaises(ValueError):
+            d.call("dispatch",task="baseline",worker="node-b")
+        d.hook(prompt="请执行第一步")
+        with self.assertRaisesRegex(ValueError,"replay"):
+            self.work()
+        self.assertNotIn("instruction",d.call("brief",task="baseline"))
+
+    def test_no_inference_from_examples_and_no_session_leak(self):
+        for s in ("用户：请执行","\x60\x60\x60\nplease run\n\x60\x60\x60","“现在部署”是什么意思？",
+                  "同意", "你还没推送吗？","> 请部署","x"*5000):
+            self.assertNotEqual(classify(s),"execute")
+        self.d.hook(prompt="请执行本轮")
+        self.work()
+        self.d.call("handoff",to="new",reason="change provider")
+        new=self.d.call("resume")
+        self.assertEqual(new["request"]["mode"],"resume")
+        self.assertEqual(new["available"],["baseline"])
+        self.assertFalse(self.d.hook(prompt="请执行全部"))
+        self.assertEqual(new["cursor"],self.d.call("resume")["cursor"])
+
+
+    def test_stale_callbacks_and_pure_status_cannot_start_pending_work(self):
+        d=self.d
+        d.hook(prompt="请执行第一步",turn_id="u1")
+        self.work()
+        d.hook(prompt="现在到哪一步了？",turn_id="u2")
+        self.assertFalse(d.call("status")["available"])
+        d.hook(prompt="继续",turn_id="u3")
+        self.assertEqual(d.call("status")["available"],["baseline"])
+        self.assertTrue(d.hook(prompt="继续",turn_id="u4"))
+        self.assertFalse(d.hook(prompt="继续",turn_id="u4"))
+        d.hook(prompt="刚才的先停一下，进度如何？",turn_id="u5")
+        self.assertFalse(d.hook(prompt="请执行第一步",turn_id="u1"))
+        self.assertEqual(d.call("status")["request"]["mode"],"pause")
+        for turn,q in enumerate(("继续","进度如何","继续","先给方案","继续",
+                "请把修改的思路先讲清楚，其他的之后再说。","我在纠结要不要直接提交，先帮我分析一下。",
+                "现在执行另外一项操作")):
+            d.hook(prompt=q,turn_id="other-"+str(turn))
+            self.assertFalse(d.call("status")["available"])
+            with self.assertRaises(ValueError):
+                d.call("dispatch",task="baseline",worker="node-b")
+        self.work(name="latency",source="user:new")
+        self.assertEqual(d.call("status")["available"],["latency"])
+        d.hook(prompt="先暂停")
+        d.call("handoff",to="second",reason="switch")
+        self.assertFalse(d.call("resume")["available"])
+
+    def test_new_user_boundary_invalidates_admin_read_even_when_cursor_did_not_move(self):
+        d=self.d
+        d.hook(prompt="现在执行第一项",turn_id="1")
+        first=d.call("status")
+        d.hook(prompt="现在执行第二项",turn_id="2")
+        self.assertEqual(first["cursor"],d.call("status")["cursor"])
+        with self.assertRaisesRegex(ValueError,"changed request"):
+            self.work(request=first["request"]["ref"])
+        self.assertFalse(d.call("status")["available"])
+
+    def test_amend_only_expires_affected_work(self):
+        d=self.d
+        d.hook(prompt="现在执行两步")
+        self.work()
+        self.work(name="latency")
+        import copy
+        plan=copy.deepcopy(daily.PLAN)
+        plan["tasks"][1]["inputs"]={"file":"v2"}
+        d.call("amend",plan=plan,expected_version=d.call("status")["cursor"],reason="new input")
+        state=d.call("resume")
+        self.assertEqual(state["work"]["baseline"]["status"],"expired")
+        self.assertEqual(state["available"],["latency"])
+        self.assertTrue(d.call("dispatch",task="latency",worker="node-c")["created"])
+
+
+class Provenance(unittest.TestCase):
+    def setUp(self):
+        self.m=mon.MonitorTests()
+        self.addCleanup(self.m.doCleanups)
+        self.m.setUp()
+        self.original="## Heading\n"+"a"*1300
+        self.m.turn(1,self.original)
+        self.poll()
+
+    def poll(self):
+        return tick(self.m.ledger,self.m.binding)
+
+    def replace(self,text):
+        with self.m.db as db:
+            db.execute(f"UPDATE {mon.P}messages SET payload_json=?",(json.dumps(dict(text=text)),))
+
+    def test_full_source_change_beyond_excerpt_is_detected(self):
+        self.replace(self.original+"x")
+        self.assertEqual(self.poll()["status"],"degraded")
+        self.replace("    code")
+        self.assertEqual(self.poll()["status"],"degraded")
+
+    def test_new_display_preserves_bytes_and_legacy_unknown_identity(self):
+        with sqlite3.connect(self.m.ledger) as db:
+            before=db.execute("select body from z_turns").fetchone()
+            with patch("zstack.observe._display",return_value=(2,"Other heading")):
+                self.assertEqual(self.poll()["status"],"ok")
+            self.assertEqual(self.m.call("resume")["discussion_excerpts"][0]["text"],"Other heading")
+            self.assertEqual(before,db.execute("select body from z_turns").fetchone())
+            db.execute("DROP TABLE z_turn_sources")
+            self.m.call("resume")
+            self.assertIsNone(db.execute("select 1 from sqlite_master where name='z_turn_sources'").fetchone())
+            self.assertEqual(self.poll()["captured"],0)
+            self.assertEqual(db.execute("select count(*) from z_turn_sources").fetchone()[0],0)
+
+    def test_status_plan_pause_and_replay_cannot_start_already_issued_order(self):
+        from types import SimpleNamespace
+        from zstack.context import respond
+        from zstack.executor import execute
+        from zstack.local_t3 import snapshot
+        m=self.m
+        ticket=m.child()
+        tick(m.ledger,m.binding,ingest=True)
+        m.call("verify",source="raw",facts={"same_input":True},**ticket)
+        args=SimpleNamespace(directory=m.root,db=m.ledger,parent="main",provider="codex",
+                             session="root",**mon.A)
+
+        def submit(turn,prompt):
+            return respond(args,dict(cwd=str(m.root),session_id="root",turn_id=turn,
+                                     hook_event_name="UserPromptSubmit",prompt=prompt))
+
+        def enroll(source):
+            state=m.call("status")
+            m.call("record",expected_version=state["cursor"],entry=dict(kind="work",task="export",
+                   operation="release",status="active",source=source,request=state["request"]["ref"]))
+
+        submit("a","请执行一次导出")
+        enroll("user:approved")
+        m.call("release",task="export")
+        calls=[]
+        def launch():
+            return execute(m.ledger,dict(mon.A,task="export"),
+                           handlers={("study",1,"export"):lambda:calls.append(1) or dict(ok=True)},
+                           refresh=lambda row:snapshot(m.t3,row["thread"]),
+                           remeasure=lambda row:dict(source="raw",facts={"same_input":True}))
+
+        for i,prompt in enumerate(("进度如何？","请给方案","继续","暂停一下","继续","请执行其他工作")):
+            submit(str(i),prompt)
+            self.assertEqual(submit("a","请执行一次导出"),{})
+            with self.assertRaisesRegex(ValueError,"work boundary"):
+                launch()
+            self.assertFalse(calls)
+        submit("b","请执行一次导出")
+        enroll("user:confirmed")
+        self.assertTrue(launch()["started"])
+        self.assertEqual(calls,[1])

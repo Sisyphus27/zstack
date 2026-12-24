@@ -6,6 +6,7 @@ code from a project package. Keep all backups private, outside source control.
 """
 import argparse
 from contextlib import redirect_stdout
+from hashlib import sha256
 from io import BytesIO, StringIO
 import json
 import os
@@ -19,12 +20,16 @@ if __name__ == "__main__":
 
 import install
 from examples import migrate_project as project
-from examples.switch import switch
+from examples.switch import check_launcher, switch
 from zstack import __version__
 
 
 class ManualReview(ValueError):
     """Files outside the supported automatic migration need attention."""
+
+
+# 1df4592, skills/z-mode/harness-t3.md before expanding <PSTACK_DIR>.
+_A6_MAPPING = "44c3a4aa933fac7a16591c5cb8dcbc429e50cc2dd8d6eccbc0489af769ff5503"
 
 
 def _check_rules(home):
@@ -33,6 +38,7 @@ def _check_rules(home):
     base = home / ".pstack"
     _, files = install.local_files()
     expected = {base / n: data for n, data in files.items()}
+    mappings = {}
     for client, rules in ((".codex/skills", ".codex/AGENTS.md"),
                           (".gemini/config/skills", ".gemini/GEMINI.md")):
         skills = home / client
@@ -43,7 +49,8 @@ def _check_rules(home):
             expected[skill / "agents/openai.yaml"] = install.SHORTCUT_POLICY
         for name in ("harness-t3.md", "overlay.md", "aris.md", "aris_check.py"):
             raw = (install.SKILL / name).read_bytes()
-            expected[skill / name] = raw.replace(b"<PSTACK_DIR>", base.as_posix().encode()).replace(
+            fileset = mappings if name == "harness-t3.md" else expected
+            fileset[skill / name] = raw.replace(b"<PSTACK_DIR>", base.as_posix().encode()).replace(
                 b"<ZMODE_DIR>", skill.as_posix().encode())
         for name in install.SHORTCUTS:
             path = skills / name / "SKILL.md"
@@ -54,6 +61,7 @@ def _check_rules(home):
                 expected[path.parent / "agents/openai.yaml"] = install.SHORTCUT_POLICY
     if any(not p.is_file() or p.read_bytes() != raw for p, raw in expected.items()):
         raise ManualReview()
+    return mappings
 
 
 def _render(home):
@@ -86,9 +94,24 @@ def _bytes(p):
 
 
 def _preflight(home, root):
-    _check_rules(home)
+    mappings = _check_rules(home)
     desired, digest = _render(home)
+    desired.update(mappings)
     existing = {p: _bytes(p) for p in desired}
+    # Validate the same bytes we back up, including both launchers. Only
+    # the exact a6 mapping expanded for this home can be replaced.
+    prefix = (home / ".pstack").as_posix()
+    base = prefix.encode()
+    for path, target in mappings.items():
+        entry = path.with_name("SKILL.md")
+        if check_launcher(entry, prefix, desired[entry]) != existing[entry]:
+            raise ManualReview()
+        old = existing[path]
+        if old != target:
+            template = old.replace(base, b"<PSTACK_DIR>")
+            if (template.replace(b"<PSTACK_DIR>", base) != old or
+                    sha256(template).hexdigest() != _A6_MAPPING):
+                raise ManualReview()
     runtime = home / ".zstack/runtime/zstack"
     if {p.name for p in runtime.glob("*.py")} != install.RUNTIME_FILES:
         raise ManualReview()

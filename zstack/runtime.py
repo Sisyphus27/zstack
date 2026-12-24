@@ -3,10 +3,10 @@ import json
 from uuid import uuid4
 
 from .intake import collect, confirms
-from .plan import encode, key, text, validate
+from .plan import amendment, dependents, encode, fields, key, text, validate
 from .semantics import assess
 from .storage import transaction
-from .view import brief, card, confirmed, index, view
+from .view import card, confirmed, index, view
 
 
 def _new(project, controller, plan, rev=1, epoch=1):
@@ -38,19 +38,15 @@ def _attempt(state, data):
 
 def _hold(state, task, reason):
     # Invalidate descendants even if a later page contradicts a previously verified result.
-    state["slots"][task].pop("delivery_pending", None)
+    if state["slots"][task].pop("delivery_pending", None):
+        state["slots"][task]["pending_stop"] = True
     state["slots"][task].update(state="held", reason=reason)
-    affected = {task}
-    for _ in range(len(state["slots"])):
-        before = len(affected)
-        for t in state["plan"]["tasks"]:
-            if affected.intersection(t["requires"]):
-                affected.add(t["id"])
-        if len(affected) == before:
-            break
+    affected = dependents(state["plan"], {task})
     for name in affected-{task}:
         s = state["slots"][name]
-        if s["state"] in ("accepted","running","review"):
+        if s["state"] in ("accepted","running","review","reconciling"):
+            if s["state"] in ("running","reconciling") or s.get("delivery_pending"):
+                s["pending_stop"] = True
             s.pop("delivery_pending", None)
             s.update(state="invalid",reason="前置条件发生变化，原工单失效")
         if s["state"] == "issued":
@@ -100,7 +96,8 @@ def _receive_retired(conn, state, spec, data, note):
 def _receive(conn, state, data, note):
     """Gather claims from a bound public thread. Never treat a claim as verification."""
     spec, slot = _task(state, data)
-    if key(data.get("attempt")) != slot.get("attempt"):
+    if (key(data.get("attempt")) != slot.get("attempt") or slot["state"] == "reconciling"
+            or slot["state"] == "invalid" and slot.get("pending_stop")):
         return _receive_retired(conn, state, spec, data, note)
     name = spec["id"]
     if not slot.get("thread") or slot["state"] == "invalid":
@@ -153,6 +150,12 @@ def _receive(conn, state, data, note):
             slot["incomplete_facts"] = missing
     status = snap["thread"]["status"]
     done = page["terminal"] and not page["incomplete"]
+    if slot["state"] == "held":
+        # A negative observation can arrive before the worker has stopped.
+        if not done:
+            slot["pending_stop"] = True
+        elif slot.pop("pending_stop", None):
+            note("stopped", name, dict(attempt=slot["attempt"],status=status))
     if page["terminal"] and status != "completed" and slot["state"] in ("running","missing"):
         slot["terminal_failed"] = True
     valid = (slot.get("result") and confirms(page, status, slot["source"])
@@ -247,12 +250,67 @@ def _release(conn, state, data, note):
     return dict(created=True, order=order)
 
 
+def _reconcile(conn, state, data, note):
+    """Adopt only the original attempt, using a fresh matching T3 observation."""
+    from .record import _memory
+    fields(data, ("project","controller","epoch","task","attempt","snapshot"))
+    spec, slot = _attempt(state, data)
+    if slot["state"] != "reconciling" and not slot.get("pending_stop"):
+        raise ValueError("no pending handoff for this attempt")
+    snap, attempt = data["snapshot"], slot["attempt"]
+    thread = slot.get("thread")
+    if not thread and isinstance(snap, dict) and isinstance(snap.get("thread"), dict):
+        thread = snap["thread"].get("threadId")
+    page = collect(snap, thread=thread, attempt=attempt)
+    if page["incomplete"] or (not slot.get("thread") and not page["reports"]):
+        raise ValueError("incomplete or unconfirmed original work; do not redispatch")
+    if slot.get("pending_stop"):
+        if not page["terminal"]:
+            raise ValueError("original work is still active")
+        slot.pop("pending_stop")
+        state.get("retired_attempts", {}).pop(attempt, None)
+        note("stopped",spec["id"],dict(attempt=attempt,thread=thread,status=snap["thread"]["status"]))
+        return dict(received=0,incomplete=False,task=card(state,spec))
+    if not confirmed(state).issuperset(spec["requires"]):
+        raise ValueError("handoff prerequisites no longer confirmed")
+    if any(r["attempt"] == attempt for r in _memory(conn, state)["late_counters"]):
+        raise ValueError("review the late counter before taking over")
+    state.get("retired_attempts", {}).pop(attempt, None)
+    slot.update(state="running",thread=thread)
+    slot.pop("reason", None)
+    note("reconciled",spec["id"],dict(attempt=attempt,thread=thread,status=snap["thread"]["status"]))
+    return _receive(conn, state, data, note)
+
+
+def _amend(conn, state, data, note):
+    """Same revision and order keys. Only a changed probe lineage needs fresh evidence."""
+    from .record import _cursor
+    fields(data, ("project","controller","epoch","expected_version","plan","reason"))
+    if encode(data["expected_version"]) != encode(_cursor(conn,state)):
+        raise ValueError("stale project version; read resume before deciding again")
+    why = text(data["reason"], "reason")
+    affected = sorted(amendment(state["plan"], data["plan"]))
+    prior = {name:state["slots"][name] for name in affected}
+    if any(s["state"] in ("running","reconciling","issued") or s.get("pending_stop")
+           or s.get("delivery_pending") for s in prior.values()):
+        raise ValueError("cannot amend active work or an issued action")
+    for name in affected:
+        state["slots"][name] = {"state":"ready"}
+    state.update(plan=data["plan"], decision=why)
+    note("amended",None,dict(reason=why,affected=affected,plan=data["plan"],prior=prior))
+    return dict(committed=True, affected=affected, cursor=_cursor(conn,state))
+
+
 def _change(conn, state, action, d, note):
     if action=="ingest":
         if "observer_epoch" in d and d["observer_epoch"]!=state["epoch"]:
             raise ValueError("expired observation")
         return _receive(conn,state,d,note)
     _authority(state,d)
+    if action=="reconcile":
+        return _reconcile(conn, state, d, note)
+    if action=="amend":
+        return _amend(conn, state, d, note)
     if action=="focus":
         state["focus"] = text(d.get("topic"),"topic") if d.get("topic") is not None else None
         note("focus",None,{"topic":state["focus"]})
@@ -270,8 +328,8 @@ def _change(conn, state, action, d, note):
                 note("superseded",k,dict(attempt=s.pop("attempt")))
                 s.pop("thread",None)
             elif s["state"]=="running":
-                note("superseded",k,dict(attempt=s["attempt"]))
-                state["slots"][k] = dict(state="missing",failed=s.get("failed",[]),reason="交接时原工单仍在途，须核对后再派")
+                note("reconcile_pending",k,dict(attempt=s["attempt"]))
+                s.update(state="reconciling",reason="交接时原工单仍在途，先核对原线程，勿重派")
         note("handoff",None,dict(to=who,**state["handoff"]))
         return view(state)
     if action=="revise":
@@ -300,18 +358,18 @@ def _change(conn, state, action, d, note):
             note("parked",p["parent"],p)
         return dict(state="parked",proposal=p)
     if action=="dispatch":
-        from .record import require_clear
+        from .record import require_clear, task_brief
         spec, slot = _task(state,d)
         require_clear(conn,state,spec["id"])
         worker = key(d.get("worker"))
         if slot["state"]=="running" and slot["worker"]==worker:
-            return dict(created=False,brief=brief(state,spec["id"]))
+            return dict(created=False,brief=task_brief(conn,state,spec["id"]))
         if worker not in card(state,spec).get("workers",[]):
             raise ValueError("not dispatchable, unauthorized worker or exhausted retry")
         new = dict(state="running",attempt=uuid4().hex,worker=worker,failed=slot.get("failed",[]))
         state["slots"][spec["id"]] = new
         note("dispatch",spec["id"],new)
-        return dict(created=True,brief=brief(state,spec["id"]))
+        return dict(created=True,brief=task_brief(conn,state,spec["id"]))
     if action=="bind":
         spec, slot = _attempt(state,d)
         thread = text(d.get("thread"),"thread")

@@ -1,5 +1,6 @@
 """Offline checks on a disposable profile and synthetic, dynamically pinned release."""
 from contextlib import redirect_stdout
+from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
@@ -14,6 +15,7 @@ import install
 from examples import managed_update, migrate_project
 from examples.bundle import bundle
 from examples.rehearse import PLAN
+from examples.switch import V10_1A6
 from zstack.project import activate
 
 
@@ -107,7 +109,48 @@ class ManagedUpdateTests(unittest.TestCase):
         self.assertFalse(self.backup.exists())
         self.assertEqual(self.snapshot(), before)
 
+    def prior_rules(self):
+        # Synthetic pin, independent of git history and of the installed home.
+        template = b"prior <PSTACK_DIR>/one <PSTACK_DIR>/two\n"
+        pin = patch.object(managed_update, "_A6_MAPPING", sha256(template).hexdigest())
+        pin.start()
+        self.addCleanup(pin.stop)
+        prefix = (self.home / ".pstack").as_posix()
+        desired = {}
+        for client in (".codex/skills", ".gemini/config/skills"):
+            directory = self.home / client / "z-mode"
+            for name, content in (("SKILL.md", V10_1A6.encode()), ("harness-t3.md", template)):
+                path = directory / name
+                desired[path] = path.read_bytes()
+                path.write_bytes(content.replace(b"<PSTACK_DIR>", prefix.encode()))
+        return desired
+
+    def test_prior_rules_migrate_together_and_reject_unknown_changes(self):
+        desired = self.prior_rules()
+        before = self.snapshot()
+        prefix = (self.home / ".pstack").as_posix().encode()
+        for path in desired:
+            for custom in (before[path] + b"local", before[path].replace(prefix, b"<PSTACK_DIR>")):
+                path.write_bytes(custom)
+                edited = self.snapshot()
+                with self.assertRaises(ValueError):
+                    self.update()
+                self.assertFalse(self.backup.exists())
+                self.assertEqual(self.snapshot(), edited)
+            path.write_bytes(before[path])
+        self.assertEqual(self.update("check")["host_pending"],
+                         2 + sum(before[p] != target for p, target in desired.items()))
+        self.assertEqual(self.snapshot(), before)
+        self.assertTrue(self.update()["applied"])
+        for path, target in desired.items():
+            self.assertEqual(path.read_bytes(), target)
+            if before[path] != target:
+                backup = self.backup / "host" / path.relative_to(self.home)
+                self.assertEqual(backup.read_bytes(), before[path])
+        self.assertEqual(self.update("check")["pending"], 0)
+
     def test_postflight_failure_rolls_back_both_layers(self):
+        self.prior_rules()
         before = self.snapshot()
         preflight = managed_update._preflight
 

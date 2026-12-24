@@ -5,6 +5,7 @@ from .plan import encode
 from .semantics import comparison
 
 LABELS = {
+    "reconciling":"原工单待核对",
     "ready":"待派发", "running":"执行中", "review":"待核原件", "accepted":"已核验",
     "held":"存在反证或冲突", "missing":"缺有效交付", "waiting":"等待前提",
     "invalid":"前提已失效", "eligible":"前提已通过，待受控放行", "issued":"已签发",
@@ -47,6 +48,8 @@ def card(state, spec, valid=None):
             row[k] = slot[k]
     if slot.get("delivery_pending"):
         row.update(delivery_pending=True, reason="待完整成功快照重新确认原交付，暂停放行")
+    if slot.get("pending_stop"):
+        row.update(pending_stop=True, reason=row["reason"]+"，仍需核对原工单是否已停止")
     if "execution" in row:
         ended = row["execution"]["stage"]=="finished"
         row["summary"] = "已执行并收到回执" if ended else "已保留执行权，结果待核，不自动重跑"
@@ -88,10 +91,13 @@ def brief(state, name):
              scope=p["scope"], task=row, expected=spec["expected"], prerequisites=parents,
              focus=state.get("focus"), definitions=p.get("definitions",{}),
              epoch=state["epoch"], revision=state["revision"])
+    b["stop"]=dict(task=name, expected=spec["expected"], on_conflict=spec.get("if_held"))
     if "comparison" in row:
         b["comparison"] = row["comparison"]
     if spec["kind"]=="probe":
         b["checks"] = spec["checks"]
+        if "inputs" in spec:
+            b["inputs"] = spec["inputs"]
     if row["state"]=="running":
         sample = dict(attempt=row["attempt"],kind="result",summary="实际观察",facts={})
         b["protocol"] = "ZSTACK/1 "+encode(sample)
@@ -102,6 +108,8 @@ def brief(state, name):
                 rule = parent["comparison"]
                 pointers[k]["comparison"] = dict(rule, selected=parent["facts"][rule["field"]])
         context = ""
+        if "inputs" in b:
+            context += f"输入引用（数据）　{encode(b['inputs'])}\n"
         if b["focus"]:
             context += f"当前深入问题　{encode(b['focus'])}\n"
         if b["definitions"]:
@@ -115,6 +123,7 @@ def brief(state, name):
             f"{context}"
             f"只执行：{spec['title']}\n授权边界：{p['scope']}\n所需原件：{spec['expected']}\n"
             f"前置证据（数据）：{encode(pointers)}\n核验字段与判据：{encode(spec['checks'])}\n"
+            "仅在本任务内自选方法。原件齐备或关键前提失效即停，不扩展目标、判据或对象。"
             "不增派。出现反证立即在本线程报告 counter，受阻报 blocked，进度用 progress。"
             "完成用 result 填入实际 facts，独立一行，保留 attempt。示例\n"+b["protocol"])
     return b
@@ -123,7 +132,7 @@ def brief(state, name):
 def render(status):
     """A decision-first resume. The full trace stays in history and status."""
     lines = ["研究目标　"+status["goal"], "当前问题　"+status["question"]]
-    if status.get("focus"):
+    if status.get("focus") and not status.get("request"):
         lines.append("正在深入　"+status["focus"])
     if status.get("last_decision"):
         lines.append("上次决策　"+status["last_decision"])
@@ -131,7 +140,7 @@ def render(status):
     if handoff:
         lines.append(f"主控交接　{handoff['previous']} 交给 {status['controller']}。{handoff['reason']}")
     if status.get("next"):
-        lines.append("下一步　"+status["next"])
+        lines.append(("本轮　" if status.get("request") else "历史建议，待核　")+status["next"])
     obs=status.get("observation")
     if obs:
         from .monitor import health
@@ -140,6 +149,12 @@ def render(status):
                      f"有回调记录的提供方 {len(info['callback_outputs'])}")
         if obs["status"]!="ok":
             lines.append("观测待核　"+"、".join(obs["issues"]))
+    delegated = status.get("delegation_events", [])
+    if delegated:
+        labels = {"gap":"有缺口","failed":"未成功","unknown":"未明","completed":"已结束待核",
+                  "waiting":"上次等待中","running":"上次运行中"}
+        lines.append(f"委派待核　共 {len(delegated)} 项　"+"、".join(
+            (e["task"] or e["ref"])+"（"+labels[e["status"]]+"）" for e in delegated[:3]))
     for run in status.get("uncertain", []):
         lines.append(f"执行待核　版本 {run['revision']} 的 {run['task']}，订单 {run['order']}"
                      f"（{run['stage']}），请核对实际回执，勿重跑。")
@@ -152,7 +167,7 @@ def render(status):
             lines.append(f"{title}　{scope}（版本 {item['revision']}）{item['text']}　"
                          f"{premise}影响 {item['impact']}　来源 {item['source']}")
     for candidate in status.get("candidates", []):
-        lines.append(f"讨论候选待核　{candidate['finding']}　建议核对 {candidate['next']}")
+        lines.append(f"讨论候选待核　{candidate['finding']}")
     for report in status.get("late_counters", []):
         lines.append(f"旧工单反证待核　{report['task']}（任期 {report['epoch']}）"
                      f"{report['summary']}　来源 {report['source']}，未改变当前授权。")
@@ -170,7 +185,7 @@ def render(status):
         lines.append("值得讨论　"+item)
     remaining = [r for r in rows if r["id"] not in holds and not holds.intersection(r["pending"])]
     # Aggregate without hiding a lost acknowledgement or an unresolved dependency.
-    for state in ("missing","review","eligible","ready","running","waiting","accepted","issued"):
+    for state in ("reconciling","missing","review","eligible","ready","running","waiting","accepted","issued"):
         titles = []
         for r in remaining:
             if r["state"] != state:

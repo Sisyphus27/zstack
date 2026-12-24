@@ -194,8 +194,11 @@ def apply(base, cfg, commit):
         require(not candidate.is_symlink() and candidate.read_bytes()==payload,"observer changed")
         check = run(candidate,"check",*options(cfg))
         require(check["status"] in ("waiting_for_first_parent","bound","ready"),"invalid binding")
-        sample = run(candidate,"watch",*options(cfg),"--once")
-        require(sample.get("status") in ("ok","waiting_for_first_parent"),"observer probe failed")
+        # Never use a live watch as a preflight. The candidate must exercise
+        # its own monitor on a private copy before any release files change.
+        sample = run(candidate,"probe",*options(cfg))
+        require(sample.get("isolated") is True and
+                sample.get("status") in ("ok","waiting_for_first_parent"),"observer probe failed")
         clean(repo)
         require(idle(cfg) and hooks(root)==cfg["hooks"],"busy")
         # The reviewed hook dispatches via active.json. Fetching or advancing
@@ -258,6 +261,7 @@ def supervise(argv):
                 package = base/(current["commit"]+".pyz")
                 require(sha(package.read_bytes())==current["digest"],"invalid observer")
                 result = run(package,"watch",*argv,"--once")
+                require(not result.get("isolated"),"inactive observer")
                 log.update(observer=result["status"],commit=current["commit"],tick=int(time.time()))
             except Exception:
                 log.update(observer="unavailable")

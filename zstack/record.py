@@ -1,7 +1,7 @@
 """Project memory. Only trusted hosts append decisions, never the T3 reader."""
 import json
 
-from .plan import encode, fields, key, text, validate
+from .plan import dependents, encode, fields, key, text, validate
 from .semantics import comparison
 from .view import brief, index, view
 
@@ -23,7 +23,17 @@ def _memory(conn, state):
     pending, decisions, findings, executions, candidates = {}, {}, {}, {}, {}
     latest = None
     late = {}
-    for row, detail in _events(conn, state, ("memo", "execution", "candidate", "late_counter")):
+    for row, detail in _events(conn, state, ("memo", "execution", "candidate", "late_counter", "amended")):
+        if row["kind"] == "amended":
+            if row["revision"] == state["revision"]:
+                affected = {None, *detail["affected"]}
+                for task in affected:
+                    candidates.pop(task, None)
+                    if task in findings:
+                        findings[task]["needs_review"] = True
+                if latest and latest["task"] in affected:
+                    latest = None
+            continue
         if row["kind"] == "late_counter":
             # Preserve the sender's epoch, not the receiving controller's.
             late[row["seq"]] = dict(detail, seq=row["seq"], at=row["at"])
@@ -71,17 +81,62 @@ def _blocked(state, counters):
         if item["task"] not in state["slots"]:
             return set(state["slots"])
         affected.add(item["task"])
-    changed = True
-    while changed:
-        size = len(affected)
-        for task in state["plan"]["tasks"]:
-            if affected.intersection(task["requires"]):
-                affected.add(task["id"])
-        changed = len(affected) != size
-    return affected
+    return dependents(state["plan"], affected) if affected else affected
+
+
+def work_state(conn,state):
+    """Host-only grants survive handoff, never a change to the approved inputs."""
+    work={}
+    for row,data in _events(conn,state,("work","amended","revised")):
+        if row["kind"]=="work":
+            work[row["task"]]=dict(data,seq=row["seq"])
+        else:
+            for name in (data["affected"] if row["kind"]=="amended" else work):
+                if name in work:
+                    work[name]["status"]="expired"
+    for name,entry in work.items():
+        slot=state["slots"].get(name,{})
+        if entry["status"]=="active" and (slot.get("state")=="accepted" or
+                slot.get("execution",{}).get("stage")=="finished"):
+            entry["status"]="delivered"
+    return work
+
+
+def _work(conn,state,entry,note):
+    # This API is deliberately absent from MCP and both provider adapters. The
+    # enrolling host checks an original user instruction, never a worker report.
+    fields(entry,("kind","task","operation","status","source"),("exclude","request",))
+    name=key(entry["task"])
+    spec=index(state).get(name)
+    if not spec or entry["operation"]!=("dispatch" if spec["kind"]=="probe" else "release"):
+        raise ValueError("work outside task scope")
+    source=key(entry["source"])
+    if not source.startswith("user:") or not source[5:].strip():
+        raise ValueError("expected host-verified user reference")
+    if entry["status"] not in ("active","paused","closed"):
+        raise ValueError("invalid work status")
+    if entry["status"]=="active":
+        from .context import _request
+        request=_request(conn,state)
+        if request and request["mode"]!="execute":
+            raise ValueError("no current implementation request")
+        if entry.get("request")!=(request or {}).get("ref"):
+            raise ValueError("missing or changed request reference")
+        if any(d["source"]==source and r["task"]==name for r,d in _events(conn,state,("work",))):
+            raise ValueError("cannot replay a previous user reference")
+    if "exclude" in entry:
+        text(entry["exclude"],"exclude",512)
+    note("work",name,dict(entry,stop=spec["expected"]))
+
+
+def _scope(conn,state,task):
+    from .context import _request, permitted
+    return permitted(work_state(conn,state),_request(conn,state),task)
 
 
 def require_clear(conn, state, task):
+    if not _scope(conn,state,task):
+        raise ValueError("outside approved work boundary")
     if index(state)[task]["kind"]=="action":
         from .monitor import require_live
         require_live(conn,state)
@@ -121,13 +176,22 @@ def overview(conn, state):
             _flag_counter(row)
     for item in memory["findings"]:
         scope = [r for r in rows if r["id"] == item["task"] or item["task"] is None]
+        if "delegation" in item:
+            # A correction reopens this result without rewriting its original evidence.
+            current_event = conn.execute("""SELECT version,disposition FROM z_delegations
+                WHERE project=? AND event=? ORDER BY version DESC LIMIT 1""",
+                (state["project"],item["delegation"])).fetchone()
+            version = item["delegation_version"]
+            if not current_event or tuple(current_event) not in ((version,"pending"),(version+1,"adopt")):
+                item["needs_review"] = True
         if ((baseline and item["seq"] < baseline["seq"]) or
                 any(r.get("counter_pending") or r.get("delivery_pending") or
-                    r["state"] in ("held","invalid","review","missing") for r in scope)):
+                    r["state"] in ("held","invalid","review","missing","reconciling") for r in scope)):
             item["needs_review"] = True
     result.update(running=[r["id"] for r in rows if r["state"]=="running"],
+                  reconciling=[r["id"] for r in rows if r["state"]=="reconciling"],
                   pending=[r["id"] for r in rows if r["state"]=="waiting"],
-                  blocked=[r["id"] for r in rows if r["state"] in ("held","invalid","missing")
+                  blocked=[r["id"] for r in rows if r["state"] in ("held","invalid","missing","reconciling")
                            or r.get("delivery_pending") or r.get("counter_pending")],
                   issued=[r["id"] for r in rows if r["state"]=="issued" and not r.get("execution")],
                   uncertain=[x for x in memory["executions"] if x["stage"]!="finished"])
@@ -139,6 +203,8 @@ def overview(conn, state):
         follow = result["discuss"][0]
     elif result.get("late_counters"):
         follow = "核对旧任期反证及所影响的前提"
+    elif any(r["state"] == "reconciling" for r in rows):
+        follow = "核对原工单的运行状态和交付，勿重派"
     elif result["blocked"]:
         follow = "先核对受阻任务与缺失的交付"
     elif result["check"]:
@@ -154,10 +220,13 @@ def overview(conn, state):
     result["next"] = follow
     result["candidate_review"] = [item["seq"] for item in memory["candidates"]]
     from .feedback import assess
-    from .monitor import current, check_context
+    from .monitor import current, check_context, pending_delegations
+    result["delegation_events"], result["delegation_sources"] = pending_delegations(conn,state)
     observed = current(conn,state)
     if observed is not None:
         result["observation"] = observed
+    from .context import apply_request
+    apply_request(conn,state,result)
     result["feedback"] = assess(result,observed)
     check_context(conn,result)
     return result
@@ -170,6 +239,16 @@ def _online(plan):
 
 def task_brief(conn, state, name):
     result = brief(state, name)
+    work=work_state(conn,state).get(name)
+    if work:
+        result["work"]=work
+        if work.get("exclude") and result.get("instruction"):
+            result["instruction"]="排除对象　"+encode(work["exclude"])+"\n"+result["instruction"]
+    if not _scope(conn,state,name):
+        result.pop("instruction",None)
+        result.pop("protocol",None)
+        result["task"].pop("workers",None)
+        result["task"]["scope_pending"]=True
     scope = _blocked(state, _memory(conn, state)["counters"])
     if name in scope:
         _flag_counter(result["task"])
@@ -194,7 +273,7 @@ def resume(conn, state, task=None, *, original_task=None):
                   supports=[t["id"] for t in specs.values() if name in t["requires"]])
     # These method sets are only for validating historical discussion candidates.
     timeline = {}
-    for row, d in _events(conn, state, ("init","revised")):
+    for row, d in _events(conn, state, ("init","revised","amended")):
         if row["kind"]=="init":
             result["activation_methods"] = _online(d["plan"])
         else:
@@ -203,8 +282,79 @@ def resume(conn, state, task=None, *, original_task=None):
     return result
 
 
+def _pending(conn, state, event, version):
+    # Polling deliberately does not advance the decision cursor. Check both.
+    from .monitor import _delegations
+    event = key(event)
+    row = next((r for r in _delegations(conn,state["project"]) if r["event"]==event),None)
+    if not row or type(version) is not int or row["version"] != version:
+        raise ValueError("unknown, closed or changed delegation")
+    return row, json.loads(row["body"])
+
+
+def _disposition(conn, state, entry, note):
+    from .monitor import _advance
+    fields(entry, ("kind","key","version","action"), ("task","reason","evidence","revisit"))
+    row, observed = _pending(conn,state,entry["key"],entry["version"])
+    task = entry.get("task",observed["task"])
+    if (task is not None and key(task) not in state["slots"]) or (
+            observed["task"] in state["slots"] and task != observed["task"]):
+        raise ValueError("wrong delegation scope")
+    if "reason" in entry:
+        text(entry["reason"],"reason")
+    action = entry["action"]
+    if action in ("defer","verify"):
+        text(entry.get("revisit"),"revisit")
+        if "evidence" in entry:
+            raise ValueError("revisit cannot close a delegation")
+    elif action in ("adopt","reject"):
+        seq = entry.get("evidence")
+        if type(seq) is not int or not 0 < seq < 2**63 or "revisit" in entry:
+            raise ValueError("a recorded evidence reference is required")
+        evidence = conn.execute("""SELECT kind,task,detail FROM events
+                                  WHERE project=? AND revision=? AND seq=?""",
+                                (state["project"],state["revision"],seq)).fetchone()
+        if not evidence or evidence["task"] != task:
+            raise ValueError("wrong evidence scope")
+        detail = json.loads(evidence["detail"])
+        adopt = action == "adopt"
+        if adopt and observed["status"] != "completed":
+            raise ValueError("no completed child turn")
+        if adopt and task in _blocked(state,_memory(conn,state)["counters"]):
+            raise ValueError("unresolved project counter")
+        if evidence["kind"] == "memo":
+            allowed = ("finding",) if adopt else ("counter","decision")
+            if (detail["kind"] not in allowed or detail.get("delegation") != row["event"]
+                    or detail.get("delegation_version") != row["version"]
+                    or adopt and observed["attempt"]):
+                raise ValueError("require evidence linked to this delegation version")
+            current = overview(conn,state)[detail["kind"]+"s"]
+            if not any(f["seq"]==seq and not f.get("needs_review") for f in current):
+                raise ValueError("delegation evidence no longer current")
+            if detail["kind"] == "decision":
+                text(entry.get("reason"),"reason for inapplicability")
+        else:
+            slot = state["slots"].get(task,{})
+            expected = "accepted" if adopt else "held"
+            if (not observed["attempt"] or observed["attempt"] != slot.get("attempt")
+                    or slot.get("attempt") != detail.get("attempt") or slot.get("state") != expected
+                    or evidence["kind"] != expected or slot.get("delivery_pending")
+                    or not slot.get("verification")
+                    or any(detail.get(k)!=v for k,v in slot["verification"].items())):
+                raise ValueError("independent verification for this attempt required")
+    else:
+        raise ValueError("unsupported delegation disposition")
+    note("delegation",task,entry)
+    _advance(conn,row,action,disposition_seq=_cursor(conn,state)["seq"])
+
+
 def _record(conn, state, entry, note):
-    fields(entry, ("kind","text","source","impact","next"), ("task","target","premise","candidate"))
+    if isinstance(entry,dict) and entry.get("kind")=="work":
+        return _work(conn,state,entry,note)
+    if isinstance(entry,dict) and entry.get("kind")=="delegation":
+        return _disposition(conn,state,entry,note)
+    fields(entry, ("kind","text","source","impact","next"),
+           ("task","target","premise","candidate","delegation","delegation_version"))
     kind = entry["kind"]
     if kind not in ("finding","counter","question","decision","resolve"):
         raise ValueError("unsupported decision type")
@@ -216,6 +366,13 @@ def _record(conn, state, entry, note):
         raise ValueError("a counter needs a premise and a resolution needs a target")
     if kind in ("finding","resolve") and entry["source"].strip().casefold().startswith("t3:"):
         raise ValueError("independent basis for finding or resolution required")
+    if "delegation" in entry or "delegation_version" in entry:
+        _, observed = _pending(conn,state,entry.get("delegation"),entry.get("delegation_version"))
+        if (kind not in ("finding","counter","decision")
+                or entry["source"].strip().casefold().startswith("t3:")
+                or observed["task"] in state["slots"] and entry.get("task") != observed["task"]
+                or kind=="finding" and (observed["status"]!="completed" or observed["attempt"])):
+            raise ValueError("require independent, scope-matched delegation evidence")
     if "candidate" in entry:
         if type(entry["candidate"]) is not int or not any(
                 c["seq"] == entry["candidate"] and c["task"] == entry.get("task")
@@ -277,7 +434,7 @@ def change(conn, state, action, data, note, change_state):
             raise ValueError("snapshot must identify independent material")
         if not isinstance(data["evidence"],dict) or len(encode(data["evidence"]).encode())>524288:
             raise ValueError("invalid evidence snapshot")
-        if any(s["state"] in ("running","review") or
+        if any(s["state"] in ("running","review","reconciling") or s.get("pending_stop") or
                s["state"]=="issued" and s.get("execution",{}).get("stage")!="finished"
                for s in state["slots"].values()):
             raise ValueError("active work or unconfirmed execution; update deferred")

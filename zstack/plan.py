@@ -85,7 +85,7 @@ def validate(plan):
     for t in tasks:
         base = ("id","title","hypothesis","expected","requires","kind")
         extra = ("workers","checks","if_held") if isinstance(t,dict) and t.get("kind") == "probe" else ()
-        fields(t, base + extra, ("comparison",) if extra else ())
+        fields(t, base + extra, ("comparison","inputs") if extra else ())
         name = key(t["id"])
         if name in graph or key(t["hypothesis"]) not in hyps:
             raise ValueError("duplicate task or missing hypothesis")
@@ -106,6 +106,12 @@ def validate(plan):
                 or len({key(x) for x in workers}) != len(workers)):
             raise ValueError("invalid authorized workers")
         text(t["if_held"], "scientific follow-up")
+        inputs = t.get("inputs", {})
+        if not isinstance(inputs, dict) or len(inputs) > 64:
+            raise ValueError("expected at most 64 input references")
+        for label, reference in inputs.items():
+            key(label)
+            text(reference, "input reference")
         if not isinstance(t["checks"], dict) or not 1 <= len(t["checks"]) <= 64:
             raise ValueError("probe needs checks")
         for fact, rule in t["checks"].items():
@@ -128,6 +134,42 @@ def validate(plan):
         raise ValueError("cyclic dependencies") from e
     if len(encode(plan)) > 262144:
         raise ValueError("plan too large")
+
+
+def dependents(plan, roots):
+    """Include downstream tasks, never siblings which merely share an input."""
+    graph = {task["id"]:task["requires"] for task in plan["tasks"]}
+    affected = set(roots)
+    for name in TopologicalSorter(graph).static_order():
+        if affected.intersection(graph[name]):
+            affected.add(name)
+    return affected
+
+
+def amendment(previous, plan):
+    """Compute a local invalidation without changing the registered actions or authority."""
+    validate(plan)
+    old = {t["id"]:t for t in previous["tasks"]}
+    if (any(previous[k] != plan[k] for k in ("goal","question","scope"))
+            or list(old) != [t["id"] for t in plan["tasks"]]
+            or previous["hypotheses"].keys() != plan["hypotheses"].keys()):
+        raise ValueError("project or task identity changed; use revise")
+    changed = set()
+    for task in plan["tasks"]:
+        name = task["id"]
+        prior = old[name]
+        different = encode(task) != encode(prior)  # true and 1 are distinct criteria
+        if (task["kind"] != prior["kind"] or task.get("workers") != prior.get("workers")
+                or (different and task["kind"] == "action")):
+            raise ValueError("changing actions or authorized workers requires revise")
+        methods = task.get("comparison", {}).get("candidates", [])
+        hypothesis = task["hypothesis"]
+        if (different or previous["hypotheses"][hypothesis] != plan["hypotheses"][hypothesis]
+                or any(previous.get("definitions", {}).get(k) != plan["definitions"][k] for k in methods)):
+            changed.add(name)
+    if not changed:
+        raise ValueError("no task inputs or requirements changed")
+    return dependents(plan, changed)
 
 
 def compare(checks, facts):

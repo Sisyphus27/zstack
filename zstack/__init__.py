@@ -1,2 +1,2 @@
 """Project-scoped coordination kernel, independent of T3 and model providers."""
-__version__ = "10.1.0a6"
+__version__ = "10.2.0"

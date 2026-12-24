@@ -118,3 +118,12 @@ python3 -B -m unittest discover -s tests -v
 ```
 
 重点检查冷启动后是否回到原问题、拒接是否被识别、缺失证据是否被挡住、旧结果和重复命令是否生效，以及独立工作能否继续。测试运行时只用临时目录。不同提供方的真实接续效果按[验收指南](acceptance.md)单独评估。
+
+## 受管工作与局部修订
+
+宿主通过受信管理入口操作，沿用 project、controller、epoch 和原始用户依据。以下变更均不加入模型侧 MCP。受信宿主负责核对原始授权，字符串引用本身无法证明用户身份。原有未接入回调且未登记工作的独立宿主仍按原计划执行。
+
+- 用 `record`，附 `expected_version=resume.cursor`。entry 含 `kind=work`、task、operation、status 和 source。probe 只可 dispatch，action 只可 release。source 使用宿主核实的 `user:引用`。status 为 active、paused 或 closed，可用 exclude 说明排除项。程序以计划、动作、任务 ID、依赖和允许的执行者约束派发。文字限制由主控和执行者遵守。停止条件取任务原本的 expected。
+- 已有输入回调时，新激活需要当前实施请求的 `request=resume.request.ref`。每个引用只可对同一任务激活一次。不得根据模型回复、提案或子代理结论签发。宿主未登记的动作默认不启动。受管接续可沿用该工作，进度提问、讨论、暂停与拟方案期间不启动新动作。受管派发、签发和执行预约各自重新核查。核验与接收在途回执照常。收到暂停时，宿主核对具体对象并登记 paused，外部进程停止须另取回执。
+- `amend` 接收 expected_version、plan、reason。探针可用 inputs 记录具名输入版本。更新证据、判据、方法或前提时，只使受影响的任务和依赖项失效。不得借此更改动作、扩大执行者或清除在途和已签发订单。大范围重设沿用 revise。
+- 交班中的在途单保留原 attempt，标为 reconciling。核实原线程后用 `reconcile` 传 task、attempt 和最新完整 snapshot。已显式开启 `--ingest-bound` 的观察器仅对可确认的原委派自动核对。身份不明时不重派。接管本身不能代替独立核验。日常只读监控不会自动开启此选项。

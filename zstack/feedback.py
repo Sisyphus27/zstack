@@ -96,6 +96,8 @@ def assess(status, observation=None, *, now=None):
         label = f"〔任务 {_short(task,16)}〕{title(task)}"
         if row.get("delivery_pending"):
             add("delivery_pending", "medium", task, refs, label+"缺少完整快照，请重新确认原交付。")
+        elif state == "reconciling":
+            add("reconciling", "medium", task, refs, label+"原工单待核对，勿重派。")
         elif state == "review":
             add("review", "medium", task, refs, label+"已收到报告，等待独立核对原件。")
         elif state == "missing":
@@ -111,6 +113,19 @@ def assess(status, observation=None, *, now=None):
                     label+"的绑定轮次已结束，账本仍显示执行中。核对回执，勿重复派发。")
             elif not row.get("thread") and parent.get("status") in ("completed", "failed"):
                 add("unbound", "medium", task, refs, label+"已领单但未绑定线程，先核对实际派发情况。")
+
+    events = status.get("delegation_events", [])
+    if events:
+        first = events[0]
+        label = {"gap":"有轮次缺口","unknown":"状态未明","failed":"未成功",
+                 "completed":"仅确认轮次结束","waiting":"上次在等待","running":"上次在运行"}
+        message = {"defer":"已延期，核对重查条件","verify":"另待核验"}.get(
+            first["disposition"],"核对交付，勿据此判定完成")
+        priority = "medium" if first["disposition"]=="pending" and first["status"] not in (
+            "running","waiting") else "low"
+        add("delegation",priority,first["task"],[first["key"]],
+            f"〔{first['ref']}〕{label[first['status']]}，{message}。共 {len(events)} 项委派待核。",
+            identity=sorted((e["key"],e["version"]) for e in events))
 
     latest = status.get("latest")
     if latest and latest["kind"] in ("finding", "decision", "resolve") and not latest.get("needs_review"):

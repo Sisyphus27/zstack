@@ -235,6 +235,49 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(self.cli("watch",first=True,code=1)["status"],"unavailable")
         self.assertNotIn("observation",self.call("status"))
 
+    def test_probe_and_a6_candidate_watch_use_a_copy_even_with_a_bound_parent(self):
+        from examples import fleet
+        self.thread()
+        self.assertEqual(self.cli("watch",first=True)["status"],"ok")
+        with self.conn as db:
+            db.execute(f"INSERT INTO {P}runs VALUES('main','r',1,'completed',?,?)",(TURN,TURN))
+            db.execute(f"INSERT INTO {P}turn_items VALUES('main','r',1,'assistant_message','completed',?)",
+                       (json.dumps(dict(messageId="m",phase="final_answer")),))
+            db.execute(f"INSERT INTO {P}messages VALUES('main','r','m','assistant',0,?,?)",
+                       (TURN,json.dumps(dict(text="PRIVATE new observation"))))
+        cmd = ["--directory",str(self.root),"--t3-db",str(self.t3),"--epoch","1",
+               "--revision","1","--first-since",SINCE]
+        base = self.base/".zstack/deploy"/fleet.sha(os.path.normcase(str(self.root)).encode())
+        base.mkdir(parents=True)
+        payload = fleet.pack(fleet.ROOT)
+        candidate = base/"candidate.pyz"
+        candidate.write_bytes(payload)
+        def invoke(*action, code=0):
+            return self.invoke([sys.executable,"-I","-S","-B",str(candidate),*action,*cmd], code=code)
+
+        fleet.save(base/"active.json",dict(commit="prior",digest=fleet.sha(payload)))
+        before = self.db.read_bytes()
+        for action in [("probe",), ("watch","--once")]:
+            summary = invoke(*action)
+            self.assertEqual((summary["status"],summary["isolated"],summary["would_capture"]),
+                             ("ok",True,1))
+            self.assertNotIn("captured",summary)
+            self.assertEqual(self.db.read_bytes(),before)
+        # Only an activated, digest-matched observer can record the new turn.
+        fleet.save(base/"active.json",dict(commit="candidate",digest="mismatch"))
+        self.assertEqual(invoke("watch","--once",code=1)["status"],"unavailable")
+        self.assertEqual(self.db.read_bytes(),before)
+        fleet.save(base/"active.json",dict(commit="candidate",digest=fleet.sha(payload)))
+        self.assertTrue(invoke("probe")["isolated"])
+        self.assertEqual(self.db.read_bytes(),before)
+        self.assertEqual(invoke("watch","--once")["captured"],1)
+        self.assertEqual(invoke("watch","--once")["captured"],0)
+        with self.conn as db:
+            db.execute(f"UPDATE {P}messages SET payload_json=?",(json.dumps(dict(text="changed answer")),))
+        before = self.db.read_bytes()
+        self.assertEqual(invoke("probe",code=1)["status"],"degraded")
+        self.assertEqual(self.db.read_bytes(),before)
+
     def test_disconnect_recovery_and_handoff_keep_the_original_scope(self):
         self.thread()
         self.assertEqual(self.cli("watch")["status"],"ok")

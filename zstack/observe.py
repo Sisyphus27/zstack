@@ -4,6 +4,7 @@ Run completion describes T3's lifecycle only. Public excerpts are unverified
 context, never work receipts, state transitions or an instruction channel.
 """
 import json
+import hashlib
 from pathlib import Path, PureWindowsPath
 import re
 
@@ -165,7 +166,12 @@ def _acp_final(db, state, item, ordinal, body):
     return len(row)==1
 
 
-def _answer(db, state, sent):
+def _display(prose):
+    # Render a safe excerpt without changing the legacy projection.
+    return 1, re.sub(r"(?m)^#{1,6} +", "", prose)
+
+
+def _answer(db, state, sent, sources=None):
     # Select the last assistant item first. Never fall back to an earlier
     # message if the last one is streaming, corrected or has ambiguous links.
     params = (state["thread"], state["run"])
@@ -210,6 +216,9 @@ def _answer(db, state, sent):
     if body.get("messageId", message) != message:
         raise ValueError("conflicting T3 message identity")
     text, truncated = _excerpt(body.get("text"))
+    if sources is not None:
+        digest=hashlib.sha256(body["text"].encode("utf-8")).hexdigest()
+        sources[state["run"]]=(digest,*_display(text))
     if not text:
         return None
     return dict(thread=state["thread"], run=state["run"], message=message, at=state["completed_at"],
@@ -239,9 +248,10 @@ def _direct(db, project, parent, start, cutoff):
     # applying the cap, admitting a new run in a pre-existing child thread.
     columns = _columns(db, "subagents")
     names = ("status", "completion_delivery_state", "run_id", "started_at", "updated_at", "completed_at")
+    names += (next((n for n in ("delegation_id", "subagent_id") if n in columns), None),)
     fields = ", ".join("s."+name if name in columns else "NULL" for name in names)
     return db.execute(f"""
-        WITH direct(child,born,phase,delivery,owner,started,updated,finished) AS (
+        WITH direct(child,born,phase,delivery,owner,started,updated,finished,delegated) AS (
             SELECT s.child_thread_id, t.created_at, {fields}
             FROM orchestration_v2_projection_subagents s
             LEFT JOIN orchestration_v2_projection_threads t
@@ -252,7 +262,7 @@ def _direct(db, project, parent, start, cutoff):
             SELECT *, rank() OVER (PARTITION BY child
                       ORDER BY utc(started) DESC, utc(updated) DESC) AS rank FROM direct
         )
-        SELECT d.child, d.born, d.phase, d.delivery, d.owner, d.started, d.updated, d.finished,
+        SELECT d.child, d.born, d.phase, d.delivery, d.owner, d.started, d.updated, d.finished, d.delegated,
                r.run_id, r.ordinal, r.status, r.{start}, r.completed_at,
                count(*) OVER (PARTITION BY d.child)
         FROM ranked d
@@ -273,9 +283,10 @@ def _delegation(state, phase, delivery, started, updated, finished, cutoff):
     start, update, end = (_time(v) if v is not None else None for v in (started, updated, finished))
     if start and end and end < start:
         raise ValueError("inconsistent delegation timestamps")
-    if phase in _TERMINAL and phase != "completed":
+    if any(flag in _TERMINAL and flag != "completed" for flag in (phase,delivery)):
         state.update(status="failed", started_at=start, completed_at=end, at=end or update)
-    elif delivery == "disposed":
+    elif (delivery not in (None,"acknowledged","delivered","pending","queued")
+          or start and state["completed_at"] and state["completed_at"] < start):
         state.update(status="unknown", started_at=start, completed_at=end, at=end or update)
     elif phase in _ACTIVE and state["status"] == "unknown" and start and start > cutoff:
         if end or update and update < start:
@@ -291,12 +302,50 @@ def _delegation(state, phase, delivery, started, updated, finished, cutoff):
         state["at"] = max(update, state["at"])
 
 
-def _children(db, parent, project, start, cutoff, events, issues):
+def _between(db, state, prior, born, start, cutoff):
+    """Recover bounded lifecycle changes only. Never reuse today's delivery for an older turn."""
+    ordinal = state.get("ordinal")
+    if ordinal is None:
+        return
+    if prior and ordinal == prior[0] and state["run"] == prior[1]:
+        return
+    if not prior and ordinal <= 1:
+        return
+    low = prior[0] if prior else 0
+    rows = db.execute(f"""SELECT run_id,ordinal,status,{start},completed_at
+        FROM orchestration_v2_projection_runs
+        WHERE thread_id=? AND ordinal>=? AND ordinal<? ORDER BY ordinal DESC LIMIT ?""",
+        (state["thread"],low,ordinal,_ROUNDS+1)).fetchall()
+    expected = ordinal - 1
+    history = []
+    seen = {state["run"]}
+    for row in rows:
+        if row[1] != expected or len(history) >= _ROUNDS:
+            break
+        if not prior and (_utc(row[3]) or "Z") <= cutoff[:-1]:
+            expected = 0
+            break
+        try:
+            earlier = _state(state["thread"],row,born,cutoff)
+        except (TypeError, ValueError):
+            break
+        if not earlier or earlier["run"] in seen or (
+                prior and expected == low and earlier["run"] != prior[1]):
+            break
+        seen.add(earlier["run"])
+        history.append(dict(earlier, ordinal=expected))
+        expected -= 1
+    if expected >= (low if prior else 1) or prior and ordinal <= low:
+        state["gap"] = True
+    state["history"] = history[::-1]
+
+
+def _children(db, parent, project, start, cutoff, events, issues, cursors):
     rows = _direct(db, project, parent, start, cutoff)
     if len(rows) > _CHILDREN:
         issues.add("直接子代理超出观测上限")
     children, seen = [], set()
-    for child, created, phase, delivery, owner, started, updated, finished, *row in rows[:_CHILDREN]:
+    for child, created, phase, delivery, owner, started, updated, finished, delegated, *row in rows[:_CHILDREN]:
         if child == parent or created is None:
             issues.add("子代理项目归属未核实")
             continue
@@ -313,7 +362,13 @@ def _children(db, parent, project, start, cutoff, events, issues):
             if any(v is not None and not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,63}", v)
                    for v in (phase, delivery)):
                 raise ValueError("invalid delegation metadata")
-            state.update(delegation=phase, delivery=delivery, parent_run=_id(owner) if owner is not None else None)
+            state.update(delegation=phase, delivery=delivery, parent_run=_id(owner) if owner is not None else None,
+                         delegation_id=_id(delegated) if delegated is not None else None,
+                         ordinal=row[1] if state["run"] else None)
+            if cursors is not None:
+                _between(db, state, cursors.get(child), born, start, cutoff)
+                if state.get("gap"):
+                    issues.add("子代理轮次窗口有缺口，须核对原回执")
             _delegation(state, phase, delivery, started, updated, finished, cutoff)
             _activity(db, state, events, issues)
             if state["status"] == "unknown":
@@ -326,7 +381,7 @@ def _children(db, parent, project, start, cutoff, events, issues):
     return children
 
 
-def observe(path, directory, parent, *, since):
+def observe(path, directory, parent, *, since, child_cursors=None, sources=None):
     """Observe only post-activation runs, in one read-only SQLite snapshot."""
     _id(parent)
     cutoff = _time(since)
@@ -367,11 +422,11 @@ def observe(path, directory, parent, *, since):
                     result["parent"] = state
                     _activity(db, state, events, issues)
                 if state["status"] == "completed":
-                    answer = _answer(db, state, sent)
+                    answer = _answer(db, state, sent, sources)
                     if answer:
                         result["excerpts"].append(answer)
             except (ValueError, TypeError, RecursionError):
                 issues.add("主线程轮次或最终答复无法核实")
         result["excerpts"].reverse()
-        result["children"] = _children(db, parent, project, start, cutoff, events, issues)
+        result["children"] = _children(db, parent, project, start, cutoff, events, issues, child_cursors)
     return dict(result, status="degraded" if issues else "ok", issues=sorted(issues))

@@ -10,6 +10,7 @@ from pathlib import Path
 import shlex
 import sqlite3
 import sys
+import tempfile
 import time
 
 if __name__ == "__main__" and __package__ in (None, ""):
@@ -130,7 +131,7 @@ def callback(args,event):
         return {}
     db, binding = match
     # Also works when the optional periodic observer is asleep. Never switch
-    # project owners, authorize work or process the hook's prompt/tool text.
+    # project owners or authorize work. Only the input hook classifies the requested reply.
     with transaction(db,read=True,timeout=.25) as conn:
         row = monitor._row(conn,binding["project"],binding["epoch"])
     if not row or time.time()-row["heartbeat"]>=20:
@@ -156,6 +157,39 @@ def _command(args,provider):
     return shlex.join(argv)
 
 
+def _inactive_bundle(root):
+    """a6 supervisors run the candidate with the same watch --once as live ticks."""
+    archive = getattr(getattr(__spec__, "loader", None), "archive", None)
+    if not archive:
+        return False  # standalone, unpacked daily.py
+    from examples import fleet
+    path = Path(archive)
+    base = fleet.folder(root)
+    if not (base/"active.json").is_file():
+        return True
+    active = fleet.read(base/"active.json")
+    if path.parent != base or path.name != active["commit"]+".pyz":
+        return True
+    if path.is_symlink() or fleet.sha(path.read_bytes()) != active["digest"]:
+        raise ValueError("invalid installed observer")
+    return False
+
+
+def _probe(db, binding):
+    # Keep the original scope for the read-only T3 lookup. Copy committed WAL
+    # pages too, then disconnect from the live ledger before the first write.
+    with tempfile.TemporaryDirectory() as folder:
+        copy = Path(folder)/"decision.sqlite"
+        dest = sqlite3.connect(copy)
+        try:
+            with transaction(db, read=True) as source:
+                source.backup(dest)
+            dest.execute("PRAGMA journal_mode=DELETE")
+        finally:
+            dest.close()
+        return monitor.tick(copy, binding, interval=15)
+
+
 def command(args):
     if args.action=="configure":
         from examples.local_hooks import configure
@@ -177,28 +211,36 @@ def command(args):
                          (binding["project"],binding["epoch"])).fetchone()[0] if status.get("observation") else 0
             return dict(monitor.health(status),captured=captured,
                         status="bound" if status.get("observation") else "ready")
+    try:
+        isolated = args.action=="probe" or (args.once and _inactive_bundle(args.directory))
+    except auto._ERRORS:
+        print(encode(dict(status="unavailable")))
+        return 1
     last=None
     while True:
         try:
             result=resolve(args)
             if result:
-                obs=monitor.tick(*result,interval=15)
-                summary=dict(status=obs["status"],captured=obs["captured"],children=len(obs["children"]))
+                obs=_probe(*result) if isolated else monitor.tick(*result,interval=15)
+                summary=dict(status=obs["status"],children=len(obs["children"]))
+                summary["would_capture" if isolated else "captured"]=obs["captured"]
             else:
                 summary=dict(status="waiting_for_first_parent")
         except auto._ERRORS:
             summary=dict(status="unavailable")
+        if isolated:
+            summary["isolated"]=True
         if summary!=last:
             print(encode(summary),flush=True)
             last=summary
-        if args.once:
+        if args.once or isolated:
             return None if summary["status"] in ("ok","waiting_for_first_parent") else 1
         time.sleep(15)
 
 
 def main():
     cli=argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("action",choices=("configure","watch","check","hook"))
+    cli.add_argument("action",choices=("configure","watch","probe","check","hook"))
     cli.add_argument("--directory",required=True,type=Path)
     cli.add_argument("--t3-db",type=Path,default=Path.home()/".t3/userdata/statev2.sqlite")
     scope=cli.add_mutually_exclusive_group(required=True)

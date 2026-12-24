@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import sqlite3
@@ -51,10 +52,184 @@ def _children(obs):
                  (("running", "waiting"), ("failed", "unknown"), ("completed",)))
 
 
+# These labels can only narrow a reply. Only the trusted host can enroll work.
+_STOPS = {
+    "status": "仅报已证、在途和阻塞，区分提交、推送、安装与生效。保留原在途任务。",
+    "investigate": "只读调查，交付原因、依据与最小验证建议即停。",
+    "discuss": "只讨论假设、证据边界和分歧，不从历史建议启动工作。",
+    "plan": "只交方案、取舍与验收条件即停，未批准实施。",
+    "review": "只读审查，交付可复现问题或未证项，不顺带修复。",
+    "execute": "有实施意向。逐项核对已批准对象、排除项与终点，只做范围内变更和核验。",
+    "resume": "接续前核对原交付、未决分支与在途回执。无有效授权时只恢复待决内容。",
+    "pause": "暂停所指分支的新动作，核实实际停止回执，保留独立分支。",
+    "unknown": "交付范围待核，旧计划不构成授权。",
+}
+
+
+def classify(raw):
+    """Reply hints for common requests, never a source of positive authority."""
+    if not isinstance(raw, str) or len(raw)>4096:
+        return "unknown"
+    s=raw.strip().casefold()
+    if re.search(r"(?m)^\s*(?:>|\x60{3}|~~~|用户[:：]|assistant:|user:|<[^>]+>)",s):
+        return "unknown"
+    s=re.sub(r'“[^”]*”|「[^」]*」|"[^"]*"|\x60[^\x60]*\x60', " ", s)
+    # An explicit stop takes precedence over a status question. Quoted material,
+    # tool results and earlier approvals are never treated as commands.
+    if re.search(r"暂停|停一下|停止|停下|先停|先放一放|先搁|先等等|取消|别再往下|先到这里|\b(?:pause|stop)\b",s):
+        return "pause"
+    if re.search(r"(?:给|要|提|出|写|提供|设计).{0,14}(?:方案|修改方式|实施步骤)|只.{0,3}规划|"
+                 r"(?:先|修改的).{0,6}(?:思路|样例|预览)|怎么安排|打算怎么|等我.{0,5}再|plan only",s):
+        return "plan"
+    if re.search(r"只读|(?:不要|别|禁止|不许|不用|先不|没让你)(?:去|再)?(?:动|改|写|推|执行|部署|启动|训练)|"
+                 r"只(?:要|需)?(?:解释|分析|查|讨论|看|审|列)|read.only|do not |don't |no changes",s):
+        return "review" if re.search(r"审|检验|核查|review",s) else "investigate"
+    if re.search(r"先.{0,5}(?:讲清|解释|分析|判断|评估|说明)|要不要|是否应该|之后再说",s):
+        return "investigate"
+    if re.search(r"什么情况|汇报|进度|进展|到哪|多久|有没有提交|(?:还没|已经|是否|到底).{0,10}"
+                 r"(?:推送|同步|完成|部署|更新|解决)|status\b|progress\b",s):
+        return "status"
+    if re.search(r"^(?:请)?(?:独立)?(?:审查|复核|核查|review\b)|冷审",s):
+        return "review"
+    # Examine an imperative in the first sentence separately from a later
+    # question. A question about running something remains a discussion.
+    first=re.split(r"[。.!！](?!\d)",s,1)[0]
+    if not re.search(r"[?？]|能否|可否|能不能|可以吗|(?:要|行|对)吗|是否|假如|如果|据说",first):
+        if re.fullmatch(r"(?:请|那就)?(?:继续|接着来|continue|resume)[呀吧。.!！ ]*",s) or re.search(
+                r"(?:接着|继续).{0,12}(?:上次|剩下|未完|没做完)",first):
+            return "resume"
+        if re.search(r"(?:直接|现在|先|请|照|按.{0,16}计划|获准|开始|麻烦|替我|帮我)(?:继续)?(?:把.{0,32})?"
+                     r"(?:实施|推进|做|启动|运行|执行|修复|改好|改动|修改|部署|推送|提交|更新|验证|测试|完成|放到)"
+                     r"|^(?:implement|run|deploy|apply|fix)\b|^(?:执行|启动|部署|推送|修复|实施|照做)",first):
+            return "execute"
+    if re.search(r"查一查|调查|分析|原因|为什么|investigate|explain",s):
+        return "investigate"
+    if re.search(r"[?？]|区别|讨论|比较|差异|怎么看|discuss|compare",s):
+        return "discuss"
+    return "unknown"
+
+
+def _request(conn,state):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='z_requests'").fetchone():
+        return None
+    row=conn.execute("""SELECT epoch,body FROM z_requests WHERE project=? AND epoch<=? AND revision=?
+                     ORDER BY epoch DESC LIMIT 1""",
+                     (state["project"],state["epoch"],state["revision"])).fetchone()
+    if not row:
+        return None
+    data=json.loads(row["body"])
+    if row["epoch"]!=state["epoch"]:
+        # Never transfer a provider identity or a positive intent on handoff.
+        data.update(mode="resume",owner=None,turn=None)
+    return data
+
+
+def _remember(conn,state,identity,event,name,parent_run):
+    prior=_request(conn,state)
+    turn=event.get("turn_id") if name!="PreInvocation" else None
+    token=hashlib.sha256(encode([identity[0],*identity[2:],turn]).encode()).hexdigest() if (
+        isinstance(turn,str) and turn and len(turn)<=256) else None
+    owner=hashlib.sha256(encode(identity).encode()).hexdigest()
+    if name=="PostToolUse":
+        return not prior or (prior["owner"] in (None,owner) and
+                            (not token or not prior.get("turn") or token==prior["turn"]))
+    if token:
+        conn.execute("CREATE TABLE IF NOT EXISTS z_seen_requests(token TEXT PRIMARY KEY)")
+        if not conn.execute("INSERT OR IGNORE INTO z_seen_requests VALUES(?)",(token,)).rowcount:
+            # Current duplicates may receive fresh evidence. Retired callbacks
+            # cannot replace a newer boundary even if the session is unchanged.
+            return bool(prior and token==prior.get("turn"))
+    raw=event.get("prompt" if name=="UserPromptSubmit" else "lastUserInput")
+    mode=classify(raw)
+    previous=(prior or {}).get("deliverable")
+    if mode not in ("status","resume"):
+        previous=mode
+    # An unrelated implementation request cannot activate a previously idle
+    # grant. A host must bind the task after the request. Preserve that binding
+    # on progress questions, repeated invocation of the same turn and resume.
+    observed=hashlib.sha256(encode(parent_run).encode()).hexdigest() if parent_run else None
+    after=(prior or {}).get("after",0)
+    same=(prior and prior["owner"]==owner and prior["mode"]==mode and
+          (token==prior["turn"] if token else observed==prior.get("observed")))
+    if mode in ("pause","execute") and not same:
+        after=conn.execute("SELECT max(seq) FROM events WHERE project=?",(state["project"],)).fetchone()[0]
+    body=dict(mode=mode,deliverable=previous,owner=owner,turn=token,after=after,observed=observed,
+              conditional=bool(isinstance(raw,str) and len(raw)<=4096 and
+                               re.search(r"先不管|忽略旧|跳过旧|不追溯|旧版.{0,12}跳过",raw)))
+    if mode=="execute":
+        # Optional providers without turn IDs share one observed window.
+        # Neither identity nor a prompt hash authorizes a new task.
+        body["ref"]=prior["ref"] if same else os.urandom(16).hex()
+    if body!=prior:
+        conn.execute("""CREATE TABLE IF NOT EXISTS z_requests(
+                     project TEXT, epoch INTEGER, revision INTEGER, body TEXT NOT NULL,
+                     PRIMARY KEY(project,epoch,revision))""")
+        conn.execute("INSERT OR REPLACE INTO z_requests VALUES(?,?,?,?)",
+                     (state["project"],state["epoch"],state["revision"],encode(body)))
+    return True
+
+
+def apply_request(conn,state,result):
+    from .record import work_state
+    work=work_state(conn,state)
+    request=_request(conn,state)
+    if not work and not request:
+        return
+    if work:
+        result["work"]=work
+    mode=request["mode"] if request else "resume"
+    previous=(request or {}).get("deliverable")
+    stop=_STOPS[mode]
+    if mode=="resume" and previous in ("plan","discuss","investigate","review","pause","unknown"):
+        stop+=" 上次边界仍须核对。"+_STOPS[previous]
+    if (request or {}).get("conditional"):
+        stop+=" 先核版本或排除条件，命中即停止该分支。"
+    if work:
+        active=[t for t,v in work.items() if v["status"]=="active" and permitted(work,request,t)]
+        stop+=(" 获准未完 "+ "、".join(active[:4])+"。" if active else " 本轮无可启动的新动作。")
+    result["request"]=dict(mode=mode,deliverable=previous,stop=stop)
+    if request and mode=="execute":
+        result["request"]["ref"]=request["ref"]
+    if mode=="resume":
+        # The provider turn and an observed, parent-bound T3 run are separate
+        # dedup hints. Neither is evidence for granting or completing a task.
+        obs=result.get("observation") or {}
+        parent=(obs.get("parent") or {}).get("run")
+        result["request"]["event"]=(request or {}).get("turn") or (
+            hashlib.sha256(encode(parent).encode()).hexdigest() if parent else None)
+    result["historical_next"]=result["next"]
+    result["next"]=stop
+    for row in result["tasks"]:
+        if not permitted(work,request,row["id"]):
+            row.pop("workers",None)
+            if row["state"] in ("ready","eligible"):
+                row.update(scope_pending=True,reason="本轮不启动")
+    for group in ("available","eligible"):
+        result[group]=[t for t in result[group] if permitted(work,request,t)]
+
+
+def permitted(work,request,task):
+    if work and work.get(task,{}).get("status")!="active":
+        return False
+    if not request:
+        return True
+    # Enrollment is a host operation. A hook may narrow the response but can
+    # never mint a grant. Existing reservations and evidence intake are unaffected.
+    if not work or request["mode"] not in ("execute","resume"):
+        return False
+    if request["mode"]=="resume" and request.get("deliverable") not in (None,"execute"):
+        return False
+    return work[task]["seq"]>request["after"]
+
+
 def fingerprint(result):
     obs=result["observation"]
+    children=sorted(encode([c.get(k) for k in ("thread","run","parent_run","status","delivery")])
+                    for c in obs.get("children",[]))
+    pending=sorted((e["key"],e["version"]) for e in result.get("delegation_events",[]))
     return hashlib.sha256(encode([result["revision"],result["epoch"],result["feedback"]["key"],
-        result["focus"],result["next"],obs["status"],obs["trusted_seq"],_children(obs)]).encode()).hexdigest()
+        result["focus"],result["next"],obs["status"],obs["trusted_seq"],children,pending,
+        {k:v for k,v in result.get("request",{}).items() if k!="ref"},result.get("work")]).encode()).hexdigest()
 
 
 def respond(args, event):
@@ -73,6 +248,9 @@ def respond(args, event):
             return {}
         if binding.get("required_context") and binding["required_context"]!=[args.provider,args.session]:
             return {}
+        parent_run=(json.loads(row["body"]).get("parent") or {}).get("run")
+        if not _remember(conn,state,identity,event,name,parent_run):
+            return {}
         result=overview(conn,state)
         feedback=result["feedback"]
         obs=result["observation"]
@@ -86,6 +264,8 @@ def respond(args, event):
             "held":"前置证据有冲突，保留不受影响的独立分支。",
             "delivery_pending":"上次报告缺少完整快照。",
             "late_counter":"旧任期的反证需要核实。",
+            "delegation":"有新委派变化，核对原回执及其对当前判断的影响。",
+            "reconciling":"交接中的原工单待核对，勿重派。",
             "detached":"子轮已结束，工单仍在途。先核对实际交付。",
             "missing":"缺少有效交付，勿将线程结束视为任务成功。",
             "unbound":"有工单尚未绑定，避免重复派发。",
@@ -107,19 +287,35 @@ def respond(args, event):
             return {}
         lines=["项目接续信息，仅供核对，不改变授权。",
                "目标　"+_short(result["goal"]),"问题　"+_short(result["question"])]
-        if result.get("focus"):
-            lines.append("当前关注　"+_short(result["focus"]))
+        if result.get("focus") and result.get("request",{}).get("mode")=="resume" and result.get("work"):
+            lines.append("上次关注，待核　"+_short(result["focus"]))
         if result.get("evidence_version") is None:
             lines.append("旧项目尚无现行证据快照，勿以历史计划覆盖本轮要求。")
         counts = _children(obs)
         if counts and any(counts):
             lines.append("直属委派　在途 %d，失败或未知 %d，结束 %d。结束不代表已核验。" % counts)
+        pending=result.get("delegation_events",[])
+        if pending:
+            lines.append("待核委派　"+"、".join(e["ref"]+"("+e["status"]+")" for e in pending[:3])
+                         +f" 等共 {len(pending)} 项，按原任务核对。")
+        if result.get("request",{}).get("mode")=="resume":
+            for label,field in (("在途","running"),("待核","check"),("待接管","reconciling")):
+                if result.get(field):
+                    lines.append(label+"　"+"、".join(result[field][:4]))
+            task=result.get("default_task")
+            row=next((x for x in result["tasks"] if x["id"]==task),{})
+            rule=row.get("comparison")
+            if rule:
+                lines.append("线上可用　"+_short("、".join(rule["online"]))+
+                             "。离线真值和未确认输入不得作为线上方法。")
         if signal:
             lines.append(signal)
         if obs["status"]!="ok" and category!="observation":
             lines.append("观测暂不完整，不据此推断任务成功。")
-        if result.get("evidence_version") is not None or result.get("latest") or result.get("counters"):
-            lines.append("下一步　"+_short(result["next"]))
+        if result.get("request"):
+            lines.append("本轮　"+result["request"]["stop"])
+        else:
+            lines.append("旧计划仅作参考，先核对当前交付与授权。")
         message="\n".join(lines)
         conn.execute("INSERT OR REPLACE INTO z_context VALUES(?,?,?,?,?,?)",
                      (*identity, stamp,_stamp(_now())))
