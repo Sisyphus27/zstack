@@ -133,6 +133,38 @@ def _payload(raw, state):
     return data
 
 
+def _acp_final(db, state, item, ordinal, body):
+    """The ACP adapter has no phase. Require an independent, matching terminal item.
+
+    A missing phase in a different provider, a later tool, or a nested response
+    never qualifies. This is observation only, not a delivery or verification.
+    """
+    if (item.get("type") != "assistant_message" or item.get("status") != "completed"
+            or item.get("streaming") is not False or item.get("parentItemId") is not None
+            or item.get("nativeItemRef", {}).get("driver") != "antigravity"
+            or item.get("threadId") != state["thread"] or item.get("runId") != state["run"]
+            or body.get("threadId") != state["thread"] or body.get("runId") != state["run"]
+            or body.get("id") != item["messageId"] or body.get("creationSource") != "provider"
+            or body.get("role") != "assistant" or body.get("streaming") is not False
+            or item.get("text") != body.get("text") or not item.get("nodeId")
+            or item["nodeId"] != body.get("nodeId") or not item.get("providerThreadId")):
+        return False
+    row=db.execute("""
+        SELECT 1 FROM orchestration_v2_projection_runs r
+        JOIN orchestration_v2_projection_nodes n USING(thread_id,run_id)
+        WHERE r.thread_id=? AND r.run_id=? AND r.provider='antigravity'
+          AND r.status='completed' AND r.provider_thread_id=?
+          AND n.node_id=? AND n.kind='assistant_message' AND n.status='completed'
+          AND n.root_node_id=json_extract(r.payload_json,'$.rootNodeId')
+          AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_turn_items x
+              WHERE x.thread_id=r.thread_id AND x.run_id=r.run_id AND x.ordinal>?
+                AND (x.type!='checkpoint' OR x.status!='completed'))
+        LIMIT 2""", (state["thread"],state["run"],item["providerThreadId"],
+                      item["nodeId"],ordinal)).fetchall()
+    return len(row)==1
+
+
 def _answer(db, state, sent):
     # Select the last assistant item first. Never fall back to an earlier
     # message if the last one is streaming, corrected or has ambiguous links.
@@ -143,6 +175,9 @@ def _answer(db, state, sent):
                          AND json_valid(payload_json)
                     THEN CASE WHEN json_extract(payload_json,'$.phase')='final_answer'
                               THEN payload_json
+                              WHEN json_type(payload_json,'$.phase') IS NULL
+                                AND json_extract(payload_json,'$.nativeItemRef.driver')='antigravity'
+                                THEN payload_json
                               WHEN json_extract(payload_json,'$.phase') IN ('analysis','commentary','progress')
                               THEN '' END END
         FROM orchestration_v2_projection_turn_items
@@ -155,7 +190,8 @@ def _answer(db, state, sent):
     if (type(ordinal) is not int or ordinal < 0 or item is None
             or len(rows) == 2 and rows[1][0] == ordinal):
         raise ValueError("ambiguous T3 public message")
-    message = _id(_payload(item, state).get("messageId"))
+    data = _payload(item, state)
+    message = _id(data.get("messageId"))
     rows = db.execute(f"""
         SELECT {sent}, CASE WHEN role='assistant' AND streaming=0
                                   AND length(CAST(payload_json AS BLOB))<=262144
@@ -169,6 +205,8 @@ def _answer(db, state, sent):
     if created is not None and not state["started_at"] <= _time(created) <= state["completed_at"]:
         raise ValueError("inconsistent T3 public message time")
     body = _payload(raw, state)
+    if "phase" not in data and not _acp_final(db,state,data,ordinal,body):
+        raise ValueError("unconfirmed terminal ACP message")
     if body.get("messageId", message) != message:
         raise ValueError("conflicting T3 message identity")
     text, truncated = _excerpt(body.get("text"))

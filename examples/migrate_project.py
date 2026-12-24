@@ -25,6 +25,7 @@ from zstack.project import START, END, _checked, _write, instructions, read
 # SHA-256 of the canonical member-name -> content SHA-256 map, excluding only
 # project.json. ZIP timestamps and compression do not identify a release.
 _RELEASES = {
+    "a4b961c43da3f8ba6f887610e0e4a5373810ac437e7e751e845aa102fe51ea1d": "10.1.0a3",  # e03fe96
     "49e538dd4e5fbbc4380139a13948874eb1814899397222662cf679fbebe090a3": "10.0.0a5",  # 8eb8109
     "d8cec93b09f4b93e4315e068fb223c963f26c802ea2a979356e715291800bafd": "10.1.0a1",  # 894e539
     "cc1ad2bfec99d24d9c6d5d0c14c1c27786199ce9a190eed159e7cfc3952a528b": "10.1.0a2",  # e543aec

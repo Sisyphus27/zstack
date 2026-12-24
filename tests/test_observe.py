@@ -105,6 +105,54 @@ class ObserveTests(unittest.TestCase):
                                                   truncated=False)])
         self.assertNotIn("sensitive", str(result))
 
+    def test_phase_less_acp_requires_exact_terminal_message_and_node(self):
+        self.db.executescript(f"""
+            ALTER TABLE {RUNS} ADD COLUMN provider;
+            ALTER TABLE {RUNS} ADD COLUMN provider_thread_id;
+            ALTER TABLE {RUNS} ADD COLUMN payload_json;
+            CREATE TABLE orchestration_v2_projection_nodes(
+                thread_id,run_id,node_id,root_node_id,kind,status);
+            INSERT INTO {RUNS} VALUES ('parent','r',1,'completed','{START}','{DONE}',
+              'antigravity','pt','{{"rootNodeId":"root"}}');
+            INSERT INTO orchestration_v2_projection_nodes VALUES
+               ('parent','r','node','root','assistant_message','completed');
+            INSERT INTO {ITEMS} VALUES ('parent','r',2,'checkpoint','completed','{{}}');
+        """)
+        data=dict(threadId="parent", runId="r", nodeId="node", text="sample answer",streaming=False)
+        item=dict(data,messageId="m",providerThreadId="pt",type="assistant_message",
+                  nativeItemRef=dict(driver="antigravity"),status="completed",parentItemId=None)
+        message=dict(data, id="m",role="assistant",creationSource="provider")
+        self.db.execute(f"INSERT INTO {ITEMS} VALUES ('parent','r',1,'assistant_message','completed',?)",
+                        (json.dumps(item),))
+        self.db.execute(f"INSERT INTO {MESSAGES} VALUES ('parent','r','m','assistant',0,?,?)",
+                        (START,json.dumps(message)))
+        result=self.observe()
+        self.assertEqual(result["status"],"ok")
+        self.assertEqual(result["excerpts"][0]["text"],data["text"])
+        self.assertFalse(result["excerpts"][0]["verified"])
+        for stmt in [
+            f"UPDATE {RUNS} SET provider='codex'",
+            f"UPDATE {ITEMS} SET type='command_execution' WHERE ordinal=2",
+            f"UPDATE {MESSAGES} SET payload_json=json_set(payload_json,'$.text','other')",
+            f"UPDATE {ITEMS} SET payload_json=json_set(payload_json,'$.parentItemId','sub')",
+            "UPDATE orchestration_v2_projection_nodes SET root_node_id='different'",
+            f"UPDATE {ITEMS} SET payload_json=json_set(payload_json,'$.phase',NULL)",
+        ]:
+            with self.subTest(stmt=stmt):
+                self.db.execute("SAVEPOINT test")
+                self.db.execute(stmt)
+                self.assertIsNone(self._read_draft())
+                self.db.execute("ROLLBACK TO test")
+                self.db.execute("RELEASE test")
+
+    def _read_draft(self):
+        from zstack.observe import _answer
+        state=dict(thread="parent",run="r",started_at=START,completed_at=DONE)
+        try:
+            return _answer(self.db,state,"created_at")
+        except ValueError:
+            return None
+
     def test_excludes_examples_protocol_quotes_code_and_unclosed_fences(self):
         text = ("核对清单。\n```py\nsensitive\n```\n> sensitive\n"
                 "    sensitive\n示例：\nsensitive\n\nZSTACK/3 sensitive\n"
