@@ -134,8 +134,12 @@ def rehearse(folder):
         return {"rows":len(rows["base"])}
     forbidden=[]
     callbacks={("study",1,"export"):publish, ("study",1,"expand"):lambda:forbidden.append(1)}
+    def remeasure(row):
+        data = json.loads(records.read_text(encoding="utf-8"))
+        return dict(source="paired.json", facts={"same_input":data["base"]==data["variant"]})
     def run(name):
-        return execute(db,dict(new,task=name),refresh=lambda r:snapshot(src,r["thread"]),handlers=callbacks)
+        return execute(db,dict(new,task=name),refresh=lambda r:snapshot(src,r["thread"]),handlers=callbacks,
+                       remeasure=remeasure)
     try:
         run("expand")
     except ValueError:

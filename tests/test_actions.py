@@ -67,14 +67,18 @@ class ActionTests(unittest.TestCase):
         self.pages[site]=snap
         outcome=self.call("ingest",task=site,attempt=a,snapshot=snap)["task"]["state"]
         if outcome=="review":
-            # The verifier uses the actual job log, not the message's reported value.
-            line=next(x for x in self.log.read_text().splitlines() if x.startswith(site+" sample v2"))
-            old,new,_=map(int,line.split()[3:])
-            self.call("verify",task=site,attempt=a,source="jobs.log/"+site,facts={"gain":new-old})
+            self.call("verify",task=site,attempt=a,**self.measure(site))
         return a
+
+    def measure(self, site):
+        # Reopen the actual job log for each independent measurement.
+        line=next(x for x in self.log.read_text().splitlines() if x.startswith(site+" sample v2"))
+        old,new,_=map(int,line.split()[3:])
+        return dict(source="jobs.log/"+site,facts={"gain":new-old})
 
     def expand(self, site):
         return execute(self.db,self.args(task=site+"-expand"),handlers=self.handlers,
+                       remeasure=lambda row:self.measure(row["id"]),
                        refresh=lambda row:self.pages[row["id"]])
 
     def test_actual_jobs_prevent_early_noise_and_duplicate_writes(self):
@@ -108,6 +112,24 @@ class ActionTests(unittest.TestCase):
             self.expand("pine")
         self.assertNotIn("expand",self.log.read_text())
         self.assertTrue(self.call("status")["discuss"])
+
+    def test_host_must_reread_the_independent_measurements_before_start(self):
+        self.sample("pine")
+        self.call("release", task="pine-expand")
+        with self.assertRaisesRegex(ValueError, "remeasure"):
+            execute(self.db,self.args(task="pine-expand"),handlers=self.handlers,
+                    refresh=lambda row:self.pages[row["id"]])
+        # Change only the underlying original. The T3 delivery stays the same.
+        line=next(x for x in self.log.read_text().splitlines() if x.startswith("pine sample v2"))
+        self.log.write_text(self.log.read_text().replace(line, "pine sample v2 0 0 0"))
+        with self.assertRaisesRegex(ValueError, "independent measurements changed"):
+            self.expand("pine")
+        self.assertNotIn("expand", self.log.read_text())
+        row=self.call("brief", task="pine")["task"]
+        self.assertEqual((row["state"],row["verification"]["facts"]),("held",{"gain":0}))
+        self.assertNotIn("execution", self.call("brief",task="pine-expand")["task"])
+        with self.assertRaises(ValueError):
+            self.call("release", task="pine-expand")
 
     def test_uncertain_external_outcome_is_not_retried(self):
         self.sample("pine")

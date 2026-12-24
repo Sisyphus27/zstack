@@ -1,10 +1,10 @@
 # 项目接续
 
-项目包把计划、当前问题和一份经核对的证据快照嵌入 Python ZIP。主控运行一次 `resume` 即可读取基准数据和本机近期讨论。此路径不需要常驻服务。正式工单和外部操作由[宿主运行时](runtime.md)单独处理。
+项目包在首次激活时把初始计划和证据写入项目的 `.zstack/decision.sqlite`。请让[受信宿主](runtime.md)与项目入口使用同一份账本。接续不依赖常驻服务，也不自动启用工单或执行器。ZIP 仍含初始快照，不用作后续版本的证据。
 
 ## 准备项目包
 
-在受控目录中准备 UTF-8 编码的 `project.json`。下例只使用虚构的文档检索任务。外层 `project` 必须与目标目录名一致，`task` 必须引用一个具有 `comparison` 的核验任务。普通任务计划不能直接替代这份项目配置。
+在受控目录中准备 UTF-8 编码的 `project.json`。下例只使用虚构的文档检索任务。外层 `project` 必须与目标目录名一致，`task` 指定默认任务。普通任务不需要 `comparison` 和 `definitions`。也可用 `examples/research.json` 作为下方 `plan` 的值，将 `task` 改为 `sensitivity`，其余字段按项目填写。
 
 ```json
 {
@@ -66,20 +66,60 @@ python -B .zstack/v10.pyz check review
 
 ## 如何接续讨论
 
-安装后在同一 T3 环境和同一工作区新开主线程。主控按项目指引读取状态。程序从当前用户的 `~/.t3/userdata/statev2.sqlite` 只读查询匹配工作区的记录，限激活后创建、未删除、未分叉的线程，且只读取成功轮次里已经完成的公开助手消息。
+主控换人或会话重启后，先读一次 `resume`。给用户的答复直接回答当前问题，省略所有交接协议。单项询问无需逐项复述账本。
 
-当判断、有效反证或下一问题发生变化时，按 `resume` 返回的 `protocol` 在公开答复中单独写一行 `ZSTACK/3`。记录包含四个字段。
-
-| 字段 | 含义 |
+| 信息 | 返回字段 |
 | --- | --- |
-| `base` | 使用当前 `journal.cursor` |
-| `finding` | 新判断及其依据 |
-| `next` | 待解决的问题 |
-| `method` | 推荐的在线对照 ID，无推荐时留空字符串 |
+| 目标、问题、范围、局部工作为何重要 | goal、question、scope、focus、hypothesis、expected、supports |
+| 当前快照、项目判断、证据来源与影响 | evidence、evidence_source、findings、decisions、impact |
+| 尚未解决的反证、待决问题及下一步 | counters、late_counters、decisions_needed、next |
+| 任务全貌 | tasks、running、check、blocked、pending、available、parked |
+| 已签发未预约、已执行与回执不明 | issued、executions、uncertain |
+| 主控、换人原因与版本 | controller、handoff、cursor |
+| 待核讨论 | candidates、candidate_review、journal |
 
-程序按完成顺序重建记录。游标匹配、字段完整且方法合法时，记录才会推进游标。结果保留最近五条有效记录和最近五条错误。记录仅供讨论，不能替代核验或改变授权。遗漏记录、错误归因和未调用入口仍有可能。
+`brief` 只改变选中的任务，其余任务的情况仍在同一次读取里。执行回执中的 `context` 由宿主提供，例如 offline、trial 或 production。未注明时为 unspecified，不能据此宣称上线或取得收益。已完成操作后出现反证时，仍保留此前回执并标记依赖问题。
 
-出现 `journal.unavailable` 时，基准数据仍可使用，但近期讨论未经核实。删除早期线程、回滚历史或修改 T3 表结构都可能中断后续交接。切换客户端设备时应继续访问原来的 T3 环境和项目。各台主机的讨论记录互相独立，不要同步正在使用的数据库。
+### 待核候选
+
+仅在有实质变化且获准记账时，由主控工具调用 `python -B .zstack/v10.pyz note -`，通过标准输入送入 UTF-8 JSON。使用最近一次读取的完整 `cursor` 作为 `expected_version`。下面用 Python 展示调用方式，用户不用粘贴交接数据。
+
+```python
+import json, subprocess, sys
+cmd = [sys.executable, "-B", ".zstack/v10.pyz"]
+status = json.loads(subprocess.check_output(cmd + ["resume"]))
+entry = dict(finding="发现两份样本口径不同，待核对", next="查采样范围",
+             task="compare", methods=["keyword"], source="table-2")
+payload = dict(expected_version=status["cursor"], entry=entry)
+subprocess.run(cmd + ["note", "-"], check=True,
+               input=json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+```
+
+`finding`、`next` 必填。无方法对照时省略 `methods`。多项对照用数组，每项须属于该任务的合格集合。成功只返回候选编号和未核验标志。每个任务在概览里显示最近一条候选，其余保存在历史中。候选不更改正式结论、下一步、核验结果、授权与执行状态。旧游标、错项目或多余字段会被拒绝。失败后先重读，避免覆盖别人的进展。只读讨论或没有可用写入工具时不写入，不在公开答复中粘贴机器协议。
+
+### 正式判断与证据更新
+
+受信宿主使用 `python -B -m zstack resume --json --project catalog --db <项目账本>` 读取当前版本。管理请求经 `call record` 或 `call update` 传入。两者都要求顶层的 controller、epoch、expected_version，来自同一次读取。写后核对回执中的新游标。示例依照上文的 status 构造管理输入。
+
+```python
+current = json.loads(subprocess.check_output(cmd + ["resume"]))
+request = dict(controller=current["controller"], epoch=current["epoch"],
+               expected_version=current["cursor"],
+               entry=dict(kind="counter", task="compare", premise="两组输入应相同",
+                          text="复核发现第二组缺少一行", source="table-2/row-4",
+                          impact="不能归因于方法差异", next="核对缺失行来源"))
+```
+
+- `record` 的 entry.kind 支持 finding、decision、counter、question、resolve。必填 text、source、impact、next。task 可指定相关分支，省略时作用于全项目。可附 candidate 指向同一范围的待核编号，宿主须自行核对原件。
+- counter 必填 premise。反证沿任务依赖阻止新派单、放行和启动，保留独立分支。resolve 须给出 target 序号与依据，解除反证须提供新来源。它不会把任务变为已核验。未决项不会被最近几条讨论挤出。换版后找不到原任务时，先核对其影响范围再继续放行。
+- `update` 使用 task、source、evidence 替换快照，可传 focus。更换计划时一起提交 plan 和 reason。需先取得相应授权。受影响的在途、待核或已签发未完成工作存在时拒绝刷新。存在已核验依赖时须明确换版重新取证。失败会回滚，旧记录仍可通过 history 分页读取。独立 revise 未附快照时不再引用初始 ZIP 里的证据。
+- 以上接口依赖宿主信任边界，controller 和 cursor 防止陈旧写入，不能替代系统权限。拥有文件系统完全访问权限的进程仍可绕开该接口。不能将项目账本同步机制理解为跨主机锁。
+
+### 旧版兼容
+
+历史 `ZSTACK/3` 仅作只读候选。读取器识别同工作区主线程的成功轮次、公开最终答复末行及当时的方法资格。激活前创建的主线程需有激活后的轮次时间证据。旧记录中的 finding 与 next 各限 320 字符，method 只接受单个标识符。格式无效、历史断链或时间冲突会提示降级。无后续引用的尾部删除可能无法识别。旧回放只显示最近五条，正式账本独立保留。
+
+旧项目可在隔离副本中通过 `python -B -m zstack.project doctor --archive <原项目包路径>` 或 `resume --archive <原项目包路径>` 只读检查。显示的是读取器版本。legacy-read-only 表示旧绑定，旧包不会自动升级，旧版静态证据不能充当新账本的现行证据。不要反复激活覆盖已有目录。不要复制正在使用的 SQLite 文件或跨主机合并活动账本。
 
 ## 撤回项目绑定
 

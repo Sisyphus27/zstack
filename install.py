@@ -18,7 +18,7 @@ VENDOR = ROOT / "vendor/pstack"
 SKILL = ROOT / "skills/z-mode"
 RUNTIME_FILES = {"__init__.py", "__main__.py", "bridge.py", "intake.py", "local_t3.py", "executor.py",
                  "plan.py", "runtime.py", "storage.py", "view.py", "station.py",
-                 "semantics.py", "journal.py", "project.py"}
+                 "semantics.py", "journal.py", "project.py", "record.py"}
 SHORTCUT_MARKER = "<!-- z-mode:shortcut -->"
 SHORTCUT_POLICY = b"policy:\n  allow_implicit_invocation: false\n"
 RETIRED_SKILLS = ("codex-orchestration", "architecture-checkpoint", "research-dialogue")
@@ -167,13 +167,13 @@ def rules(path, skill, target):
     link = (skill / "SKILL.md").as_posix()
     block = newline.join((
         "<!-- z-mode:begin -->",
-        f"- **z-mode。** 复杂交付/接续/纠偏/验收/科研汇报，主控读 [z-mode](<{link}>)。"
-        "v10 仅接续一次，跳过旧剧本/路由/待办/核验，失败停该项。"
-        f"点名 $name 或 /name 查 `{skill.parent.as_posix()}/<name>/SKILL.md`、`{target.as_posix()}/skills/<name>/SKILL.md`，均无报未安装。"
-        "单查/进度/小改直办。问因/讨论/复盘只读，问因附证据/最小修法。追问不撤授权。"
+        f"- **z-mode。** 复杂任务/接续/纠偏/验收/科研汇报/受控操作，主控读 [z-mode](<{link}>)。"
+        "核目标/现役入口/验收，切换/压缩重核。主控答复不附协议。"
+        f"点名 $name、/name 顺查 `{skill.parent.as_posix()}/<name>/SKILL.md`、`{target.as_posix()}/skills/<name>/SKILL.md`，缺报未安装。"
+        "单问/进度/小改直办。问因/讨论/复盘只读，问因附证据/最小修法。追问不撤授权。"
         "执行者仅读本单指定路径，禁读 z-mode 与未交办技能；自检只报异常。"
-        "中文短句，术语/符号先释义。"
-        "先讲主线/改动/实测/未证，附链接。被质疑先核原件，改判给依据。"
+        "中文短句，先释术语/符号。"
+        "先讲主线/改动/实测/未证附链。被质疑先核原件，改判举证。"
         "T3 禁原生 LaTeX，用 Unicode 算式/代码块。文稿用 LaTeX。",
         "- **授权与安全。** 授权内换法照原标准验，禁绕过拒绝，只停受阻项。改目标/核心评价/降验收须获准。"
         "授权内自选最简通解（禁特判凑数），存疑小测。"
@@ -211,7 +211,7 @@ def shortcut(name, target, *, codex):
     # T3's Antigravity provider filters its startup list using this field.
     # Codex uses agents/openai.yaml instead.
     policy = "" if codex else "disable-model-invocation: true\n"
-    host = ("未绑定 v10 时，主控先读[宿主映射](../z-mode/harness-t3.md)和[本地覆写](../z-mode/overlay.md)。\n"
+    host = ("主控先读[宿主映射](../z-mode/harness-t3.md)和[本地覆写](../z-mode/overlay.md)。\n"
             if name in HOST_SHORTCUTS else "")
     return f"""---
 name: {name}
@@ -381,6 +381,7 @@ def sync(home, dry_run):
     source = ROOT / "zstack"
     if {p.name for p in source.glob("*.py")} != RUNTIME_FILES:
         raise ValueError("运行时源码文件与发布清单不一致")
+    print("仅同步独立运行时和 z-mode/SKILL.md。常驻规则、映射、覆写、快捷方式需完整安装，项目包另行更新。")
     pending = switch(home, dry=True)
     install_runtime(home, dry_run)
     if dry_run:
@@ -608,6 +609,8 @@ def repair_providers(merges, links, dry_run):
 
 
 def install(home, originals, sources, dry_run):
+    from examples.switch import check_launcher
+
     codex, gemini = home / ".codex", home / ".gemini"
     target = home / ".pstack"
     files = {target / name: data for name, data in originals.items()}
@@ -621,6 +624,7 @@ def install(home, originals, sources, dry_run):
                                    .replace(b"<ZMODE_DIR>", skill.as_posix().encode()))
             if re.search(rb"<[A-Z][A-Z_]*_DIR>", files[skill / name]):
                 raise ValueError(f"尚未展开目录变量 {skill / name}")
+        check_launcher(skill / "SKILL.md", target.as_posix(), files[skill / "SKILL.md"])
         if is_codex:
             files[skill / "agents/openai.yaml"] = SHORTCUT_POLICY
         files[path] = rules(path, skill, target)
@@ -664,7 +668,7 @@ def main():
     mode.add_argument("--runtime", action="store_true",
                       help="仅安装独立 Python 运行时，不修改客户端配置或数据库")
     mode.add_argument("--sync", action="store_true",
-                      help="升级并核对独立运行时及已安装的标准主控入口")
+                      help="仅升级并核对独立运行时和已安装的标准 z-mode/SKILL.md，不更新其余规则或项目包")
     mode.add_argument("--check", action="store_true", help="只读比较上游 main")
     mode.add_argument("--accept", metavar="COMMIT", help="仅将上游完整提交同步到 vendor/pstack")
     args = parser.parse_args()

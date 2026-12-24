@@ -1,4 +1,4 @@
-"""Retire only recognized v9 z-mode launchers, leaving project content and manual tools intact."""
+"""Upgrade standard v9 and v10a5 z-mode launchers only, leaving other rules and tools intact."""
 import argparse
 from pathlib import Path
 import sys
@@ -14,24 +14,48 @@ disable-model-invocation: true
 主控读[宿主映射](harness-t3.md)、[覆写](overlay.md)、`<PSTACK_DIR>/skills/poteto-mode/SKILL.md`。换环境/压缩后重核。接续核母问题/现役入口/受保护的验收。
 """
 
+V10A5 = """---
+name: z-mode
+description: 主控接续
+disable-model-invocation: true
+---
+
+可信项目根绑定 v10 时只跑一次 `python3 -B .zstack/v10.pyz resume`（Windows 用 `py -3 -B`）。
+未绑定直办。点名剧本才读[映射](harness-t3.md)、[覆写](overlay.md)、`<PSTACK_DIR>/skills/poteto-mode/SKILL.md`。
+"""
+
+
+def check_launcher(path, prefix, target):
+    """Preflight the same launcher templates for full and launcher-only installs."""
+    if path.resolve() != path:
+        raise ValueError("linked skill path: " + str(path))
+    raw = _checked(path)
+    if raw is not None and raw != target:
+        text = raw.decode("utf-8-sig").replace("\r\n", "\n").rstrip("\n")
+        # Windows launchers can spell their local path with backslashes.
+        # A slash in the instructions themselves is part of the template.
+        for local in (prefix + "/skills/poteto-mode/SKILL.md", prefix):
+            text = text.replace(local.replace("/", "\\"), local)
+        known = (OLD.replace("<PSTACK_DIR>", prefix), V10A5.replace("<PSTACK_DIR>", prefix),
+                 target.decode("utf-8"))
+        if text not in {template.rstrip("\n") for template in known}:
+            raise ValueError("unexpected version or custom edits: " + str(path))
+    return raw
+
+
 def switch(home, dry=False):
     home=Path(home).expanduser().resolve()
     new=(Path(__file__).resolve().parents[1]/"skills/z-mode/SKILL.md").read_text(encoding="utf-8")
     prefix=(home/".pstack").as_posix()
     target=new.replace("<PSTACK_DIR>",prefix).encode()
-    prior=OLD.replace("<PSTACK_DIR>",prefix)
     todo={}
     for directory in (".codex/skills", ".gemini/config/skills", ".gemini/skills"):
         path=home/directory/"z-mode/SKILL.md"
         if not path.exists():
             continue
-        if path.resolve()!=path:
-            raise ValueError("linked skill path: "+str(path))
-        raw=_checked(path)
-        if raw==target:
+        raw=check_launcher(path,prefix,target)
+        if raw is None or raw==target:
             continue
-        if raw.decode("utf-8-sig").replace("\r\n","\n").replace("\\","/").strip()!=prior.strip():
-            raise ValueError("unexpected version or custom edits: "+str(path))
         todo[path]=raw
     if dry:
         return list(todo)

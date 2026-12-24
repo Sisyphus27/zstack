@@ -49,6 +49,12 @@ def _truncated(obj):
     return any(flags)
 
 
+def confirms(page, status, source):
+    """Only a complete page can witness the particular receipt being used."""
+    return (status == "completed" and page["terminal"] and not page["incomplete"]
+            and any(r["kind"] == "result" and r["source"] == source for r in page["reports"]))
+
+
 def collect(snapshot, *, thread, attempt):
     """Read one page. A terminal thread can still have no usable delivery.
 
@@ -70,6 +76,7 @@ def collect(snapshot, *, thread, attempt):
     incomplete = _truncated(snapshot) or snapshot["hasMore"] or status not in _ACTIVE + _TERMINAL
     positions = set()
     reports = {}
+    unconfirmed = []
     available = 2 * 1024 * 1024
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("type"), str):
@@ -98,6 +105,15 @@ def collect(snapshot, *, thread, attempt):
             if frame > 64:
                 raise ValueError("too many frames in a single message")
             suffix = "" if frame == 1 else f"#{frame}"
-            reports[(pos, frame)] = dict(claim, source=f"t3:{thread}:{pos}{suffix}")
-    return {"reports": [reports[p] for p in sorted(reports)],
-            "terminal": status in _TERMINAL, "incomplete": incomplete}
+            report = dict(claim, source=f"t3:{thread}:{pos}{suffix}")
+            # A completed message is not necessarily from a successful run.
+            # Keep such measurements available for negative evidence only.
+            if claim["kind"] == "result" and item.get("runStatus", "completed") != "completed":
+                unconfirmed.append(report)
+            else:
+                reports[(pos, frame)] = report
+    page = dict(reports=[reports[p] for p in sorted(reports)],
+                terminal=status in _TERMINAL, incomplete=incomplete)
+    if unconfirmed:
+        page["unconfirmed"] = unconfirmed
+    return page

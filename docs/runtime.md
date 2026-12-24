@@ -73,7 +73,7 @@ progress 表示进度，counter 会立刻暂停依赖项，blocked 表示受阻�
 python3 -B -m zstack watch --db ../private/sandbox.sqlite --project catalog --t3-db /path/to/statev2.sqlite --parent PARENT_THREAD_ID --interval 5
 ```
 
-同一答复可分行包含反证和最终结果，反证不会被覆盖。无消息的活跃线程保持等待，结束仍无交付时标为 missing。本机表结构不兼容、缺少 WAL 旁文件或报告损坏时返回错误，不能据此确认成功。远端没有本地投影时，可信适配器要用 T3 原生读回取得相应环境的完整公开快照。每份快照需含 thread.threadId、thread.status、hasMore 和 items 数组。每条消息需有稳定 position、type、status、text。提交时用完整快照。若有分页、内容截断或仍在流式输出则不确认交付。不同来源的 position 不得混用。
+同一答复可分行包含反证和最终结果，反证不会被覆盖。无消息的活跃线程保持等待，结束仍无交付时标为 missing。本机表结构不兼容、缺少 WAL 旁文件或报告损坏时返回错误，不能据此确认成功。远端没有本地投影时，可信适配器要用 T3 原生读回取得相应环境的完整公开快照。每份快照需含 thread.threadId、thread.status、hasMore 和 items 数组。每条消息需有稳定 position、type、status、text。多轮适配器须逐条提供所属轮次的 runStatus。旧单轮快照兼容省略，混合轮次省略将无法区分早先失败的交付。提交时用完整快照。若有分页、内容截断或仍在流式输出则不确认交付。不同来源的 position 不得混用。
 
 ## 受信接口
 
@@ -97,13 +97,17 @@ python3 -B -m zstack call handoff --db ../private/sandbox.sqlite --project catal
 | bind | task、attempt、thread | 将指定工单绑定到一个明确的线程 |
 | ingest | task、attempt、snapshot | 导入一份公开快照。旧工单不改变当前状态 |
 | verify | task、attempt、source、facts | 核对来自原始数据的独立测量，排除 T3 报告作为第二来源 |
+| record | expected_version、entry | 将核对后的项目判断和未决项追加到账本，详见[写入边界](project.md#正式判断与证据更新) |
+| update | expected_version、source、task、evidence，可附 focus、plan 和 reason | 原子更新当前快照，保留历史 |
 | release | task | 原子签发一次本地订单，无外部副作用。正式动作仍需经过执行器 |
 
 管理接口也接受主控的四个操作，名称去掉 zstack_ 前缀。原件的真实性需要受信核验器保障。运行时比较格式、数值和判据，不会凭借路径字符串证明来源可信。发生明确反证、来源冲突或前提失效后，不自动恢复同一工作。确需更改前提时，受信管理器记录原因后换版。
 
 ## 运行受控动作
 
-`zstack.executor.execute(db, request, refresh=..., handlers=...)` 只接受由宿主代码登记的回调。request 指定 project、controller、epoch 和 task。refresh 接收任务卡，须返回该线程刚读取的完整快照。handlers 根据项目、版本、动作三元组查找零参数函数。函数返回非空 JSON 对象作为回执。完整示例见 `examples/rehearse.py` 和 `tests/test_actions.py`。
+`zstack.executor.execute(db, request, refresh=..., remeasure=..., handlers=...)` 只接受由宿主代码登记的回调。request 指定 project、controller、epoch 和 task。refresh 接收任务卡，须返回该线程刚读取的完整快照。remeasure 逐项重读直接与传递依赖的原始数据，返回仅含 source 和 facts 的字典。新启动缺此回调时拒绝执行。handlers 根据项目、版本、动作三元组查找零参数函数。函数返回非空 JSON 对象作为回执。完整示例见 `examples/rehearse.py` 和 `tests/test_actions.py`。
+
+交班后，未预约的旧订单可以在重新核验后按原编号接管。已预约、执行不明或已完成的订单禁止重新启动。新的独立反证可将已接受的任务重新转为 held。旧任期补交的反证单列待核，不修改当前任期的授权。失败轮次的正面结果、残页消失的结果均不能用作有效交付。
 
 签发后仍要重读证据并在 SQLite 事务内核验状态，取得执行权才调用外部函数。并发或重试只能取得一次执行权。回调崩溃或回执丢失时留在 reserved 或 uncertain，先查本地作业原件，不能盲目重试。该设计不能提供任意远程服务的恰好一次语义。任务启动后才出现的反证无法撤销已产生的副作用。
 

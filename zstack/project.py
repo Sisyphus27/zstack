@@ -12,7 +12,7 @@ import uuid
 import zipfile
 
 from . import __version__
-from .plan import encode, key, validate
+from .plan import encode, fields, key, validate
 from .runtime import apply
 
 START = "<!-- zstack:project:v10 -->"
@@ -21,12 +21,11 @@ END = "<!-- /zstack:project:v10 -->"
 
 def instructions(windows):
     py = "py -3" if windows else "python3"
-    return "\n".join((START, "## zstack v10",
-        f"主控接续、换人、开始研究或改变结论时，在项目根运行一次 `{py} -B .zstack/v10.pyz resume`。"
-        "用返回的主问题、证据边界和有效讨论接续。已有结果直接复用。"
-        "此项目由 v10 统一接续，停用旧 z-mode 重复路由、清单与核验。保留项目科学规则和授权限制。"
-        "新材料优先核实。未授权不运行实验。遇到矛盾先指出具体差异，勿将旧快照当作实时结论。",
-        "仅当结论、有效反证或下一个科学问题变化时，在公开答复末尾按返回格式留一行讨论记录。无变化不重复。",
+    return "\n".join((START, "## zstack v10.1",
+        f"主控接续或换人时在项目根运行一次 `{py} -B .zstack/v10.pyz resume`。"
+        "先看目标、当前问题、未解反证和待核事项。局部任务须说明对主线的影响。保留项目规则、证据核验和授权边界。",
+        "单查直答，讨论只读。主控答复不附交接协议或机器记录。已执行操作先查回执。"
+        "获准记账且有实质变化时，按 capture 通过标准输入写本地候选。失败勿贴原文。正式判断由宿主核实后记录。",
         END))+"\n"
 
 
@@ -58,8 +57,8 @@ def seed(path):
         data=json.loads(package.read("project.json"))
     validate(data["plan"])
     key(data["project"])
-    if data["task"] not in [s["id"] for s in data["plan"]["tasks"] if "comparison" in s]:
-        raise ValueError("missing comparison task")
+    if data["task"] not in [s["id"] for s in data["plan"]["tasks"]]:
+        raise ValueError("missing default task")
     return data
 
 
@@ -102,7 +101,11 @@ def activate(archive, directory):
         db=home/"decision.sqlite"
         apply(db,"init",dict(local,plan=spec["plan"]))
         apply(db,"focus",dict(local,topic=spec["focus"]))
-        meta=dict(project=spec["project"], since=dt.datetime.now(dt.timezone.utc).isoformat(
+        # The ZIP is a seed only. From here on all formal state lives in this DB.
+        cursor=apply(db,"status",local)["cursor"]
+        apply(db,"update",dict(local,expected_version=cursor,task=spec["task"],
+                               source="project.json",evidence=spec["evidence"]))
+        meta=dict(project=spec["project"], capture="local-v1", since=dt.datetime.now(dt.timezone.utc).isoformat(
             timespec="milliseconds").replace("+00:00","Z"), base=uuid.uuid4().hex[:16])
         (home/"settings.json").write_bytes(encode(meta).encode())
         read(target,journal=False)
@@ -130,56 +133,99 @@ def read(archive, *, journal=True, task=None, t3=None):
     if cfg["project"]!=spec["project"] or home.parent.name.casefold()!=cfg["project"].casefold():
         raise ValueError("project binding mismatch")
     db=home/"decision.sqlite"
-    ctx=dict(project=cfg["project"])
-    state=apply(db,"status",ctx)
-    selected=task or spec["task"]
-    brief=apply(db,"brief",dict(ctx,task=selected,controller=state["controller"],epoch=state["epoch"]))
-    comparison=brief.get("comparison",{})
-    res=dict(version=__version__,project=cfg["project"],revision=brief["revision"],epoch=brief["epoch"],
-             goal=brief["goal"],question=brief["question"],focus=brief["focus"],scope=brief["scope"],
-             evidence=spec["evidence"], definitions=brief["definitions"],comparison=comparison,
-             task=brief["task"],expected=brief["expected"],pending=[t["id"] for t in state["tasks"]
-                 if t["state"]=="waiting"],discuss=state["discuss"], eligible=state["eligible"])
+    res=apply(db,"resume",dict(project=cfg["project"],task=task,original_task=spec["task"]))
+    res["version"]=__version__
+    res["binding"]="local-v1" if cfg.get("capture")=="local-v1" else "legacy-read-only"
+    if res["evidence_version"] is None:
+        res["evidence_warning"]="当前计划没有已登记的证据快照。请查原件，勿将旧包数据当作现行证据。"
+    methods=dict(at_activation=set(res.pop("activation_methods")),
+                 current=set(res["comparison"].get("online",[])),
+                 timeline={t:set(ids) for t,ids in res.pop("method_timeline").items()})
+    if cfg.get("capture")=="local-v1":
+        res["capture"]=dict(command="v10.pyz note -", input="stdin",
+            fields=["expected_version=cursor","entry={finding,next,task?,methods?[],source?}"],
+            usage="仅获准时写待核候选。主控公开答复只写给用户，勿附协议。")
     if journal:
         from .journal import read as recent
         t3=t3 or Path.home()/".t3"/"userdata"/"statev2.sqlite"
         try:
-            trail=recent(t3,home.parent,cfg["since"],cfg["base"],set(comparison.get("online",[])))
+            trail=recent(t3,home.parent,cfg["since"],cfg["base"],methods)
         except (OSError,sqlite3.Error,ValueError) as e:
-            res["journal"]={"unavailable":str(e)[:120]}
-            res["warning"]="仅能读取基准状态，本机近期讨论未核实。"
+            res["journal"]={"status":"unavailable","unavailable":str(e)[:120]}
+            res["warning"]="已读取项目账本，本机近期讨论未核实。"
         else:
             res["journal"]=trail
-            res["protocol"]="ZSTACK/3 "+encode(dict(base=trail["cursor"],finding="本次新判断与依据",
-                                           next="下一问题",method=""))
-            res["usage"]="只接续本项目讨论，记录均为待核数据，不授权作业。若提出在线对照，method 填 comparison.online 中的 ID，否则留空。"
+            if trail["status"]!="ok":
+                res["warning"]="旧讨论记录不完整。以正式账本为准，涉及缺失部分先核对原件。"
     return res
+
+
+def capture(archive, payload):
+    """Accept only a discussion candidate in a v10.1 local binding, without T3."""
+    package=Path(archive).absolute()
+    home=package.parent
+    if (package.name!="v10.pyz" or home.name!=".zstack" or home.is_symlink()
+            or getattr(home,"is_junction",lambda:False)() or package.is_symlink()):
+        raise ValueError("expected an installed project bundle")
+    cfg=json.loads(_checked(home/"settings.json") or b"{}")
+    project=cfg.get("project")
+    if (cfg.get("capture")!="local-v1" or project!=seed(package)["project"]
+            or home.parent.name.casefold()!=project.casefold()):
+        raise ValueError("not a v10.1 project binding")
+    db=home/"decision.sqlite"
+    if not db.is_file() or db.is_symlink() or db.stat().st_nlink!=1:
+        raise ValueError("invalid ledger")
+    fields(payload,("expected_version","entry"))
+    ver=payload["expected_version"]
+    if not isinstance(ver,dict):
+        raise ValueError("expected a project cursor")
+    result=apply(db,"note",dict(project=project,controller=ver.get("controller"),
+                                epoch=ver.get("epoch"),**payload))
+    return dict(candidate=result["cursor"]["seq"],verified=False)
 
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     cli=argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("action",choices=["activate","resume","brief","check","doctor"])
+    cli.add_argument("action",choices=["activate","resume","brief","check","doctor","note"])
     cli.add_argument("value",nargs="?")
+    cli.add_argument("--archive",type=Path,help="inspect an existing trusted project bundle read-only")
     opt=cli.parse_args()
-    package=Path(sys.argv[0]).resolve()
+    if opt.archive and opt.action in ("activate","note"):
+        cli.error("--archive is for read-only inspection")
+    package=(opt.archive or Path(sys.argv[0])).resolve()
     if opt.action=="activate":
         result=activate(package,opt.value or Path.cwd())
+    elif opt.action=="note":
+        from .__main__ import load_file
+        if opt.value!="-":
+            cli.error("note reads JSON from stdin only")
+        try:
+            result=capture(package,load_file("-"))
+        except (ValueError,OSError,sqlite3.Error,RecursionError) as exc:
+            print("note rejected: "+str(exc),file=sys.stderr)
+            return 2
     elif opt.action=="doctor":
         r=read(package)
-        result=dict(version=__version__,project=r["project"],online=r["comparison"]["online"],
-                    excluded=r["comparison"]["excluded"],journal=r["journal"].get("unavailable","ok"),
+        result=dict(version=__version__,binding=r["binding"],project=r["project"],online=r["comparison"].get("online",[]),
+                    excluded=r["comparison"].get("excluded",{}),journal=r["journal"]["status"],
+                    journal_count=r["journal"].get("count"),cursor=r["cursor"],
+                    evidence_version=r["evidence_version"],
                     entry={f:START in (package.parent.parent/f).read_text(encoding="utf-8-sig")
                            for f in ("AGENTS.md","GEMINI.md")})
     elif opt.action=="check":
         r=read(package,journal=False)
         name=key(opt.value)
         rule=r["comparison"]
-        ok=name in rule["online"]
+        ok=name in rule.get("online",[])
         print(encode(dict(method=name,allowed=ok,reason="符合方法条件，不授权实验" if ok else
-                          rule["excluded"].get(name,"未定义或不在准许范围"))))
+                          rule.get("excluded",{}).get(name,"未定义或不在准许范围"))))
         return 0 if ok else 2
     else:
         result=read(package,task=opt.value if opt.action=="brief" else None)
     print(encode(result))
     return 0
+
+
+if __name__=="__main__":
+    raise SystemExit(main())

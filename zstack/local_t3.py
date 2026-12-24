@@ -11,7 +11,7 @@ __all__ = ["snapshot", "discover"]
 # The turn ordinal survives a second poll. Never renumber a filtered message
 # list, reuse a pagination cursor, or turn a message UUID into a position.
 _MESSAGES = """
-SELECT t.ordinal, t.status, m.streaming,
+SELECT t.ordinal, t.status, m.streaming, r.status,
        CASE WHEN length(CAST(m.payload_json AS BLOB)) <= 4194304
             THEN json_extract(m.payload_json, '$.text') END
 FROM orchestration_v2_projection_turn_items AS t
@@ -50,7 +50,7 @@ def _read(db, thread):
         phase = "waiting"
     items = []
     budget = 2 * 1024 * 1024
-    for pos, status, streaming, text in db.execute(_MESSAGES, (thread,)):
+    for pos, status, streaming, run_status, text in db.execute(_MESSAGES, (thread,)):
         if len(items) >= 10000 or not isinstance(text, str):
             raise ValueError("missing or oversized T3 assistant data")
         if type(pos) is not int or pos < 0 or (items and pos <= items[-1]["position"]):
@@ -60,7 +60,9 @@ def _read(db, thread):
         budget -= len(text.encode())
         if budget < 0:
             raise ValueError("T3 assistant output exceeds 2 MiB")
-        items.append(dict(position=pos, type="assistant_message", text=text,
+        # The latest run can be an empty success after an interrupted attempt.
+        # Keep the owning run with each public message, including live counters.
+        items.append(dict(position=pos, type="assistant_message", text=text, runStatus=run_status,
                           status="running" if streaming else status))
     return dict(thread=dict(threadId=thread, status=phase), items=items, hasMore=False)
 

@@ -54,6 +54,8 @@ def sync(db,project,t3,parent=None):
                                        incomplete=res.get("incomplete",False))
         except ValueError as err:
             results[task["id"]]={"error":str(err)}
+    from .runtime import sync_retired
+    results.update(sync_retired(db, project, t3, status["retired_attempts"]))
     return results
 
 
@@ -74,6 +76,8 @@ def main():
             p.add_argument("--directory",required=True)
             p.add_argument("--outbox",action="store_true",help="ask a local host for a pre-authorized ticket")
             p.add_argument("--codex",action="store_true",help="also write a project-local MCP definition")
+        if op=="resume":
+            p.add_argument("--json",action="store_true",help="read the complete handoff")
         if op=="history":
             p.add_argument("--after",type=int,default=0)
         if op in ("sync","watch"):
@@ -83,7 +87,7 @@ def main():
             p.add_argument("--interval",type=float,default=5)
         if op=="call":
             p.add_argument("operation",choices=("brief","dispatch","bind","ingest","verify","release",
-                                                "focus","propose","handoff","revise"))
+                                                "focus","propose","handoff","revise","record","update"))
             p.add_argument("--input",default="-",help="UTF-8 JSON file or - for stdin")
     args=parser.parse_args()
     db,pr,op=args.db,args.project,args.action
@@ -122,7 +126,8 @@ def main():
             previous=results
             time.sleep(args.interval)
     if op=="resume":
-        print(render(apply(db,"status",d)))
+        result = apply(db,"resume",d)
+        print(encode(result) if args.json else render(result))
         return
     if op=="call":
         op=args.operation

@@ -60,6 +60,51 @@ class LateReceiptTests(unittest.TestCase):
                 state = self.ingest(self.page("result", pos=2))["task"]["state"]
                 self.assertEqual(state, "missing" if label == "failure" else "held")
 
+    def test_partial_result_cannot_supply_a_later_empty_terminal_page(self):
+        self.start("partial")
+        full = self.page("result")
+        self.assertEqual(self.ingest(dict(full, hasMore=True))["task"]["state"], "running")
+        self.assertEqual(self.ingest(self.page())["task"]["state"], "missing")
+        with self.assertRaises(ValueError):
+            self.call("verify", task="baseline", attempt=self.attempt, source="original",
+                      facts={"same_input":True})
+        with self.assertRaises(ValueError):
+            self.call("release", task="export")
+        self.assertEqual(self.ingest(full)["task"]["state"], "review")
+
+    def test_unsuccessful_owning_run_cannot_suppress_negative_measurements(self):
+        self.start("negative")
+        snap = self.page("result", value=False)
+        snap["items"][0]["runStatus"] = "interrupted"
+        self.assertEqual(self.ingest(snap)["task"]["state"], "held")
+        self.assertEqual(self.ingest(self.page("result", pos=2))["task"]["state"], "held")
+
+    def test_retired_counter_is_scoped_deduplicated_and_never_authorizes(self):
+        self.start("retired")
+        self.call("handoff", to="second", reason="rotate")
+        before = self.call("status")
+        self.assertEqual(self.ingest(self.page("result")), dict(state="stale", received=0))
+        bad = self.page("counter")
+        bad["thread"]["threadId"] = "other"
+        with self.assertRaises(ValueError):
+            self.ingest(bad)
+        self.assertEqual(self.call("status"), before)
+        counter = self.page("counter", value=False, status="running")
+        with patch("zstack.local_t3.snapshot", return_value=counter) as read:
+            update = sync(self.db, self.project, "synthetic")
+            read.assert_called_once_with("synthetic", "child")
+            self.assertEqual(update["retired:"+self.attempt], dict(state="stale", received=1))
+            self.assertEqual(sync(self.db, self.project, "synthetic"), {})
+        current = self.call("status")
+        self.assertEqual(current["tasks"], before["tasks"])
+        self.assertEqual(current["eligible"], before["eligible"])
+        entry, = current["late_counters"]
+        self.assertEqual((entry["epoch"], entry["task"], entry["source"], entry["attempt"]),
+                         (1, "baseline", "t3:child:1", self.attempt))
+        self.assertEqual(self.call("history")["events"][-1]["kind"], "late_counter")
+        self.assertEqual(self.ingest(self.page("result", value=False, pos=2))["received"], 1)
+        self.assertEqual(len(self.call("status")["late_counters"]), 2)
+
     def test_replacement_or_handoff_retires_missing_attempt(self):
         for op in ("dispatch", "handoff"):
             with self.subTest(op=op):

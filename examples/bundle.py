@@ -11,8 +11,8 @@ def bundle(spec, destination):
     validate(spec["plan"])
     key(spec["project"])
     text(spec["focus"],"focus")
-    if spec["task"] not in [x["id"] for x in spec["plan"]["tasks"] if "comparison" in x]:
-        raise ValueError("missing comparison")
+    if spec["task"] not in [x["id"] for x in spec["plan"]["tasks"]]:
+        raise ValueError("missing default task")
     if not isinstance(spec["evidence"],dict):
         raise ValueError("expected a bounded evidence object")
     data=encode(spec).encode()

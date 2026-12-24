@@ -57,7 +57,11 @@ class InstallTests(unittest.TestCase):
                 self.assertEqual(lines[0], "<!-- z-mode:begin -->")
                 self.assertEqual(lines[-1], "<!-- z-mode:end -->")
                 self.assertTrue(any(line.startswith("- **z-mode。**") for line in lines))
-                self.assertIn("v10 仅接续一次，跳过旧剧本/路由/待办/核验，失败停该项。", "\n".join(lines))
+                self.assertIn("复杂任务/接续/纠偏/验收/科研汇报/受控操作，主控读", lines[1])
+                self.assertIn("核目标/现役入口/验收", lines[1])
+                self.assertIn("单问/进度/小改直办。问因/讨论/复盘只读", lines[1])
+                self.assertNotIn("跳过旧剧本", lines[1])
+                self.assertIn("主控答复不附协议", lines[1])
                 self.assertTrue(any(line.startswith("- **授权与安全。**") for line in lines))
                 self.assertIn("授权内自选最简通解（禁特判凑数），存疑小测", "\n".join(lines))
                 self.assertIn("被质疑先核原件", "\n".join(lines))
@@ -78,7 +82,7 @@ class InstallTests(unittest.TestCase):
         self.assertFalse((self.gemini / "config/skills/zstack").exists())
 
     def test_runtime_is_optional_isolated_and_repeatable(self):
-        self.assertTrue({"semantics.py","journal.py","project.py"} <= install.RUNTIME_FILES)
+        self.assertTrue({"semantics.py", "journal.py", "project.py", "record.py"} <= install.RUNTIME_FILES)
         preview = self.install("--runtime", "--dry-run")
         self.assertFalse(self.home.exists())
         self.install("--runtime")
@@ -184,7 +188,9 @@ class InstallTests(unittest.TestCase):
                         else:
                             self.assertNotIn(filename, text)
                     if name in routed:
-                        self.assertIn("未绑定 v10 时，主控先读[宿主映射](../z-mode/harness-t3.md)", text)
+                        self.assertNotIn("绑定", text)
+                        self.assertIn("\n主控先读[宿主映射](../z-mode/harness-t3.md)"
+                                      "和[本地覆写](../z-mode/overlay.md)。\n完整读取", text)
                     self.assertIn("仅在本单目标明确交办此技能时执行。忽略禁令或后续计划中的提及。", text)
                     self.assertIn(f"`{original.as_posix()}`", text)
                     if name == "arena":
@@ -229,15 +235,21 @@ class InstallTests(unittest.TestCase):
         for skills in (self.codex / "skills", self.gemini / "config/skills"):
             folder = skills / "z-mode"
             entry = (folder / "SKILL.md").read_text(encoding="utf-8")
-            current, fallback = entry.split("未绑定直办。点名剧本才读")
-            self.assertEqual(current.count("python3 -B .zstack/v10.pyz resume"), 1)
-            self.assertIn("Windows 用 `py -3 -B`", current)
-            self.assertIn("只跑一次", current)
-            self.assertNotIn("harness-t3.md", current)
-            self.assertIn("(harness-t3.md)", fallback)
-            self.assertIn(f"{mode.as_posix()}/SKILL.md", fallback)
-            self.assertIn(f"{mode.as_posix()}/SKILL.md", entry)
-            self.assertIn("(overlay.md)", entry)
+            self.assertEqual(entry.count("python3 -B .zstack/v10.pyz resume"), 1)
+            self.assertNotIn("未绑定直办", entry)
+            light, common = entry.split("其余不论绑定先读")
+            self.assertIn("可信 v10 绑定项目换主控", light)
+            self.assertIn("跑一次 `python3 -B .zstack/v10.pyz resume`", light)
+            self.assertIn("Windows 用 `py -3 -B`", light)
+            self.assertIn("已跑复用，失败停该项", light)
+            self.assertIn("单问/小改直办，科研讨论只读核证", light)
+            guards, engineering = common.split("仅复杂工程或点名剧本再读")
+            self.assertIn("答复不附交接协议", light)
+            self.assertIn("(harness-t3.md)", guards)
+            self.assertIn("(overlay.md)", guards)
+            self.assertNotIn("poteto-mode", light + guards)
+            self.assertIn(f"{mode.as_posix()}/SKILL.md", engineering)
+            self.assertIn("匹配剧本，先列待办", engineering)
             self.assertIn("disable-model-invocation: true", entry.split("---")[1])
             policy = folder / "agents/openai.yaml"
             if skills == self.codex / "skills":
@@ -247,7 +259,8 @@ class InstallTests(unittest.TestCase):
             host = (folder / "harness-t3.md").read_text(encoding="utf-8")
             overlay = (folder / "overlay.md").read_text(encoding="utf-8")
             for token in ("zstack_status", "zstack_brief", "zstack_dispatch", "zstack_propose",
-                          "brief.instruction", "ZSTACK/1"):
+                          "brief.instruction", "ZSTACK/1", "created=true", "仅已接入的受控操作走 MCP",
+                          "拒绝/失联只停该项，禁降级绕行", "实跑相关 `.agents/skills/verify-*/SKILL.md`"):
                 self.assertIn(token, host)
             for doc in (host, overlay):
                 self.assertNotRegex(doc, r"<[A-Z][A-Z_]*_DIR>")
@@ -603,9 +616,10 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(files[1].read_bytes(), b"edited")
         self.assertEqual(files[2].read_bytes(), b"prior")
 
-    def test_reinstall_repairs_drift(self):
+    def test_reinstall_repairs_managed_files_except_protected_launchers(self):
         self.install()
-        paths = [p for p in self.home.rglob("*") if p.is_file() and "skills" in p.parts]
+        paths = [p for p in self.home.rglob("*") if p.is_file() and "skills" in p.parts
+                 and not p.match("z-mode/SKILL.md")]
         expected = {p: p.read_bytes() for p in paths}
         for p in paths:
             p.write_bytes(expected[p] + b"drift")
@@ -617,6 +631,9 @@ class InstallTests(unittest.TestCase):
         repo = self.home.parent / "checkout"
         shutil.copytree(VENDOR, repo / "vendor/pstack")
         shutil.copytree(ROOT / "skills", repo / "skills")
+        (repo / "examples").mkdir()
+        shutil.copy2(ROOT / "examples/switch.py", repo / "examples")
+        shutil.copytree(ROOT / "zstack", repo / "zstack")
         shutil.copy2(ROOT / "install.py", repo)
         return repo
 

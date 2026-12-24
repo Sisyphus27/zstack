@@ -2,11 +2,11 @@
 import json
 from uuid import uuid4
 
-from .intake import collect
+from .intake import collect, confirms
 from .plan import encode, key, text, validate
 from .semantics import assess
 from .storage import transaction
-from .view import brief, card, index, view
+from .view import brief, card, confirmed, index, view
 
 
 def _new(project, controller, plan, rev=1, epoch=1):
@@ -38,6 +38,7 @@ def _attempt(state, data):
 
 def _hold(state, task, reason):
     # Invalidate descendants even if a later page contradicts a previously verified result.
+    state["slots"][task].pop("delivery_pending", None)
     state["slots"][task].update(state="held", reason=reason)
     affected = {task}
     for _ in range(len(state["slots"])):
@@ -50,15 +51,15 @@ def _hold(state, task, reason):
     for name in affected-{task}:
         s = state["slots"][name]
         if s["state"] in ("accepted","running","review"):
+            s.pop("delivery_pending", None)
             s.update(state="invalid",reason="前置条件发生变化，原工单失效")
         if s["state"] == "issued":
-            s["reason"] = "签发后出现反证，须复核；既有操作无法自动撤销"
+            s["reason"] = ("签发后出现反证，须复核，既有操作无法自动撤销" if s.get("execution")
+                           else "签发后出现反证，尚未预约执行，禁止启动")
 
 
-def _late_result(conn, state, spec, slot, page):
-    # A prior partial page alone cannot supply the final receipt.
-    if (not any(r["kind"] == "result" and r["source"] == slot["source"] for r in page["reports"])
-            or any(state["slots"][k]["state"] != "accepted" for k in spec["requires"])):
+def _late_result(conn, state, spec, slot):
+    if not confirmed(state).issuperset(spec["requires"]):
         return False
     # Check the original terminal event, including for pre-existing ledgers.
     row = conn.execute("""SELECT detail FROM events WHERE project=? AND revision=? AND epoch=?
@@ -67,16 +68,47 @@ def _late_result(conn, state, spec, slot, page):
     return row is not None and json.loads(row[0]) == dict(attempt=slot["attempt"], status="completed")
 
 
+def _admissible(state, spec, page):
+    yield from page["reports"]
+    # An unsuccessful run cannot establish success, even after a later empty
+    # turn. A counterexample observed in that run still deserves attention.
+    for report in page.get("unconfirmed", []):
+        if assess(state["plan"], spec, report["facts"])[1]:
+            yield report
+
+
+def _receive_retired(conn, state, spec, data, note):
+    result = dict(state="stale", received=0)
+    old = state.get("retired_attempts", {}).get(data["attempt"])
+    if not old or old["task"] != spec["id"]:
+        return result
+    page = collect(data.get("snapshot"), thread=old["thread"], attempt=data["attempt"])
+    for claim in _admissible(state, spec, page):
+        if claim["kind"] != "counter" and not (
+                claim["kind"] == "result" and assess(state["plan"], spec, claim["facts"])[1]):
+            continue
+        inserted = conn.execute("INSERT OR IGNORE INTO reports VALUES (?,?,?,?)",
+                                (state["project"], data["attempt"], claim["source"], encode(claim)))
+        if inserted.rowcount:
+            report = dict(old, **claim)
+            state.setdefault("late_counters", []).append(report)
+            note("late_counter", spec["id"], report)
+            result["received"] += 1
+    return result
+
+
 def _receive(conn, state, data, note):
     """Gather claims from a bound public thread. Never treat a claim as verification."""
-    spec, slot = _attempt(state,data)
+    spec, slot = _task(state, data)
+    if key(data.get("attempt")) != slot.get("attempt"):
+        return _receive_retired(conn, state, spec, data, note)
     name = spec["id"]
     if not slot.get("thread") or slot["state"] == "invalid":
         raise ValueError("unbound or invalidated attempt")
     snap = data.get("snapshot")
     page = collect(snap, thread=slot["thread"], attempt=slot["attempt"])
     fresh = 0
-    for claim in page["reports"]:
+    for claim in _admissible(state, spec, page):
         src = claim["source"]
         serialized = encode(claim)
         identity = state["project"], slot["attempt"], src
@@ -113,7 +145,8 @@ def _receive(conn, state, data, note):
         if slot.get("blocked") or (slot.get("result") and encode(slot["facts"]) != encode(facts)):
             _hold(state,name,"同一工单的结果相互矛盾")
             continue
-        slot.update(result=True,summary=claim["summary"],source=src,facts=facts)
+        if slot["state"] not in ("review", "accepted"):
+            slot.update(result=True,summary=claim["summary"],source=src,facts=facts)
         if negative:
             _hold(state,name,"实测未过前置条件 "+"、".join(negative))
         elif missing:
@@ -122,10 +155,18 @@ def _receive(conn, state, data, note):
     done = page["terminal"] and not page["incomplete"]
     if page["terminal"] and status != "completed" and slot["state"] in ("running","missing"):
         slot["terminal_failed"] = True
-    valid = (done and status == "completed" and slot.get("result") and not slot.get("terminal_failed")
+    valid = (slot.get("result") and confirms(page, status, slot["source"])
+             and not slot.get("terminal_failed")
              and not slot.get("incomplete_facts") and not slot.get("blocked"))
+    if slot["state"] in ("review", "accepted"):
+        # Partial reads cannot revoke a decision, nor serve as a fresh receipt.
+        if valid and slot.pop("delivery_pending", None):
+            note("delivery_confirmed", name, dict(attempt=slot["attempt"], source=slot["source"]))
+        elif not valid and not slot.get("delivery_pending"):
+            slot["delivery_pending"] = True
+            note("delivery_pending", name, dict(attempt=slot["attempt"], status=status))
     if ((done and slot["state"] == "running")
-            or (slot["state"] == "missing" and valid and _late_result(conn,state,spec,slot,page))):
+            or (slot["state"] == "missing" and valid and _late_result(conn,state,spec,slot))):
         if valid:
             slot.update(state="review",reason="执行者已报告，待独立证据核验")
         else:
@@ -147,21 +188,25 @@ def _verify(state, data, note):
     if not isinstance(facts,dict) or len(encode(facts))>65536 or source.strip().lower().startswith("t3:"):
         raise ValueError("independent measurements required")
     check = dict(source=source,facts=facts)
-    if encode(slot.get("verification")) == encode(check) and slot["state"]=="accepted":
-        return card(state,spec)
-    if slot["state"]!="review":
+    if slot["state"] not in ("review", "accepted"):
         raise ValueError("no terminal result eligible for verification")
     missing, negative = assess(state["plan"],spec,facts)
     method_field = spec.get("comparison", {}).get("field")
     different_method = (method_field and method_field not in missing
                         and facts[method_field] != slot["facts"].get(method_field))
     # An incomplete comparison must not conceal an observed discrepancy.
-    if missing and not (method_field and (different_method or negative)):
+    conflict = negative or any(k not in missing and facts[k] != slot["facts"][k] for k in spec["checks"])
+    if missing and not (different_method or conflict):
         raise ValueError("missing or mistyped measurements")
+    if not (different_method or conflict):
+        if slot.get("delivery_pending") or not confirmed(state).issuperset(spec["requires"]):
+            raise ValueError("no confirmed delivery or verified prerequisites")
+        if encode(slot.get("verification")) == encode(check) and slot["state"]=="accepted":
+            return card(state,spec)
     slot["verification"] = check
     if different_method:
         _hold(state,spec["id"],"独立核验与交付所用的对照方法不一致")
-    elif negative or any(facts[k]!=slot["facts"][k] for k in spec["checks"]):
+    elif conflict:
         _hold(state,spec["id"],"独立核验与交付或预设条件不符")
     else:
         slot["state"]="accepted"
@@ -171,20 +216,33 @@ def _verify(state, data, note):
 
 
 def _release(conn, state, data, note):
+    from .record import require_clear
     spec, slot = _task(state,data)
     name = spec["id"]
-    if spec["kind"]!="action" or any(state["slots"][k]["state"]!="accepted" for k in spec["requires"]):
+    if spec["kind"]!="action" or not confirmed(state).issuperset(spec["requires"]):
         raise ValueError("action not authorized: missing verified prerequisites")
+    require_clear(conn, state, name)
     identity = state["project"],state["revision"],name
     prior = conn.execute("SELECT body FROM orders WHERE project=? AND revision=? AND task=?",
                          identity).fetchone()
+    prerequisites = {k:state["slots"][k]["attempt"] for k in spec["requires"]}
     if prior:
-        return dict(created=False,order=json.loads(prior[0]))
+        order = json.loads(prior[0])
+        if order["prerequisites"] != prerequisites or slot["state"] != "issued":
+            raise ValueError("changed prerequisites or expired order")
+        if order["epoch"] != state["epoch"] and not slot.get("execution"):
+            # Transfer the existing, still unreserved order under the writer lock.
+            previous = order["epoch"]
+            order["epoch"] = state["epoch"]
+            conn.execute("UPDATE orders SET body=? WHERE project=? AND revision=? AND task=?",
+                         (encode(order), *identity))
+            note("order_transferred", name, dict(previous=previous, order=order))
+        return dict(created=False,order=order)
     order = dict(project=state["project"],revision=state["revision"],epoch=state["epoch"],
                  task=name,title=spec["title"],scope=state["plan"]["scope"],id=uuid4().hex,
-                 prerequisites={k:state["slots"][k]["attempt"] for k in spec["requires"]})
+                 prerequisites=prerequisites)
     conn.execute("INSERT INTO orders VALUES (?,?,?,?)", (*identity,encode(order)))
-    slot.update(state="issued",summary="已签发一次，尚非实际作业的完成回执")
+    slot.update(state="issued",summary="已签发一次，尚未预约执行")
     note("issued",name,order)
     return dict(created=True, order=order)
 
@@ -202,6 +260,10 @@ def _change(conn, state, action, d, note):
         state["handoff"]=dict(previous=state["controller"],reason=why)
         state.update(controller=who,epoch=state["epoch"]+1)
         for k,s in state["slots"].items():
+            if s["state"] in ("running", "missing") and s.get("thread") and s.get("attempt"):
+                state.setdefault("retired_attempts", {})[s["attempt"]] = dict(
+                    task=k, thread=s["thread"], revision=state["revision"], epoch=state["epoch"]-1,
+                    running=s["state"] == "running")
             if s["state"]=="missing" and s.get("attempt"):
                 note("superseded",k,dict(attempt=s.pop("attempt")))
                 s.pop("thread",None)
@@ -211,6 +273,9 @@ def _change(conn, state, action, d, note):
         note("handoff",None,dict(to=who,**state["handoff"]))
         return view(state)
     if action=="revise":
+        if any(s.get("execution",{}).get("stage") in ("reserved","uncertain")
+               for s in state["slots"].values()):
+            raise ValueError("resolve the existing execution before changing the plan")
         why = text(d.get("reason"),"reason")
         updated = _new(state["project"],state["controller"],d.get("plan"),
                        state["revision"]+1,state["epoch"]+1)
@@ -233,7 +298,9 @@ def _change(conn, state, action, d, note):
             note("parked",p["parent"],p)
         return dict(state="parked",proposal=p)
     if action=="dispatch":
+        from .record import require_clear
         spec, slot = _task(state,d)
+        require_clear(conn,state,spec["id"])
         worker = key(d.get("worker"))
         if slot["state"]=="running" and slot["worker"]==worker:
             return dict(created=False,brief=brief(state,spec["id"]))
@@ -265,7 +332,7 @@ def apply(db, action, data):
     if not isinstance(data,dict):
         raise ValueError("expected object")
     project = key(data.get("project"))
-    with transaction(db,create=action=="init",read=action in ("status","brief","history")) as conn:
+    with transaction(db,create=action=="init",read=action in ("status","brief","history","resume")) as conn:
         def note(kind, name, detail):
             conn.execute("INSERT INTO events(project,revision,epoch,kind,task,detail) VALUES(?,?,?,?,?,?)",
                          (project,state["revision"],state["epoch"],kind,name,encode(detail)))
@@ -281,7 +348,8 @@ def apply(db, action, data):
                 raise ValueError("unknown project")
             state=json.loads(row[0])
             if action=="status":
-                return view(state)
+                from .record import overview
+                return overview(conn, state)
             if action=="history":
                 after = data.get("after",0)
                 if type(after) is not int or not 0 <= after < 2**63:
@@ -289,16 +357,40 @@ def apply(db, action, data):
                 rows = conn.execute("SELECT * FROM events WHERE project=? AND seq>? ORDER BY seq LIMIT 100",
                                     (project,after))
                 return {"events":[dict(r,detail=json.loads(r["detail"])) for r in rows]}
+            if action=="resume":
+                from .record import resume
+                return resume(conn, state, data.get("task"), original_task=data.get("original_task"))
             if action=="brief":
                 _authority(state,data)
-                return brief(state,key(data.get("task")))
-            if action=="ingest":
-                spec, slot = _task(state,data)
-                if key(data.get("attempt")) != slot.get("attempt"):
-                    return dict(state="stale",received=0)
-            result = _change(conn,state,action,data,note)
+                from .record import task_brief
+                return task_brief(conn,state,key(data.get("task")))
+            if action in ("record", "update", "note"):
+                from .record import change
+                result = change(conn, state, action, data, note, _change)
+            else:
+                result = _change(conn,state,action,data,note)
         body=encode(state)
         if not row or body != row[0]:
             conn.execute("INSERT INTO projects VALUES(?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
                          (project,body))
         return result
+
+
+def sync_retired(db, project, t3, retired=None):
+    """Look for late challenges only on this project's explicitly retired bindings."""
+    from .local_t3 import snapshot
+    results = {}
+    if retired is None:
+        retired = apply(db, "status", {"project": project})["retired_attempts"]
+    for attempt, old in retired.items():
+        if not old["running"]:
+            continue
+        try:
+            snap = snapshot(t3, old["thread"])
+            result = apply(db, "ingest", dict(project=project, task=old["task"],
+                                              attempt=attempt, snapshot=snap))
+            if result["received"]:
+                results["retired:"+attempt] = result
+        except ValueError as err:
+            results["retired:"+attempt] = {"error":str(err)}
+    return results

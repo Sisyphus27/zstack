@@ -5,8 +5,10 @@ import sqlite3
 import tempfile
 import unittest
 
+from examples.rehearse import PLAN
 from zstack.intake import collect
 from zstack.local_t3 import discover, snapshot
+from zstack.runtime import apply
 
 
 RUNS = "orchestration_v2_projection_runs"
@@ -54,6 +56,67 @@ class LocalT3Tests(unittest.TestCase):
         page = collect(snapshot(self.path, THREAD), thread=THREAD, attempt="task-1")
         self.assertTrue(page["terminal"])
         self.assertEqual([r["kind"] for r in page["reports"]], ["counter"])
+
+    def test_empty_success_cannot_promote_a_failed_or_unfinished_run(self):
+        ledger = self.path.with_name("synthetic-ledger.db")
+        for index, status in enumerate(("failed", "error", "interrupted", "aborted", "canceled",
+                                        "cancelled", "waiting", "running", "unexpected")):
+            with self.subTest(status=status):
+                binding = dict(project="p"+str(index), controller="first", epoch=1)
+                apply(ledger, "init", dict(binding, plan=PLAN))
+                r = apply(ledger, "dispatch", dict(binding, task="baseline", worker="node-b"))
+                task = dict(binding, task="baseline", attempt=r["brief"]["task"]["attempt"])
+                apply(ledger, "bind", dict(task, thread=THREAD))
+                self.db.execute(f"INSERT INTO {RUNS} VALUES (?, ?, ?, ?)",
+                                (THREAD, status, index+2, status))
+                self.db.execute(f"INSERT INTO {RUNS} VALUES (?, ?, ?, 'completed')",
+                                (THREAD, "empty-"+status, index+100))
+                claim = dict(attempt=task["attempt"], kind="result", summary="old", facts={"same_input":True})
+                self.add(index, "ZSTACK/1 " + json.dumps(claim), run=status)
+                snap = snapshot(self.path, THREAD)
+                self.assertEqual(snap["thread"]["status"], "completed")
+                row = apply(ledger, "ingest", dict(task, snapshot=snap))["task"]
+                self.assertEqual(row["state"], "missing")
+                with self.assertRaises(ValueError):
+                    apply(ledger, "verify", dict(task, source="original", facts=claim["facts"]))
+                with self.assertRaises(ValueError):
+                    apply(ledger, "release", dict(binding, task="export"))
+
+    def test_owning_run_metadata_preserves_live_counters_and_defers_success(self):
+        self.add(1)
+        self.add(2, REPORT.replace('"counter"', '"result"'))
+        def reports():
+            data = snapshot(self.path, THREAD)
+            return collect(data, thread=THREAD, attempt="task-1")["reports"]
+        self.assertEqual([r["kind"] for r in reports()], ["counter"])
+        self.db.execute(f"UPDATE {RUNS} SET status='completed'")
+        self.db.commit()
+        self.assertEqual([r["kind"] for r in reports()], ["counter","result"])
+
+    def test_previously_seen_partial_result_cannot_outlive_its_failed_run(self):
+        ledger = self.path.with_name("old-partial.db")
+        binding = dict(project="old", controller="first", epoch=1)
+        apply(ledger, "init", dict(binding, plan=PLAN))
+        r = apply(ledger, "dispatch", dict(binding, task="baseline", worker="node-b"))
+        task = dict(binding, task="baseline", attempt=r["brief"]["task"]["attempt"])
+        apply(ledger, "bind", dict(task, thread=THREAD))
+        claim = dict(attempt=task["attempt"], kind="result", summary="old", facts={"same_input":True})
+        self.add(1, "ZSTACK/1 " + json.dumps(claim))
+        # Simulate a pre-upgrade snapshot without owning-run metadata.
+        old = snapshot(self.path, THREAD)
+        del old["items"][0]["runStatus"]
+        first = apply(ledger, "ingest", dict(task, snapshot=old))
+        self.assertEqual((first["received"],first["task"]["state"]), (1,"running"))
+        # The host was offline during the failure and only sees the next empty success.
+        with self.db:
+            self.db.execute(f"UPDATE {RUNS} SET status='failed'")
+            self.db.execute(f"INSERT INTO {RUNS} VALUES (?, 'empty', 2, 'completed')", (THREAD,))
+        for _ in range(2):
+            snap = snapshot(self.path, THREAD)
+            state = apply(ledger, "ingest", dict(task, snapshot=snap))["task"]["state"]
+            self.assertEqual(state, "missing")
+            with self.assertRaises(ValueError):
+                apply(ledger, "verify", dict(task, source="old", facts=claim["facts"]))
 
     def test_discover_only_direct_children_and_opening_user_turn(self):
         self.db.executemany(f"INSERT INTO {CHILDREN} VALUES (?,?)", [
