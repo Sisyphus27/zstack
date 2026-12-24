@@ -18,7 +18,7 @@ VENDOR = ROOT / "vendor/pstack"
 SKILL = ROOT / "skills/z-mode"
 RUNTIME_FILES = {"__init__.py", "__main__.py", "bridge.py", "intake.py", "local_t3.py", "executor.py",
                  "plan.py", "runtime.py", "storage.py", "view.py", "station.py",
-                 "semantics.py", "journal.py", "project.py", "record.py", "monitor.py", "feedback.py", "observe.py", "context.py"}
+                 "semantics.py", "journal.py", "project.py", "record.py", "auto.py", "monitor.py", "feedback.py", "observe.py", "context.py"}
 SHORTCUT_MARKER = "<!-- z-mode:shortcut -->"
 SHORTCUT_POLICY = b"policy:\n  allow_implicit_invocation: false\n"
 RETIRED_SKILLS = ("codex-orchestration", "architecture-checkpoint", "research-dialogue")
@@ -608,7 +608,7 @@ def repair_providers(merges, links, dry_run):
             raise ValueError(f"链接不同源 {path} -> {target}")
 
 
-def install(home, originals, sources, dry_run):
+def install(home, originals, sources, dry_run, *, provider_repair=True):
     from examples.switch import check_launcher
 
     codex, gemini = home / ".codex", home / ".gemini"
@@ -636,7 +636,10 @@ def install(home, originals, sources, dry_run):
             files[entry] = shortcut(name, target, codex=is_codex)
             if is_codex:
                 files[entry.parent / "agents/openai.yaml"] = SHORTCUT_POLICY
-    merges, links = provider_repairs(home, gemini, files)
+    if provider_repair:
+        merges, links = provider_repairs(home, gemini, files)
+    else:
+        print("跳过 T3 provider 目录扫描与修复，已有链接仍共享主规则或技能的更新。")
     old = target / "source.json"
     if old.is_file():
         previous = json.loads(old.read_bytes())["blobs"]
@@ -654,7 +657,8 @@ def install(home, originals, sources, dry_run):
                 path.unlink()
     write_files(files, dry_run)
     retire_skills((skills for skills, _ in clients), dry_run)
-    repair_providers(merges, links, dry_run)
+    if provider_repair:
+        repair_providers(merges, links, dry_run)
     literature = codex / "docs/literature-access.md"
     if not literature.is_file():
         print("可选文档未安装", literature)
@@ -665,6 +669,8 @@ def main():
     parser.add_argument("--home", type=Path, default=Path.home(), help="指定安装用的用户根目录")
     parser.add_argument("--dry-run", action="store_true", help="只列出待改动路径")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--no-provider-repair", dest="provider_repair", action="store_false",
+                      help="完整安装主规则与技能，跳过 .t3 provider 目录扫描与修复，保留已有链接")
     mode.add_argument("--runtime", action="store_true",
                       help="仅安装独立 Python 运行时，不修改客户端配置或数据库")
     mode.add_argument("--sync", action="store_true",
@@ -687,7 +693,8 @@ def main():
         upstream(pin, files, sources, args.accept, args.dry_run)
     else:
         check_routes(sources, files)
-        install(args.home.expanduser().resolve(), files, sources, args.dry_run)
+        install(args.home.expanduser().resolve(), files, sources, args.dry_run,
+                provider_repair=args.provider_repair)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,183 @@
+"""Synthetic bindings only. No home directory, live T3 or historical Git checkout."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+import zipfile
+
+from examples import migrate_project as upgrade
+from zstack.project import instructions, read
+from zstack.runtime import apply
+
+
+class MigrationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name).resolve()
+        self.root = self.folder / "study"
+        self.backup = self.folder / "private"
+        self.home = self.root / ".zstack"
+        self.home.mkdir(parents=True)
+        self.archive = self.home / "v10.pyz"
+        self.db = self.home / "decision.sqlite"
+        self.settings = self.home / "settings.json"
+        self.meta = dict(project="study", since="2026-01-01T00:00:00.001Z", base="b" * 16)
+        self.settings.write_text(json.dumps(self.meta), encoding="utf-8")
+        task = dict(id="sample", kind="probe", title="核对", hypothesis="h", expected="命中",
+                    requires=[], workers=["main"], checks={"hit":["eq",True]}, if_held="复核输入",
+                    comparison=dict(field="method", candidates=["s"]))
+        plan = dict(goal="合成目录", question="能否命中", scope="样例", hypotheses={"h":"命中"},
+                    definitions={"s":dict(meaning="样例", source="清单", availability="online")},
+                    tasks=[task])
+        self.seed = json.dumps(dict(project="study", plan=plan, task="sample", focus="焦点",
+                                    evidence={"old": 1}), indent=2, ensure_ascii=False).encode()
+        self.actor = dict(project="study", controller="host", epoch=1)
+        apply(self.db, "init", dict(self.actor, plan=plan))
+        apply(self.db, "focus", dict(self.actor, topic="保留焦点"))
+        # Pin a synthetic archive just for these tests. No command may execute it.
+        code = {"__main__.py": b'raise AssertionError("ran old package")'}
+        pins = patch.dict(upgrade._RELEASES, {upgrade._hash(code): "10.0.0a5"})
+        pins.start()
+        self.addCleanup(pins.stop)
+        with zipfile.ZipFile(self.archive, "x") as z:
+            z.writestr("project.json", self.seed)
+            for name, data in code.items():
+                z.writestr(name, data)
+        self.agents = self.root / "AGENTS.md"
+        self.gemini = self.root / "GEMINI.md"
+        self.agents.write_bytes(self.rules(upgrade._legacy(False)))
+        self.gemini.write_bytes((upgrade._legacy(True) + "\n本地规则").encode())
+
+    def rules(self, block):
+        return ("\ufeff前文\r\n" + block.replace("\n", "\r\n") + "\r\n后文").encode()
+
+    def snapshot(self):
+        return {p.name: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+
+    def migrate(self):
+        return upgrade.migrate(self.root, apply=True, backup=self.backup)
+
+    def test_preview_upgrade_and_restore_leave_ledger_and_replay_identity_alone(self):
+        before = self.snapshot()
+        identity = self.db.stat().st_ino
+        cursor = read(self.archive, journal=False)["cursor"]
+        preview = upgrade.migrate(self.root)
+        self.assertEqual(len(preview["changes"]), 4)
+        self.assertFalse(preview["applied"])
+        self.assertFalse(preview["evidence_registered"])
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse(self.backup.exists())
+        self.assertTrue(self.migrate()["applied"])
+        self.assertEqual(set(p.name for p in self.backup.iterdir()),
+                         {"AGENTS.md","GEMINI.md","manifest.json","settings.json","v10.pyz"})
+        if os.name != "nt":
+            self.assertEqual(self.backup.stat().st_mode & 0o077, 0)
+        self.assertEqual(json.loads(self.settings.read_bytes()), dict(self.meta, capture="local-v1"))
+        self.assertEqual(self.agents.read_bytes(), self.rules(instructions(False).rstrip("\n")))
+        self.assertEqual(self.gemini.read_bytes(), (instructions(True) + "本地规则").encode())
+        with zipfile.ZipFile(self.archive) as z:
+            self.assertEqual(z.read("project.json"), self.seed)
+            self.assertEqual(z.read("zstack/project.py"),
+                             (upgrade._SOURCE/"zstack/project.py").read_bytes())
+        state = read(self.archive, journal=False)
+        self.assertEqual(state["binding"], "local-v1")
+        self.assertEqual(state["cursor"], cursor)
+        self.assertEqual(state["focus"], "保留焦点")
+        self.assertIsNone(state["evidence_version"])
+        self.assertEqual(self.db.stat().st_ino, identity)
+        self.assertEqual(self.db.read_bytes(), before["decision.sqlite"])
+        installed = self.snapshot()
+        self.assertFalse(self.migrate()["applied"])
+        self.assertFalse(upgrade.migrate(self.root, rollback=self.backup)["applied"])
+        self.assertEqual(self.snapshot(), installed)
+        self.assertTrue(upgrade.migrate(self.root, apply=True, rollback=self.backup)["applied"])
+        self.assertFalse(upgrade.migrate(self.root, apply=True, rollback=self.backup)["applied"])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_cli_current_package_preview_does_not_call_t3(self):
+        self.migrate()
+        result = subprocess.run([sys.executable, "-B", "-m", "examples.migrate_project", str(self.root)],
+                                cwd=upgrade._SOURCE, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["changes"], [])
+
+    def test_refuses_custom_rules_and_unrecognized_code_before_backup(self):
+        prior = self.agents.read_bytes()
+        for changed in [prior.replace(b"v10.pyz", b"custom.pyz"), prior+prior, b"no markers"]:
+            self.agents.write_bytes(changed)
+            before = self.snapshot()
+            with self.assertRaises(ValueError):
+                self.migrate()
+            self.assertEqual(before, self.snapshot())
+        self.agents.write_bytes(prior)
+        with zipfile.ZipFile(self.archive, "a") as z:
+            z.writestr("custom.py", b"manual change")
+        with self.assertRaises(ValueError):
+            self.migrate()
+        self.assertFalse(self.backup.exists())
+
+    def test_external_backup_and_distinct_files_are_required(self):
+        with self.assertRaises(ValueError):
+            upgrade.migrate(self.root, apply=True)
+        repo = self.folder / "repo"
+        (repo / ".git").mkdir(parents=True)
+        for target in (self.root / "backup", repo / "backup"):
+            with self.assertRaises(ValueError):
+                upgrade.migrate(self.root, apply=True, backup=target)
+            self.assertFalse(target.exists())
+        os.link(self.db, self.folder / "alias.sqlite")
+        with self.assertRaises(ValueError):
+            self.migrate()
+        self.assertFalse(self.backup.exists())
+
+    def test_write_failure_restores_only_the_files_already_replaced(self):
+        before = self.snapshot()
+        write = upgrade._write
+
+        def fail(path, data):
+            if path == self.gemini:
+                raise OSError("synthetic failure")
+            write(path, data)
+
+        with patch.object(upgrade, "_write", fail), self.assertRaisesRegex(OSError, "synthetic"):
+            self.migrate()
+        self.assertEqual(before, self.snapshot())
+
+    def test_concurrent_changes_survive_automatic_rollback(self):
+        before = self.snapshot()
+        write = upgrade._write
+
+        def concurrent(path, data):
+            write(path, data)
+            if path == self.archive:
+                self.gemini.write_bytes(b"new local edit")
+
+        with patch.object(upgrade, "_write", concurrent), self.assertRaisesRegex(ValueError, "concurrent"):
+            self.migrate()
+        self.assertEqual(self.snapshot(), {**before, "GEMINI.md": b"new local edit"})
+
+    def test_concurrent_decision_prevents_switch_and_is_never_reverted(self):
+        before = self.snapshot()
+        backup = upgrade._backup
+
+        def concurrent(*args):
+            backup(*args)
+            apply(self.db, "focus", dict(self.actor, topic="新版焦点"))
+
+        with patch.object(upgrade, "_backup", concurrent), self.assertRaisesRegex(ValueError, "concurrent"):
+            self.migrate()
+        self.assertEqual(read(self.archive, journal=False)["focus"], "新版焦点")
+        self.assertEqual(self.snapshot(), {**before, "decision.sqlite": self.db.read_bytes()})
+
+    def test_rollback_rejects_stale_or_changed_backup(self):
+        self.migrate()
+        self.gemini.write_bytes(self.gemini.read_bytes()+b"manual")
+        before = self.snapshot()
+        with self.assertRaises(ValueError):
+            upgrade.migrate(self.root, rollback=self.backup, apply=True)
+        self.assertEqual(self.snapshot(), before)

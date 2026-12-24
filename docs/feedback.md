@@ -1,6 +1,6 @@
 # 第三阶段　自动观测与主线反馈
 
-`10.1.0a2` 是隔离候选版。T3 继续运行原客户端。观测器使用本机的只读 T3 投影，在项目账本的独立表保存逐轮线索。只有明确启用时才开始，默认不安装常驻进程，不给任何线程发消息。
+`10.1.0a3` 是隔离候选版。T3 继续运行原客户端。观测器使用本机的只读 T3 投影，在项目账本的独立表保存逐轮线索。只有明确启用时才开始，默认不安装常驻进程，不给任何线程发消息。
 
 ## 哪些环节能验证
 
@@ -65,3 +65,25 @@ python3 -B -m zstack context --template --project "$PROJECT" --db "$DB" \
 - `python3 -B -m unittest discover -s tests -v` 使用隔离数据，覆盖独立进程观测、模拟回调、真实 MCP 标准输入输出和执行器。原生 T3 双提供方的端到端接收仍需单独实测。
 
 提供方接口参考 [Codex Hooks](https://developers.openai.com/codex/hooks/) 与 [Antigravity Hooks](https://antigravity.google/docs/hooks/)。
+
+## 在本机 T3 接入日常反馈
+
+在仓库根目录执行，使用固定、经过核对的仓库副本。不要在项目内复制宿主脚本。完整安装可用 `python -B install.py --no-provider-repair` 保留 T3 的配置和链接，再用 `python -B install.py --sync` 核验运行时。先分别加 `--dry-run` 检查冲突。现有项目迁移需确认没有操作正在写项目规则或账本。
+
+```sh
+python -B -m examples.migrate_project "$ROOT"
+python -B -m examples.migrate_project "$ROOT" --apply --backup "$NEW_PRIVATE_DIR"
+python -B -m examples.daily check --directory "$ROOT" --parent "$PARENT" --epoch "$EPOCH" --revision "$REV"
+python -B -m examples.daily configure --directory "$ROOT" --parent "$PARENT" --epoch "$EPOCH" --revision "$REV"
+```
+
+- 仓外备份含私有项目包。旧版账本原位保留，只读核对，旧证据不会自动升级为现行证据。迁移失败保留未识别的本地修改。
+- PARENT 为 T3 的主线程 ID。EPOCH 和 REV 取自当前账本。空项目尚无主线程时，可仅在部署时选择固定 UTC 时间的 `--first-since` 代替 `--parent`。仅接受其后唯一的本地非分叉主线程，排除 mcp: 与 thread: 子任务。首次绑定后不按标题换人。后续所有命令复用同一组参数，不要重新取时间。
+- configure 默认预览，附加 `--apply` 写本项目配置。可用 `--providers antigravity` 或 `--providers codex` 限定范围。Git 项目中两份私有配置必须未跟踪且已本地忽略。工具不会授信。Codex 需要项目及具体回调受信。配置成功不能证明回调执行。主控切换时按强原生会话标识重查映射。未确认归属时不输出。
+- 用相同参数将 configure 换成 watch，不附加 --apply。前台进程每 15 秒查看已绑定主线程及直接子代理，用 `--once` 只观察一次。可由当前用户会话的进程管理器运行固定解释器和绝对脚本路径。不要以管理员身份启动。周期性观察和提供方反馈互相独立。进程离线时已匹配的回调可做一次补读。首次启用只收后续轮次。旧任期、不同修订或已有受保护的执行路径需要重新确认。
+- 再运行 check，核实 observation、as_of、captured、children 和 callback_outputs。waiting_for_first_parent 仅表示等待首个主线程。回调按反馈变化去重。未核实摘录不作为系统指令，主线变更仍须核证。多台电脑访问同一个远端 T3 线程时以执行机为准，两个独立本机项目不会自动交换账本。
+- 撤销时先停观察进程。使用原参数执行 configure --remove，预览后加 --apply。仅删除精确匹配的处理器。再用 `python -B -m examples.migrate_project "$ROOT" --rollback "$NEW_PRIVATE_DIR"` 预览，确认游标和文件仍匹配后加 --apply。不会删除账本或观测记录。
+
+### 零工具盲测
+
+在空白目录运行 `python -B -m examples.trial_feedback "$TEST_ROOT"`，记下期望值，不将它传给测试主控。用真实 T3 在该目录新建专用主线程，按上节配置其回调和观测。普通请求仅要求返回当前「自动反馈试验标识」，未见则答 NONE，禁用工具和技能。再加 --rotate 运行同一试验命令，复测变化值。核对两个新值和工具数。仅有回调输出或一次复述旧值均不算通过。

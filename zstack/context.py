@@ -43,10 +43,18 @@ def _input(args, event):
     return name
 
 
+def _children(obs):
+    if obs["status"] != "ok":
+        return None
+    rows = obs.get("children", [])
+    return tuple(sum(row["status"] in states for row in rows) for states in
+                 (("running", "waiting"), ("failed", "unknown"), ("completed",)))
+
+
 def fingerprint(result):
     obs=result["observation"]
     return hashlib.sha256(encode([result["revision"],result["epoch"],result["feedback"]["key"],
-        result["focus"],result["next"],obs["status"],obs["trusted_seq"]]).encode()).hexdigest()
+        result["focus"],result["next"],obs["status"],obs["trusted_seq"],_children(obs)]).encode()).hexdigest()
 
 
 def respond(args, event):
@@ -101,11 +109,17 @@ def respond(args, event):
                "目标　"+_short(result["goal"]),"问题　"+_short(result["question"])]
         if result.get("focus"):
             lines.append("当前关注　"+_short(result["focus"]))
+        if result.get("evidence_version") is None:
+            lines.append("旧项目尚无现行证据快照，勿以历史计划覆盖本轮要求。")
+        counts = _children(obs)
+        if counts and any(counts):
+            lines.append("直属委派　在途 %d，失败或未知 %d，结束 %d。结束不代表已核验。" % counts)
         if signal:
             lines.append(signal)
         if obs["status"]!="ok" and category!="observation":
             lines.append("观测暂不完整，不据此推断任务成功。")
-        lines.append("下一步　"+_short(result["next"]))
+        if result.get("evidence_version") is not None or result.get("latest") or result.get("counters"):
+            lines.append("下一步　"+_short(result["next"]))
         message="\n".join(lines)
         conn.execute("INSERT OR REPLACE INTO z_context VALUES(?,?,?,?,?,?)",
                      (*identity, stamp,_stamp(_now())))

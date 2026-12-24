@@ -1,0 +1,225 @@
+"""Project-scoped T3 observer and native provider feedback. No global settings.
+
+Run the trusted copy outside the research checkout. Only 'configure --apply'
+creates project hook files. No provider trust edits or permission decisions.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import shlex
+import sqlite3
+import sys
+import time
+
+if __name__ == "__main__" and __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    sys.stdout.reconfigure(encoding="utf-8")
+
+from zstack import auto, context, monitor
+from zstack.intake import _identifier, _unique
+from zstack.journal import _root, _utc
+from zstack.local_t3 import _open
+from zstack.observe import _binding
+from zstack.plan import encode
+from zstack.storage import transaction
+
+PROVIDERS = ("codex", "antigravity")
+P = "orchestration_v2_projection_"
+
+
+def _match(conn, root, parent, *, provider=None, session=None):
+    """T3 provider_session_id is NOT the provider's native session id."""
+    _binding(conn, parent, _root(str(root)))
+    if not conn.execute(f"""SELECT 1 FROM {P}threads WHERE thread_id=?
+            AND archived_at IS NULL AND deleted_at IS NULL""",(parent,)).fetchone():
+        return False
+    if not provider:
+        return True
+    rows = conn.execute(f"""
+        SELECT t.thread_id, p.provider_instance_id, t.provider_instance_id
+        FROM {P}provider_threads p JOIN {P}threads t
+          ON p.thread_id=t.thread_id AND p.provider_thread_id=t.active_provider_thread_id
+        WHERE p.driver=? AND p.provider=?
+          AND json_extract(p.payload_json,'$.nativeThreadRef.nativeId')=?
+          AND json_extract(p.payload_json,'$.nativeThreadRef.driver')=?
+          AND json_extract(p.payload_json,'$.nativeThreadRef.strength')='strong'
+          AND t.deleted_at IS NULL AND t.archived_at IS NULL LIMIT 2
+    """,(provider, provider, session, provider)).fetchall()
+    return (len(rows)==1 and rows[0][0]==parent and bool(rows[0][1])
+            and rows[0][1]==rows[0][2])
+
+
+def _first(conn, root, since):
+    # Local project without a controller at deployment: no title guessing.
+    # Only a unique, newly created non-fork root in that exact project may enroll.
+    if not _utc(since):
+        raise ValueError("missing activation date")
+    rows = conn.execute(f"""
+        SELECT t.thread_id, t.created_at FROM {P}threads t
+        JOIN projection_projects p ON p.project_id=t.project_id
+        WHERE p.workspace_root=? AND p.deleted_at IS NULL AND t.deleted_at IS NULL
+          AND t.thread_id NOT LIKE 'mcp:%' AND t.thread_id NOT LIKE 'thread:%'
+          AND t.archived_at IS NULL AND (t.fork_run_ids_json IS NULL OR t.fork_run_ids_json='[]')
+          AND NOT EXISTS (SELECT 1 FROM {P}subagents s WHERE s.child_thread_id=t.thread_id)
+        LIMIT 2""",(str(root),)).fetchall()
+    if not rows:
+        return None
+    if len(rows)!=1 or (_utc(rows[0][1]) or '')<=_utc(since):
+        raise ValueError("expected only a fresh, unique primary thread")
+    return _identifier(rows[0][0])
+
+
+def resolve(args, provider=None, session=None):
+    root, db, project = auto._local(args.directory)
+    with transaction(db, read=True, timeout=.3) as conn:
+        state, bound = auto._read(conn, project)
+    if (state["epoch"] != args.epoch or state["revision"] != args.revision
+            or bound.get("guard") or bound.get("required_context")):
+        raise ValueError("epoch, revision or execution policy changed")
+    parent = args.parent or bound.get("parent")
+    if bound and (bound["parent"]!=parent or Path(bound["t3"])!=args.t3_db):
+        raise ValueError("scope changed")
+    with _open(args.t3_db) as conn:
+        if not parent:
+            parent = _first(conn, root, args.first_since)
+        if not parent:
+            return None
+        if not _match(conn, root, parent, provider=provider, session=session):
+            if provider:
+                return None
+            raise ValueError("inactive or archived T3 controller")
+    db, binding = auto.prepare(root, parent, args.t3_db)
+    if binding["epoch"]!=args.epoch or binding["revision"]!=args.revision or binding["guard"]:
+        raise ValueError("scope changed during lookup")
+    if not bound and args.first_since:
+        binding["since"] = _utc(args.first_since)+"Z"
+    return db, binding
+
+
+def callback(args,event):
+    if args.provider not in PROVIDERS or not isinstance(event,dict):
+        return {}
+    sid = _identifier(event.get("session_id" if args.provider=="codex" else "conversationId"))
+    args.session = sid
+    if not context._input(args,event):
+        return {}
+    match = resolve(args,args.provider,sid)
+    if not match:
+        return {}
+    db, binding = match
+    # Also works when the optional periodic observer is asleep. Never switch
+    # project owners, authorize work or process the hook's prompt/tool text.
+    with transaction(db,read=True,timeout=.25) as conn:
+        row = monitor._row(conn,binding["project"],binding["epoch"])
+    if not row or time.time()-row["heartbeat"]>=20:
+        monitor.tick(db,binding,interval=15)
+    for field in ("project","controller","parent"):
+        setattr(args,field,binding[field])
+    args.db=db
+    return context.respond(args,event)
+
+
+def _command(args,provider):
+    scope = ["--parent",args.parent] if args.parent else ["--first-since",args.first_since]
+    argv=[sys.executable,"-I","-S","-B",str(Path(__file__).resolve()),"hook",
+          "--directory",str(args.directory),"--t3-db",str(args.t3_db),
+          "--epoch",str(args.epoch),"--revision",str(args.revision),
+          "--provider",provider,*scope]
+    if not all(x and x.isprintable() for x in argv):
+        raise ValueError("unsupported character in hook path")
+    if os.name=="nt":
+        if any(set(x)&set('"&|^<>%!$`') for x in argv):
+            raise ValueError("unsupported Windows hook path")
+        return " ".join('"'+x+'"' if " " in x else x for x in argv)
+    return shlex.join(argv)
+
+
+def command(args):
+    if args.action=="configure":
+        from examples.local_hooks import configure
+        if not args.remove:
+            result=resolve(args)
+            if args.parent and not result:
+                raise ValueError("unverified parent")
+        return configure(args.directory,{p:_command(args,p) for p in args.providers},
+                         apply=args.apply,remove=args.remove)
+    if args.action=="check":
+        result=resolve(args)
+        if not result:
+            return dict(status="waiting_for_first_parent")
+        from zstack.record import overview
+        db,binding=result
+        with transaction(db,read=True) as conn:
+            status=overview(conn,monitor._state(conn,binding))
+            captured=conn.execute("SELECT count(*) FROM z_turns WHERE project=? AND epoch=?",
+                         (binding["project"],binding["epoch"])).fetchone()[0] if status.get("observation") else 0
+            return dict(monitor.health(status),captured=captured,
+                        status="bound" if status.get("observation") else "ready")
+    last=None
+    while True:
+        try:
+            result=resolve(args)
+            if result:
+                obs=monitor.tick(*result,interval=15)
+                summary=dict(status=obs["status"],captured=obs["captured"],children=len(obs["children"]))
+            else:
+                summary=dict(status="waiting_for_first_parent")
+        except auto._ERRORS:
+            summary=dict(status="unavailable")
+        if summary!=last:
+            print(encode(summary),flush=True)
+            last=summary
+        if args.once:
+            return None if summary["status"] in ("ok","waiting_for_first_parent") else 1
+        time.sleep(15)
+
+
+def main():
+    cli=argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("action",choices=("configure","watch","check","hook"))
+    cli.add_argument("--directory",required=True,type=Path)
+    cli.add_argument("--t3-db",type=Path,default=Path.home()/".t3/userdata/statev2.sqlite")
+    scope=cli.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--parent")
+    scope.add_argument("--first-since")
+    cli.add_argument("--epoch",required=True,type=int)
+    cli.add_argument("--revision",required=True,type=int)
+    cli.add_argument("--provider",choices=PROVIDERS)
+    cli.add_argument("--providers",choices=PROVIDERS,nargs="+",default=PROVIDERS)
+    cli.add_argument("--apply",action="store_true")
+    cli.add_argument("--remove",action="store_true")
+    cli.add_argument("--once",action="store_true")
+    args=cli.parse_args()
+    if args.action=="hook":
+        try:
+            args.directory=args.directory.resolve(strict=True)
+            args.t3_db=args.t3_db.resolve(strict=True)
+            raw=sys.stdin.buffer.read(2097153)
+            value=callback(args,json.loads(raw,object_pairs_hook=_unique)) if len(raw)<=2097152 else {}
+        except Exception:
+            # Provider callbacks are best effort and must never interrupt an active turn.
+            value={}
+        print(encode(value))
+        return 0
+    args.directory=args.directory.resolve()
+    args.t3_db=args.t3_db.resolve()
+    if args.action=="check":
+        try:
+            result=command(args)
+        except auto._ERRORS:
+            print(encode(dict(status="unavailable")))
+            return 1
+    else:
+        result=command(args)
+    if isinstance(result,dict):
+        print(encode(result))
+        return 0
+    return result
+
+
+if __name__=="__main__":
+    try:
+        raise SystemExit(main())
+    except auto._ERRORS as exc:
+        sys.exit("Check project binding and existing settings: "+str(exc))
