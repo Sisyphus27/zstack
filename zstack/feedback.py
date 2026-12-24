@@ -23,6 +23,68 @@ def _mainline(rows, default):
     return main or set(rows)
 
 
+def select_delegations(status, observation=None):
+    """Pick attention items without changing the unresolved ledger or its order."""
+    obs = (status.get("observation") if observation is None else observation) or {}
+    if obs.get("status") not in ("ok", "degraded") or any(
+            k in obs and obs[k] != status.get(k) for k in ("project", "revision", "epoch")):
+        return []
+    children = {c["event"]: c for c in obs.get("children", []) if c.get("event")}
+    window_start = obs.get("window_start") or (obs.get("parent") or {}).get("started_at")
+    sources = status.get("delegation_sources", {})
+    attempts = {t["attempt"] for t in status.get("tasks", []) if t.get("attempt")
+                and t["state"] in ("running","review","reconciling","missing","held")}
+    risks, active, results = [], [], []
+    for item in status.get("delegation_events", []):
+        if item["disposition"] == "defer":
+            continue
+        key, phase = item["key"], item["status"]
+        child = children.get(key)
+        own = item["revision"] == status["revision"] and item["epoch"] == status["epoch"]
+        # Unresolved corrections must survive paging out of the T3 window.
+        if phase == "gap" or (item.get("correction") and phase not in ("running","waiting")):
+            if own or child:
+                risks.append(item)
+            continue
+        # The same thread can be reused for unrelated work. Only an exact
+        # observed assignment can describe a live or newly returned child.
+        if not child or child["status"] != phase:
+            continue
+        if phase in ("running", "waiting"):
+            active.append(item)
+            continue
+        # A long job may finish just before a server wake-up in a newer run.
+        late = window_start and (child.get("at") or "") >= window_start
+        bound = sources.get(key, {}).get("attempt") in attempts
+        if not (bound or late or (own and child.get("current_owner", True))):
+            continue
+        (results if phase == "completed" else risks).append(item)
+
+    def rank(item):
+        child = children.get(item["key"], {})
+        # Do not rotate active cards on every heartbeat or tool invocation.
+        stamp = "started_at" if item["status"] in ("running","waiting") else "at"
+        return (item["status"] == "gap" or item.get("correction", False),
+                child.get(stamp) or "", item["key"])
+
+    # Reserve a place for each kind, then fill open places by observed time.
+    picked, rest = [], []
+    for group in (risks, active, results):
+        if group:
+            group.sort(key=rank, reverse=True)
+            picked.append(group[0])
+            rest.extend(group[1:])
+    return (picked + sorted(rest, key=rank, reverse=True))[:3]
+
+
+def delegation_summary(events):
+    label = {"gap":"有缺口","unknown":"未明","failed":"未成功",
+             "completed":"已结束待核","waiting":"等待中","running":"运行中"}
+    return "、".join(e["ref"]+"（"+("更正，" if e.get("correction") else "")+
+                    label[e["status"]]+("，另核" if e["disposition"]=="verify" else "")+"）"
+                    for e in events)
+
+
 def assess(status, observation=None, *, now=None):
     """Return ranked context and at most one new suggestion; never change a gate.
 
@@ -114,18 +176,13 @@ def assess(status, observation=None, *, now=None):
             elif not row.get("thread") and parent.get("status") in ("completed", "failed"):
                 add("unbound", "medium", task, refs, label+"已领单但未绑定线程，先核对实际派发情况。")
 
-    events = status.get("delegation_events", [])
+    events = select_delegations(status, observation)
     if events:
         first = events[0]
-        label = {"gap":"有轮次缺口","unknown":"状态未明","failed":"未成功",
-                 "completed":"仅确认轮次结束","waiting":"上次在等待","running":"上次在运行"}
-        message = {"defer":"已延期，核对重查条件","verify":"另待核验"}.get(
-            first["disposition"],"核对交付，勿据此判定完成")
-        priority = "medium" if first["disposition"]=="pending" and first["status"] not in (
-            "running","waiting") else "low"
-        add("delegation",priority,first["task"],[first["key"]],
-            f"〔{first['ref']}〕{label[first['status']]}，{message}。共 {len(events)} 项委派待核。",
-            identity=sorted((e["key"],e["version"]) for e in events))
+        message = delegation_summary(events)
+        priority = "medium" if any(e["status"] not in ("running","waiting") for e in events) else "low"
+        add("delegation",priority,first["task"],[e["key"] for e in events],
+            message+"。请核对原回执。",identity=message)
 
     latest = status.get("latest")
     if latest and latest["kind"] in ("finding", "decision", "resolve") and not latest.get("needs_review"):

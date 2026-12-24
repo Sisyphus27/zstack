@@ -1,4 +1,5 @@
 """Synthetic, public fixtures. No user transcripts or remote provider calls."""
+from contextlib import closing
 import json
 import sqlite3
 import unittest
@@ -6,8 +7,9 @@ from unittest.mock import patch
 
 import test_daily as daily
 import test_monitor as mon
-from zstack.context import classify
+from zstack.context import _remember, classify
 from zstack.monitor import tick
+from zstack.storage import transaction
 from zstack.view import render
 
 
@@ -17,6 +19,12 @@ class Requests(unittest.TestCase):
         self.addCleanup(self.d.doCleanups)
         self.d.setUp()
         self.d.thread()
+        hook=self.d.hook
+        def projected(**event):
+            if event.get("hook_event_name")!="PostToolUse":
+                self.d.current_input(event["prompt"])
+            return hook(**event)
+        self.d.hook=projected
 
     def work(self, name="baseline", source="user:u1", status="active", **changes):
         call=self.d.call
@@ -140,6 +148,62 @@ class Requests(unittest.TestCase):
             self.work(request=first["request"]["ref"])
         self.assertFalse(d.call("status")["available"])
 
+    def invocation(self, raw, origin, *, turn=None):
+        # Two real inputs can arrive before the next observation poll.
+        state=self.d.call("status")
+        provider="codex" if turn else "antigravity"
+        ident=(state["project"],state["epoch"],provider,"native-session")
+        event=dict(prompt=raw,turn_id=turn) if turn else dict(lastUserInput=raw)
+        name="UserPromptSubmit" if turn else "PreInvocation"
+        with transaction(self.d.db) as conn:
+            _remember(conn,state,ident,event,name,"cached-run",origin=origin)
+        return self.d.call("status")
+
+    def test_exclusions_and_read_only_survive_interruptions_and_resume(self):
+        self.d.hook(prompt="只读核查，如果是旧版就先不管",turn_id="review")
+        self.d.hook(prompt="现在进度如何",turn_id="progress")
+        self.assertIn("命中即停止",self.d.call("status")["request"]["stop"])
+        for raw,origin,mode in (("请执行","automatic","automatic"),
+                                ("请执行","unknown","unknown"),
+                                ("同意选项 A","user","unknown"),
+                                ("继续","user","resume")):
+            request=self.invocation(raw,origin)["request"]
+            self.assertEqual((request["mode"],request["deliverable"]),(mode,"review"))
+            self.assertIn("命中即停止",request["stop"])
+            self.assertIn("只读审查",request["stop"])
+            self.assertNotIn("ref",request)
+        self.assertNotIn("命中即停止",self.invocation("请给新方案","user")["request"]["stop"])
+
+    def test_no_turn_id_never_reuses_authorization_from_cached_run(self):
+        for origin,task in ((None,"baseline"),("user","latency")):
+            first=self.invocation("现在执行第一项",origin)["request"]
+            self.work(name=task,source="user:"+task)
+            second=self.invocation("现在执行第二项",origin)
+            self.assertNotEqual(first["ref"],second["request"]["ref"])
+            self.assertFalse(second["available"])
+            with self.assertRaisesRegex(ValueError,"changed request"):
+                self.work(name=task,source="user:other",request=first["ref"])
+            with self.assertRaises(ValueError):
+                self.d.call("dispatch",task=task,worker="node-b" if task=="baseline" else "node-c")
+
+    def test_automatic_or_ambiguous_inputs_do_not_reactivate_work(self):
+        for i,(origin,raw) in enumerate((("automatic","请执行第一项"),
+                                         ("unknown","继续"),("user",None))):
+            turn="input-"+str(i)
+            first=self.invocation("请执行第一项","user",turn=turn)
+            self.work(source="user:"+turn)
+            duplicate=self.invocation("请执行第一项","user",turn=turn)
+            self.assertEqual(first["request"]["ref"],duplicate["request"]["ref"])
+            self.assertEqual(duplicate["available"],["baseline"])
+            # A wake can echo both the old text and the old provider turn.
+            wake=self.invocation(raw,origin,turn=turn if origin!="user" else None)
+            self.assertNotIn("ref",wake["request"])
+            self.assertFalse(wake["available"])
+            self.assertFalse(self.invocation("请执行第一项","user",turn=turn)["available"])
+            self.assertFalse(self.invocation("继续","user")["available"])
+        self.d.call("handoff",to="next",reason="switch")
+        self.assertFalse(self.d.call("resume")["available"])
+
     def test_amend_only_expires_affected_work(self):
         d=self.d
         d.hook(prompt="现在执行两步")
@@ -178,7 +242,7 @@ class Provenance(unittest.TestCase):
         self.assertEqual(self.poll()["status"],"degraded")
 
     def test_new_display_preserves_bytes_and_legacy_unknown_identity(self):
-        with sqlite3.connect(self.m.ledger) as db:
+        with closing(sqlite3.connect(self.m.ledger)) as db:
             before=db.execute("select body from z_turns").fetchone()
             with patch("zstack.observe._display",return_value=(2,"Other heading")):
                 self.assertEqual(self.poll()["status"],"ok")

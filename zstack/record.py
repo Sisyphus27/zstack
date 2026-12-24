@@ -228,8 +228,33 @@ def overview(conn, state):
     from .context import apply_request
     apply_request(conn,state,result)
     result["feedback"] = assess(result,observed)
+    if observed:
+        result["working"] = working_view(result,index(state))
     check_context(conn,result)
     return result
+
+
+def working_view(result,specs):
+    """A bounded projection. No observer action can grant work or amend evidence."""
+    from .feedback import select_delegations
+    selected=select_delegations(result)
+    active=[row for row in result["tasks"] if row["state"] in
+            ("running","review","held","missing","reconciling")]
+    focus=active or [r for r in result["tasks"] if r["id"]==result["default_task"]]
+    def link(row):
+        return dict(task=row["id"],parent_question=result["question"],
+                    impact=result["hypotheses"].get(row["hypothesis"],row["hypothesis"]),
+                    return_when=specs[row["id"]]["expected"],state=row["state"])
+    return dict(goal=result["goal"],question=result["question"],prior_focus=result["focus"],
+                scope=result["scope"],observation=result["observation"]["status"],
+                branches=[link(row) for row in focus[:4]],
+                delegates=[{k:v for k,v in item.items() if k in
+                           ("ref","task","status","correction","disposition")} for item in selected],
+                unresolved=len(result["delegation_events"]),
+                risk_refs=[item["seq"] for item in result["counters"]+result["late_counters"]],
+                decisions=[item["seq"] for item in result["decisions"]],
+                boundary=result.get("request",{}).get("stop"),
+                caution="仅为接续线索。旧讨论与委派均不授权，先核原件和最新纠偏。")
 
 
 def _online(plan):

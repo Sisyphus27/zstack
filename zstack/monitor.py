@@ -9,6 +9,10 @@ from .plan import encode, key
 from .storage import transaction
 
 
+class ConcurrentObservation(ValueError):
+    """Another poll committed before this one could update the same binding."""
+
+
 def _now():
     return dt.datetime.now(dt.timezone.utc)
 
@@ -68,6 +72,8 @@ _SCHEMA = (
         project TEXT, event TEXT, version INTEGER, origin TEXT, child TEXT, ordinal INTEGER,
         revision INTEGER, epoch INTEGER, body TEXT NOT NULL, disposition TEXT NOT NULL,
         PRIMARY KEY(project,event,version))""",
+    """CREATE TABLE IF NOT EXISTS z_child_cache(
+        origin TEXT, child TEXT, snapshot TEXT NOT NULL, PRIMARY KEY(origin,child))""",
     """CREATE INDEX IF NOT EXISTS z_child_runs ON z_delegations(project,origin,child,ordinal)""",
 )
 
@@ -101,6 +107,7 @@ def pending_delegations(conn, state):
                            task=detail["task"],status=detail["status"],delivery=detail["delivery"],
                            version=row["version"],disposition=row["disposition"],
                            revision=row["revision"],epoch=row["epoch"],
+                           correction=detail.get("correction",False),
                            disposition_seq=detail.get("disposition_seq")))
     order = ("gap","failed","unknown","completed","waiting","running")
     events.sort(key=lambda e:(e["disposition"]!="pending",order.index(e["status"]),e["key"]))
@@ -117,7 +124,7 @@ def _advance(conn, previous, disposition, **changes):
         (:project,:event,:version,:origin,:child,:ordinal,:revision,:epoch,:body,:disposition)""", row)
 
 
-def _children_seen(conn, state, origin, parent, children, cursors):
+def _children_seen(conn, state, origin, parent, children, cursors, *, window=()):
     """Capture metadata changes. Neither a child run nor an ACK is a verified result."""
     project = state["project"]
 
@@ -141,7 +148,16 @@ def _children_seen(conn, state, origin, parent, children, cursors):
         if prior:
             old = json.loads(prior["body"])
             old.pop("disposition_seq",None)
+            # The live observer carries the ACK. Improving transport alone must
+            # not invalidate independent evidence pinned to this event version.
+            if (old.get("delivery") == "delivered" and delivery == "acknowledged"
+                    and old["status"] == "completed"):
+                old["delivery"] = delivery
+            if old.get("correction"):
+                body["correction"] = True
             if old != body:
+                if prior["disposition"] in ("adopt","reject") or old["status"] == "completed":
+                    body["correction"] = True
                 _advance(conn,prior,"pending",**body)
             return
         if run and not gap and not historical:
@@ -156,6 +172,9 @@ def _children_seen(conn, state, origin, parent, children, cursors):
 
     for child in children:
         thread = child["thread"]
+        # Parent recency is a display hint only. Sliding the observation window
+        # must never create another version of a delivery.
+        child["current_owner"] = child.get("parent_run") in window
         cursor = cursors.get(thread)
         for earlier in child.pop("history",[]):
             if cursor and earlier["run"] == cursor[1]:
@@ -246,7 +265,7 @@ def recent(conn, state, limit=3):
     extra="LEFT JOIN z_turn_sources s ON t.id=s.id" if joined else ""
     display="s.display" if joined else "NULL"
     rows=conn.execute(f"""SELECT t.id,t.epoch,t.body,{display} FROM z_turns t {extra}
-                           WHERE project=? AND revision=? ORDER BY t.id DESC LIMIT ?""",
+                           WHERE project=? AND revision=? ORDER BY t.at DESC,t.id DESC LIMIT ?""",
                       (state["project"],state["revision"],limit))
     result=[]
     for i,epoch,body,shown in rows:
@@ -380,11 +399,18 @@ def tick(db, binding, *, interval=10, ingest=False, now=None):
     project, epoch = binding["project"],binding["epoch"]
     origin = _digest([project,binding["parent"],binding["t3"]])
     with transaction(db,read=True) as conn:
-        _state(conn,binding)
+        initial = _state(conn,binding)
         previous = _row(conn,project,epoch)
         if previous and previous["binding"]!=encode(binding):
             raise ValueError("monitor scope changed")
-        cursors = {r["child"]:(r["ordinal"],json.loads(r["body"])["run"],r["event"])
+        known = {}
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='z_child_cache'").fetchone():
+            known = dict(conn.execute("SELECT child,snapshot FROM z_child_cache WHERE origin=?", (origin,)))
+        # A bound attempt still needs direct inspection regardless of its age.
+        for slot in initial["slots"].values():
+            if slot.get("attempt") and slot.get("thread"):
+                known.pop(slot["thread"],None)
+        cursors = {r["child"]:(r["ordinal"],json.loads(r["body"])["run"],r["event"],known.get(r["child"]))
                    for r in _delegations(conn,project,origin)}
     sources={}
     try:
@@ -402,10 +428,18 @@ def tick(db, binding, *, interval=10, ingest=False, now=None):
         row = _row(conn,project,epoch)
         if (row and (row["binding"]!=encode(binding) or not previous or
                      row["heartbeat"]!=previous["heartbeat"] or row["heartbeat"]>now.timestamp())):
-            raise ValueError("concurrent or newer observation; discard stale poll")
+            raise ConcurrentObservation("concurrent or newer observation; discard stale poll")
         for ddl in _SCHEMA:
             conn.execute(ddl)
-        _children_seen(conn,state,origin,binding["parent"],observation["children"],cursors)
+        for c in observation["children"]:
+            snapshot = c.pop("snapshot", None)
+            if snapshot and snapshot != known.get(c["thread"]):
+                conn.execute("INSERT OR REPLACE INTO z_child_cache VALUES (?,?,?)",
+                             (origin,c["thread"],snapshot))
+            elif not snapshot:
+                conn.execute("DELETE FROM z_child_cache WHERE origin=? AND child=?", (origin,c["thread"]))
+        _children_seen(conn,state,origin,binding["parent"],observation["children"],cursors,
+                       window=observation.get("window",()))
         prior = json.loads(row["body"]) if row else {}
         captured = 0
         frames = observation.pop("excerpts")

@@ -54,19 +54,26 @@ python -I -S -B ../catalog.zip activate .
 ```sh
 python -B .zstack/v10.pyz doctor
 python -B .zstack/v10.pyz resume
+python -B .zstack/v10.pyz resume --full
 python -B .zstack/v10.pyz brief compare
 python -B .zstack/v10.pyz check keyword
 python -B .zstack/v10.pyz check review
 ```
 
 - `doctor` 显示版本、入口标记、方法资格和讨论记录的读取状态。能读取讨论库不代表已经存在有效交接。
-- `resume` 返回项目重点、当前任务、证据和讨论记录。`brief` 可以选择另一核验任务。
+- `resume` 返回项目重点、当前任务、证据和讨论记录。有观测时默认精简委派明细。`resume --full` 补列待核事件、来源、已退役的尝试及当前子代理窗口，方便追溯。`brief` 可选择另一核验任务。
 - `check keyword` 应返回 0，`check review` 应返回 2。检查仅判断方法能否作为在线对照，不授予执行权限。
 - 方法的 `availability` 可取 `online`、`offline`、`unknown`。只有候选集合中标为 `online` 的方法合格。报告与独立核验中的对照字段必须一致，其他判据仍需满足。来源和分类的真实性由项目负责人核对。
 
 ## 如何接续讨论
 
 主控换人或会话重启后，先读一次 `resume`。给用户的答复直接回答当前问题，省略所有交接协议。单项询问无需逐项复述账本。
+
+有[观测绑定](feedback.md)时先看 `working`。核对 `question` 和本轮边界 `boundary`，再看最多四个分支的 `impact`（关联假设）和 `return_when`（应带回的证据）。`delegates` 最多列出三项相关委派，`unresolved` 统计全部未处置完的历史记录。以 `risk_refs`、`decisions` 指向的反证和决策核对原件。
+
+仅在本机项目根目录运行当前 `.zstack/v10.pyz resume`（含 `--full`）时，项目包才按绑定回查 T3 主线程。它从成功轮次提取最多四条用户引述，跳过自动唤醒和常见的简短接续请求。超过 480 字符的引述保留首尾并标明省略。`working.inputs` 标记 `verified=false`，可用于找回用户修正，不能作为新授权。用户引述不写入项目账本，也不经 `brief`、`--archive` 或提供方回调返回。输出可能含私有内容，请勿公开。
+
+同时检查 `working.source_status`。若为 `incomplete`，部分来源无法核实。若为 `unavailable`，无法回查。即使为 `ok`，可见内容也只覆盖有限样本。回查时，缺少原文指纹或与现有原文不符的答复摘录会被隐藏。
 
 | 信息 | 返回字段 |
 | --- | --- |
@@ -78,7 +85,7 @@ python -B .zstack/v10.pyz check review
 | 主控、换人原因与版本 | controller、handoff、cursor |
 | 待核讨论 | candidates、candidate_review、journal |
 
-`brief` 只改变选中的任务，其余任务的情况仍在同一次读取里。执行回执中的 `context` 由宿主提供，例如 offline、trial 或 production。未注明时为 unspecified，不能据此宣称上线或取得收益。已完成操作后出现反证时，仍保留此前回执并标记依赖问题。
+执行回执中的 `context` 由宿主提供，例如 offline、trial 或 production。未注明时为 unspecified，不能据此宣称上线或取得收益。已完成操作后出现反证时，仍保留此前回执并标记依赖问题。
 
 ### 待核候选
 

@@ -151,10 +151,10 @@ def render(status):
             lines.append("观测待核　"+"、".join(obs["issues"]))
     delegated = status.get("delegation_events", [])
     if delegated:
-        labels = {"gap":"有缺口","failed":"未成功","unknown":"未明","completed":"已结束待核",
-                  "waiting":"上次等待中","running":"上次运行中"}
-        lines.append(f"委派待核　共 {len(delegated)} 项　"+"、".join(
-            (e["task"] or e["ref"])+"（"+labels[e["status"]]+"）" for e in delegated[:3]))
+        from .feedback import delegation_summary, select_delegations
+        selected = select_delegations(status)
+        lines.append(f"委派待核　含历史共 {len(delegated)} 项"+
+                     ("　"+delegation_summary(selected) if selected else ""))
     for run in status.get("uncertain", []):
         lines.append(f"执行待核　版本 {run['revision']} 的 {run['task']}，订单 {run['order']}"
                      f"（{run['stage']}），请核对实际回执，勿重跑。")

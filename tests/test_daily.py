@@ -68,6 +68,19 @@ class DailyTests(unittest.TestCase):
             if parent:
                 conn.execute(f"INSERT INTO {P}subagents VALUES(?,?)",(parent,thread))
 
+    def current_input(self, prompt):
+        # Minimal current native projection for request-boundary tests.
+        with self.conn as db:
+            if not db.execute(f"SELECT 1 FROM {P}runs").fetchone():
+                for name in ("provider","provider_thread_id","payload_json"):
+                    db.execute(f"ALTER TABLE {P}runs ADD COLUMN {name} TEXT")
+                db.execute(f"INSERT INTO {P}runs VALUES('main','r',1,'running',?,NULL,'codex','active-main',?)",
+                           (TURN,json.dumps(dict(userMessageId="u"))))
+            db.execute(f"DELETE FROM {P}messages WHERE message_id='u'")
+            msg=dict(threadId="main",runId="r",id="u",role="user",streaming=False,
+                     creationSource="web",createdBy="user",text=prompt)
+            db.execute(f"INSERT INTO {P}messages VALUES ('main','r','u','user',0,?,?)",(TURN,json.dumps(msg)))
+
     def call(self, action, **kwargs):
         return apply(self.db,action,dict(self.actor,**kwargs))
 
@@ -122,6 +135,36 @@ class DailyTests(unittest.TestCase):
                   premise="PRIVATE premise",next="先检查输入"))
         reply = self.hook(hook_event_name="PostToolUse", tool_response="PRIVATE output")
         self.assertIn("反证",reply["hookSpecificOutput"]["additionalContext"])
+
+    def test_unattributed_input_cannot_create_a_request_reference(self):
+        self.thread()
+        self.hook(prompt="请执行",turn_id="old")
+        request=self.call("status")["request"]
+        self.assertEqual(request["mode"],"unknown")
+        self.assertNotIn("ref",request)
+
+    def test_pause_when_periodic_observer_commits_during_callback(self):
+        from unittest.mock import patch
+        self.thread()
+        self.current_input("请执行")
+        self.hook(prompt="请执行",turn_id="start")
+        self.assertIn("ref",self.call("status")["request"])
+        self.current_input("先暂停")
+        with daily.transaction(self.db) as conn:
+            conn.execute("UPDATE z_watch SET heartbeat=heartbeat-21")
+        args=SimpleNamespace(directory=self.root,t3_db=self.t3,epoch=1,revision=1,
+                             parent="main",first_since=None,provider="codex")
+        event=dict(cwd=str(self.root),hook_event_name="UserPromptSubmit",session_id=NATIVE,
+                   turn_id="stop",prompt="先暂停")
+        poll=monitor.tick
+        def concurrent(*args,**kwargs):
+            poll(*args,**kwargs)
+            raise monitor.ConcurrentObservation()
+        with patch.object(monitor,"tick",concurrent):
+            self.assertTrue(daily.callback(args,event))
+        request=self.call("status")["request"]
+        self.assertEqual(request["mode"],"pause")
+        self.assertNotIn("ref",request)
 
     def test_antigravity_rejects_child_missing_provider_and_ambiguous_hook_input(self):
         self.thread(provider="antigravity")

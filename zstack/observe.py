@@ -15,9 +15,11 @@ from .local_t3 import _open
 __all__ = ["observe"]
 
 _ROUNDS, _CHILDREN, _TEXT = 8, 64, 1200
+CHILD_OVERFLOW = "直接子代理超出观测上限"
 _TABLE = "orchestration_v2_projection_"
 _EXAMPLE = re.compile(r"示例|例子|举例|例如|比如|样例[：:]|\b(?:examples?|for instance)\b|sample:|e\.g\.", re.I)
 _CODE = re.compile(r"ZSTACK\s*/\s*\d|`|<[/!a-z]|^([>{}\[\]$]|::|#!|python[3 ]|def |import |from .+ import )", re.I)
+_IDENTIFIER = re.compile(r"(?<![\\`])`(\w[\w.-]{0,95})`(?!`)")
 
 
 def _id(value):
@@ -78,7 +80,7 @@ def _state(thread, row, born, cutoff):
                 started_at=start, completed_at=end)
 
 
-def _excerpt(text):
+def _excerpt(text, *, inline=True):
     """Keep plain public prose. Drop fenced, quoted and illustrative material."""
     if not isinstance(text, str):
         raise ValueError("missing T3 final answer")
@@ -113,6 +115,12 @@ def _excerpt(text):
             continue
         if _EXAMPLE.search(plain):
             example = True
+        if inline and "`" in plain:
+            # Keep names embedded in prose, never standalone code or commands.
+            # Unpaired and non-identifier spans still hit _CODE below.
+            if not re.search(r"[^\W\d_]", _IDENTIFIER.sub("", plain)):
+                continue
+            plain = _IDENTIFIER.sub(r"\1", plain)
         if example or line.startswith(("    ", "\t")) or _CODE.search(plain):
             continue
         if not plain.isprintable():
@@ -168,7 +176,7 @@ def _acp_final(db, state, item, ordinal, body):
 
 def _display(prose):
     # Render a safe excerpt without changing the legacy projection.
-    return 1, re.sub(r"(?m)^#{1,6} +", "", prose)
+    return 2, re.sub(r"(?m)^#{1,6} +", "", prose)
 
 
 def _answer(db, state, sent, sources=None):
@@ -215,10 +223,18 @@ def _answer(db, state, sent, sources=None):
         raise ValueError("unconfirmed terminal ACP message")
     if body.get("messageId", message) != message:
         raise ValueError("conflicting T3 message identity")
-    text, truncated = _excerpt(body.get("text"))
+    raw_text = body.get("text")
+    text, truncated = _excerpt(raw_text)
     if sources is not None:
-        digest=hashlib.sha256(body["text"].encode("utf-8")).hexdigest()
+        digest=hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
         sources[state["run"]]=(digest,*_display(text))
+        # _capture compares z_turns.body byte-for-byte. Preserve its original
+        # projection even when the new display recovers more of the same reply.
+        # Empty legacy projections never had a row and may now be captured.
+        if "`" in raw_text:
+            legacy, clipped = _excerpt(raw_text, inline=False)
+            if legacy:
+                text, truncated = legacy, clipped
     if not text:
         return None
     return dict(thread=state["thread"], run=state["run"], message=message, at=state["completed_at"],
@@ -243,13 +259,28 @@ def _activity(db, state, events, issues):
             issues.add("运行中轮次的活动时间无法核实")
 
 
-def _direct(db, project, parent, start, cutoff):
+def _snapshot(row):
+    # Only lifecycle metadata, including the run identity and duplicate count.
+    # Do not assume T3 advances updated_at on every correction.
+    if any(v is not None and type(v) not in (str, int) for v in row):
+        return None
+    return hashlib.sha256(json.dumps(row, separators=(",", ":")).encode()).hexdigest()
+
+
+def _direct(db, project, parent, start, cutoff, cursors):
     # First bound by delegation and project. Filter by activation *before*
     # applying the cap, admitting a new run in a pre-existing child thread.
     columns = _columns(db, "subagents")
     names = ("status", "completion_delivery_state", "run_id", "started_at", "updated_at", "completed_at")
     names += (next((n for n in ("delegation_id", "subagent_id") if n in columns), None),)
     fields = ", ".join("s."+name if name in columns else "NULL" for name in names)
+    # Recheck all active and changed children before spending any of the page
+    # on unchanged terminal rows. Only a committed prior poll can cover a row.
+    def covered(*row):
+        prior = cursors.get(row[0]) if cursors else None
+        return int(bool(prior and len(prior) > 3 and prior[3] and prior[3] == _snapshot(row)))
+
+    db.create_function("covered", 15, covered)
     return db.execute(f"""
         WITH direct(child,born,phase,delivery,owner,started,updated,finished,delegated) AS (
             SELECT s.child_thread_id, t.created_at, {fields}
@@ -261,18 +292,26 @@ def _direct(db, project, parent, start, cutoff):
         ), ranked AS (
             SELECT *, rank() OVER (PARTITION BY child
                       ORDER BY utc(started) DESC, utc(updated) DESC) AS rank FROM direct
+        ), latest AS (
+            SELECT d.child, d.born, d.phase, d.delivery, d.owner, d.started, d.updated, d.finished, d.delegated,
+                   r.run_id, r.ordinal, r.status, r.{start} AS requested, r.completed_at,
+                   count(*) OVER (PARTITION BY d.child) AS copies
+            FROM ranked d
+            LEFT JOIN orchestration_v2_projection_runs r
+              ON d.born IS NOT NULL AND r.thread_id=d.child AND r.ordinal=(
+                  SELECT max(last.ordinal) FROM orchestration_v2_projection_runs last
+                  WHERE last.thread_id=d.child)
+            WHERE d.rank=1 AND (utc(d.born)>? OR utc(d.started)>? OR utc(r.{start})>?)
         )
-        SELECT d.child, d.born, d.phase, d.delivery, d.owner, d.started, d.updated, d.finished, d.delegated,
-               r.run_id, r.ordinal, r.status, r.{start}, r.completed_at,
-               count(*) OVER (PARTITION BY d.child)
-        FROM ranked d
-        LEFT JOIN orchestration_v2_projection_runs r
-          ON d.born IS NOT NULL AND r.thread_id=d.child AND r.ordinal=(
-              SELECT max(last.ordinal) FROM orchestration_v2_projection_runs last
-              WHERE last.thread_id=d.child)
-        WHERE d.rank=1 AND (utc(d.born)>? OR utc(d.started)>? OR utc(r.{start})>?)
-        ORDER BY (r.status IN ('running','waiting','queued','preparing','starting')) DESC,
-                 coalesce(utc(r.{start}), utc(d.started), utc(d.born)) DESC, d.child
+        SELECT *, covered(child,born,phase,delivery,owner,started,updated,finished,delegated,
+                          run_id,ordinal,status,requested,completed_at,copies) AS seen
+        FROM latest
+        ORDER BY seen,
+                 CASE WHEN status IN ('running','waiting','queued','preparing','starting')
+                        OR phase IN ('running','waiting','queued','preparing','starting')
+                        OR delivery IN ('pending','queued') THEN 0 ELSE 1 END,
+                 coalesce(utc(completed_at), utc(finished), utc(requested),
+                          utc(started), utc(born)) DESC, child
         LIMIT ?
     """, (project, parent, cutoff[:-1], cutoff[:-1], cutoff[:-1], _CHILDREN + 1)).fetchall()
 
@@ -341,11 +380,12 @@ def _between(db, state, prior, born, start, cutoff):
 
 
 def _children(db, parent, project, start, cutoff, events, issues, cursors):
-    rows = _direct(db, project, parent, start, cutoff)
-    if len(rows) > _CHILDREN:
-        issues.add("直接子代理超出观测上限")
+    rows = _direct(db, project, parent, start, cutoff, cursors)
+    if len(rows) > _CHILDREN and not rows[-1][-1]:
+        issues.add(CHILD_OVERFLOW)
     children, seen = [], set()
-    for child, created, phase, delivery, owner, started, updated, finished, delegated, *row in rows[:_CHILDREN]:
+    for record in rows[:_CHILDREN]:
+        child, created, phase, delivery, owner, started, updated, finished, delegated, *row = record[:-1]
         if child == parent or created is None:
             issues.add("子代理项目归属未核实")
             continue
@@ -373,6 +413,10 @@ def _children(db, parent, project, start, cutoff, events, issues, cursors):
             _activity(db, state, events, issues)
             if state["status"] == "unknown":
                 issues.add("子代理缺少可靠轮次证据")
+            elif (cursors is not None and state["status"] in ("completed","failed")
+                  and not state.get("gap") and row[2] in _TERMINAL and phase not in _ACTIVE
+                  and delivery not in ("pending","queued")):
+                state["snapshot"] = _snapshot(record[:-1])
             children.append(state)
         except (ValueError, TypeError):
             issues.add("子代理状态或时间无法核实")
@@ -418,6 +462,10 @@ def observe(path, directory, parent, *, since, child_cursors=None, sources=None)
                 if not state:
                     continue
                 result["window"].append(state["run"])
+                # A late child can finish just before a new parent wakes up.
+                # Its completion still belongs to the current observed window.
+                if not result.get("window_start") or state["started_at"] < result["window_start"]:
+                    result["window_start"] = state["started_at"]
                 if index == 0:
                     result["parent"] = state
                     _activity(db, state, events, issues)

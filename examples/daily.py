@@ -41,7 +41,7 @@ if __name__ == "__main__" and __package__ in (None, ""):
 from zstack import auto, context, monitor
 from zstack.intake import _identifier, _unique
 from zstack.journal import _root, _utc
-from zstack.local_t3 import _open
+from zstack.local_t3 import _open, callback_origin
 from zstack.observe import _binding
 from zstack.plan import encode
 from zstack.storage import transaction
@@ -124,7 +124,8 @@ def callback(args,event):
         return {}
     sid = _identifier(event.get("session_id" if args.provider=="codex" else "conversationId"))
     args.session = sid
-    if not context._input(args,event):
+    name=context._input(args,event)
+    if not name:
         return {}
     match = resolve(args,args.provider,sid)
     if not match:
@@ -134,12 +135,34 @@ def callback(args,event):
     # project owners or authorize work. Only the input hook classifies the requested reply.
     with transaction(db,read=True,timeout=.25) as conn:
         row = monitor._row(conn,binding["project"],binding["epoch"])
-    if not row or time.time()-row["heartbeat"]>=20:
-        monitor.tick(db,binding,interval=15)
+    if not row or name!="PostToolUse" or time.time()-row["heartbeat"]>=20:
+        try:
+            monitor.tick(db,binding,interval=15)
+        except monitor.ConcurrentObservation:
+            # A periodic poll may have committed while reading T3. Reuse only
+            # its fresh same-scope snapshot and recheck the live input below.
+            with transaction(db,read=True,timeout=.25) as conn:
+                latest = monitor._row(conn,binding["project"],binding["epoch"])
+            if (not latest or latest["binding"]!=encode(binding)
+                    or not 0<=time.time()-latest["heartbeat"]<20
+                    or row and latest["heartbeat"]<=row["heartbeat"]):
+                raise
+    origin=None
+    if name!="PostToolUse":
+        raw=event.get("prompt" if args.provider=="codex" else "lastUserInput")
+        with _open(binding["t3"]) as t3:
+            if not _match(t3,args.directory,binding["parent"],provider=args.provider,session=sid):
+                return {}
+            try:
+                origin=callback_origin(t3,binding["parent"],args.provider,raw)
+            except (ValueError,TypeError,RecursionError,sqlite3.Error):
+                # A verified session with an unreadable input still supersedes
+                # the previous execution request. Do not silently keep it live.
+                origin="unknown"
     for field in ("project","controller","parent"):
         setattr(args,field,binding[field])
     args.db=db
-    return context.respond(args,event)
+    return context.respond(args,event,origin=origin)
 
 
 def _command(args,provider):
@@ -176,6 +199,8 @@ def _inactive_bundle(root):
 
 
 def _probe(db, binding):
+    from zstack.observe import CHILD_OVERFLOW
+
     # Keep the original scope for the read-only T3 lookup. Copy committed WAL
     # pages too, then disconnect from the live ledger before the first write.
     with tempfile.TemporaryDirectory() as folder:
@@ -187,7 +212,24 @@ def _probe(db, binding):
             dest.execute("PRAGMA journal_mode=DELETE")
         finally:
             dest.close()
-        return monitor.tick(copy, binding, interval=15)
+        # A fresh or pre-10.3 ledger can need several pages. A failed probe
+        # discards this copy, so the next attempt would start at page one again.
+        # Stay inside the fleet timeout and never retry other observation issues.
+        deadline = time.monotonic() + 20
+        previous = ()
+        captured = 0
+        while True:
+            result = monitor.tick(copy, binding, interval=15)
+            captured += result["captured"]
+            result["captured"] = captured
+            if result["issues"] != [CHILD_OVERFLOW] or time.monotonic() >= deadline:
+                return result
+            with transaction(copy, read=True) as conn:
+                snapshots = tuple(row[0] for row in conn.execute(
+                    "SELECT snapshot FROM z_child_cache ORDER BY origin,child"))
+            if snapshots == previous:
+                return result
+            previous = snapshots
 
 
 def command(args):

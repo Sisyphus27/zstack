@@ -99,7 +99,7 @@ def classify(raw):
         return "review"
     # Examine an imperative in the first sentence separately from a later
     # question. A question about running something remains a discussion.
-    first=re.split(r"[。.!！](?!\d)",s,1)[0]
+    first=re.split(r"[。.!！](?!\d)",s,maxsplit=1)[0]
     if not re.search(r"[?？]|能否|可否|能不能|可以吗|(?:要|行|对)吗|是否|假如|如果|据说",first):
         if re.fullmatch(r"(?:请|那就)?(?:继续|接着来|continue|resume)[呀吧。.!！ ]*",s) or re.search(
                 r"(?:接着|继续).{0,12}(?:上次|剩下|未完|没做完)",first):
@@ -127,10 +127,11 @@ def _request(conn,state):
     if row["epoch"]!=state["epoch"]:
         # Never transfer a provider identity or a positive intent on handoff.
         data.update(mode="resume",owner=None,turn=None)
+        data.pop("ref",None)
     return data
 
 
-def _remember(conn,state,identity,event,name,parent_run):
+def _remember(conn,state,identity,event,name,parent_run,*,origin=None):
     prior=_request(conn,state)
     turn=event.get("turn_id") if name!="PreInvocation" else None
     token=hashlib.sha256(encode([identity[0],*identity[2:],turn]).encode()).hexdigest() if (
@@ -139,6 +140,10 @@ def _remember(conn,state,identity,event,name,parent_run):
     if name=="PostToolUse":
         return not prior or (prior["owner"] in (None,owner) and
                             (not token or not prior.get("turn") or token==prior["turn"]))
+    # The adapter supplies origin from the bound T3 projection, never from
+    # free text. A wake may repeat a previous user turn ID and prompt.
+    if origin not in (None,"user"):
+        token=None
     if token:
         conn.execute("CREATE TABLE IF NOT EXISTS z_seen_requests(token TEXT PRIMARY KEY)")
         if not conn.execute("INSERT OR IGNORE INTO z_seen_requests VALUES(?)",(token,)).rowcount:
@@ -146,26 +151,28 @@ def _remember(conn,state,identity,event,name,parent_run):
             # cannot replace a newer boundary even if the session is unchanged.
             return bool(prior and token==prior.get("turn"))
     raw=event.get("prompt" if name=="UserPromptSubmit" else "lastUserInput")
-    mode=classify(raw)
+    # Older runtimes also read this ledger during a staged update. Store
+    # non-user events as the restrictive mode they already understand.
+    mode=classify(raw) if origin in (None,"user") else "unknown"
     previous=(prior or {}).get("deliverable")
-    if mode not in ("status","resume"):
+    conditional=bool(origin in (None,"user") and isinstance(raw,str) and len(raw)<=4096 and
+                     re.search(r"先不管|忽略旧|跳过旧|不追溯|旧版.{0,12}跳过",raw))
+    if mode in ("status","resume","unknown"):
+        conditional=conditional or (prior or {}).get("conditional",False)
+    else:
         previous=mode
-    # An unrelated implementation request cannot activate a previously idle
-    # grant. A host must bind the task after the request. Preserve that binding
-    # on progress questions, repeated invocation of the same turn and resume.
-    observed=hashlib.sha256(encode(parent_run).encode()).hexdigest() if parent_run else None
+    # A cached parent run can span distinct provider inputs. Only an exact
+    # turn token (already handled above) proves request identity. A wake or
+    # ambiguous input retains context but cannot revive an older grant, even
+    # through a subsequent resume or handoff.
     after=(prior or {}).get("after",0)
-    same=(prior and prior["owner"]==owner and prior["mode"]==mode and
-          (token==prior["turn"] if token else observed==prior.get("observed")))
-    if mode in ("pause","execute") and not same:
+    if mode in ("pause","execute","unknown"):
         after=conn.execute("SELECT max(seq) FROM events WHERE project=?",(state["project"],)).fetchone()[0]
-    body=dict(mode=mode,deliverable=previous,owner=owner,turn=token,after=after,observed=observed,
-              conditional=bool(isinstance(raw,str) and len(raw)<=4096 and
-                               re.search(r"先不管|忽略旧|跳过旧|不追溯|旧版.{0,12}跳过",raw)))
+    body=dict(mode=mode,deliverable=previous,owner=owner,turn=token,after=after,conditional=conditional)
+    if origin=="automatic":
+        body["origin"]="automatic"
     if mode=="execute":
-        # Optional providers without turn IDs share one observed window.
-        # Neither identity nor a prompt hash authorizes a new task.
-        body["ref"]=prior["ref"] if same else os.urandom(16).hex()
+        body["ref"]=os.urandom(16).hex()
     if body!=prior:
         conn.execute("""CREATE TABLE IF NOT EXISTS z_requests(
                      project TEXT, epoch INTEGER, revision INTEGER, body TEXT NOT NULL,
@@ -185,8 +192,13 @@ def apply_request(conn,state,result):
         result["work"]=work
     mode=request["mode"] if request else "resume"
     previous=(request or {}).get("deliverable")
-    stop=_STOPS[mode]
-    if mode=="resume" and previous in ("plan","discuss","investigate","review","pause","unknown"):
+    if mode=="unknown" and request.get("origin")=="automatic":
+        mode="automatic"
+        stop="自动回传，仅核对已有任务及其影响，不据此启动新动作。"
+    else:
+        stop=_STOPS[mode]
+    if (mode in ("resume","unknown","automatic") and
+            previous in ("plan","discuss","investigate","review","pause","unknown")):
         stop+=" 上次边界仍须核对。"+_STOPS[previous]
     if (request or {}).get("conditional"):
         stop+=" 先核版本或排除条件，命中即停止该分支。"
@@ -238,7 +250,7 @@ def fingerprint(result):
         {k:v for k,v in result.get("request",{}).items() if k!="ref"},result.get("work")]).encode()).hexdigest()
 
 
-def respond(args, event):
+def respond(args, event, *, origin=None):
     name=_input(args,event)
     if not name or not args.session:
         return {}
@@ -255,7 +267,7 @@ def respond(args, event):
         if binding.get("required_context") and binding["required_context"]!=[args.provider,args.session]:
             return {}
         parent_run=(json.loads(row["body"]).get("parent") or {}).get("run")
-        if not _remember(conn,state,identity,event,name,parent_run):
+        if not _remember(conn,state,identity,event,name,parent_run,origin=origin):
             return {}
         result=overview(conn,state)
         feedback=result["feedback"]
@@ -285,26 +297,23 @@ def respond(args, event):
             "handoff":"注意上一任主控留下的未决事项。",
             "observation":"观测不完整，请核实当前状态。",
         }.get(category,"")
-        # Suppress repeated full-access tool callbacks, even across process restarts.
-        stamp=fingerprint(result)
         previous=conn.execute("""SELECT stamp FROM z_context WHERE project=? AND epoch=?
                                AND provider=? AND session=?""",identity).fetchone()
-        if previous and previous[0]==stamp:
-            return {}
         lines=["项目接续信息，仅供核对，不改变授权。",
                "目标　"+_short(result["goal"]),"问题　"+_short(result["question"])]
-        if result.get("focus") and result.get("request",{}).get("mode")=="resume" and result.get("work"):
+        if result.get("focus") and result.get("request",{}).get("mode")=="resume":
             lines.append("上次关注，待核　"+_short(result["focus"]))
         if result.get("evidence_version") is None:
             lines.append("旧项目尚无现行证据快照，勿以历史计划覆盖本轮要求。")
+        from .feedback import delegation_summary
+        working=result["working"]
         counts = _children(obs)
         if counts and any(counts):
-            lines.append("直属委派　在途 %d，失败或未知 %d，结束 %d。结束不代表已核验。" % counts)
-        pending=result.get("delegation_events",[])
-        if pending:
-            lines.append("待核委派　"+"、".join(e["ref"]+"("+e["status"]+")" for e in pending[:3])
-                         +f" 等共 {len(pending)} 项，按原任务核对。")
+            lines.append("直属委派窗口　在途 %d，失败或未知 %d，结束 %d。结束不代表已核验。" % counts)
+        if working["delegates"]:
+            lines.append("相关委派　"+delegation_summary(working["delegates"])+"。在途勿重派。")
         if result.get("request",{}).get("mode")=="resume":
+            lines.append("读取本项目 v10.pyz resume 的 working，核对用户修正、尚待复核的结果与返回主问题的条件。")
             for label,field in (("在途","running"),("待核","check"),("待接管","reconciling")):
                 if result.get(field):
                     lines.append(label+"　"+"、".join(result[field][:4]))
@@ -323,6 +332,13 @@ def respond(args, event):
         else:
             lines.append("旧计划仅作参考，先核对当前交付与授权。")
         message="\n".join(lines)
+        # A guarded host needs the complete evidence fingerprint. Daily
+        # adapters deduplicate what the controller actually sees, not the archive.
+        stamp=(fingerprint(result) if binding.get("required_context") else
+               hashlib.sha256(encode([message,feedback.get("key"),
+                   result.get("request",{}).get("event"),obs["trusted_seq"]]).encode()).hexdigest())
+        if previous and previous[0]==stamp:
+            return {}
         conn.execute("INSERT OR REPLACE INTO z_context VALUES(?,?,?,?,?,?)",
                      (*identity, stamp,_stamp(_now())))
     if args.provider=="codex":
