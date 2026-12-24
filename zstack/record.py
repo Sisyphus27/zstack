@@ -234,6 +234,12 @@ def overview(conn, state):
     return result
 
 
+def _branch(result,specs,row):
+    return dict(task=row["id"],parent_question=result["question"],
+                impact=result["hypotheses"].get(row["hypothesis"],row["hypothesis"]),
+                return_when=specs[row["id"]]["expected"],state=row["state"])
+
+
 def working_view(result,specs):
     """A bounded projection. No observer action can grant work or amend evidence."""
     from .feedback import select_delegations
@@ -241,13 +247,9 @@ def working_view(result,specs):
     active=[row for row in result["tasks"] if row["state"] in
             ("running","review","held","missing","reconciling")]
     focus=active or [r for r in result["tasks"] if r["id"]==result["default_task"]]
-    def link(row):
-        return dict(task=row["id"],parent_question=result["question"],
-                    impact=result["hypotheses"].get(row["hypothesis"],row["hypothesis"]),
-                    return_when=specs[row["id"]]["expected"],state=row["state"])
     return dict(goal=result["goal"],question=result["question"],prior_focus=result["focus"],
                 scope=result["scope"],observation=result["observation"]["status"],
-                branches=[link(row) for row in focus[:4]],
+                branches=[_branch(result,specs,row) for row in focus[:4]],
                 delegates=[{k:v for k,v in item.items() if k in
                            ("ref","task","status","correction","disposition")} for item in selected],
                 unresolved=len(result["delegation_events"]),
@@ -293,6 +295,14 @@ def resume(conn, state, task=None, *, original_task=None):
     name = key(task) if task is not None else default or next(iter(specs))
     b = brief(state, name)
     selected = next(row for row in result["tasks"] if row["id"] == name)
+    # Early bundles had no evidence update. Only resume knows the original
+    # selection. Never invent one from task order or revive a prior revision.
+    working=result.get("working")
+    if (working and not working["branches"] and task is None and name==default
+            and not result["default_task"] and result["evidence_version"] is None):
+        link=_branch(result,specs,selected)
+        link.update(state="historical",notice="初始计划，仅供追溯。先核用户最新纠偏，不据此启动或恢复任务。")
+        working["branches"]=[link]
     result.update(task=selected, expected=b["expected"], hypothesis=b["hypothesis"],
                   comparison=b.get("comparison",{}),
                   supports=[t["id"] for t in specs.values() if name in t["requires"]])

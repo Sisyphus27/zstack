@@ -69,7 +69,7 @@ python -B .zstack/v10.pyz check review
 
 主控换人或会话重启后，先读一次 `resume`。给用户的答复直接回答当前问题，省略所有交接协议。单项询问无需逐项复述账本。
 
-有[观测绑定](feedback.md)时先看 `working`。核对 `question` 和本轮边界 `boundary`，再看最多四个分支的 `impact`（关联假设）和 `return_when`（应带回的证据）。`delegates` 最多列出三项相关委派，`unresolved` 统计全部未处置完的历史记录。以 `risk_refs`、`decisions` 指向的反证和决策核对原件。
+有[观测绑定](feedback.md)时先看 `working`。核对 `question` 和本轮边界 `boundary`，再看最多四个分支的 `impact`（关联假设）和 `return_when`（应带回的证据）。老项目尚无证据快照且没有在途分支时，首版计划中的原选任务可标为 `historical`，仅供追溯。`delegates` 最多列出三项相关委派，`unresolved` 统计全部未处置完的历史记录。以 `risk_refs`、`decisions` 指向的反证和决策核对原件。
 
 仅在本机项目根目录运行当前 `.zstack/v10.pyz resume`（含 `--full`）时，项目包才按绑定回查 T3 主线程。它从成功轮次提取最多四条用户引述，跳过自动唤醒和常见的简短接续请求。超过 480 字符的引述保留首尾并标明省略。`working.inputs` 标记 `verified=false`，可用于找回用户修正，不能作为新授权。用户引述不写入项目账本，也不经 `brief`、`--archive` 或提供方回调返回。输出可能含私有内容，请勿公开。
 

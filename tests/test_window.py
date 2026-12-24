@@ -23,6 +23,28 @@ class WindowTests(unittest.TestCase):
     def poll(self):
         return tick(self.m.ledger, self.m.binding)
 
+    def test_old_project_keeps_the_original_question_as_history_only(self):
+        self.m.turn(1,"read only")
+        self.poll()
+        before=self.m.call("status")
+        self.assertIsNone(before["evidence_version"])
+        self.assertEqual(before["working"]["branches"],[])
+        for original in ("baseline","sensitivity"):
+            r=self.m.call("resume",original_task=original)
+            link,=r["working"]["branches"]
+            self.assertEqual(link["task"],original)
+            self.assertEqual(link["state"],"historical")
+            self.assertEqual(link["parent_question"],r["question"])
+            self.assertEqual(link["return_when"],r["expected"])
+            self.assertEqual(link["impact"],r["hypotheses"][r["task"]["hypothesis"]])
+            for k in ("cursor","available","eligible","default_task","evidence_version"):
+                self.assertEqual(r[k],before[k])
+        self.assertFalse(self.m.call("resume",original_task="retired")["working"]["branches"])
+        self.assertEqual(before,self.m.call("status"))
+        self.m.child()
+        active=self.m.call("resume",original_task="sensitivity")["working"]["branches"]
+        self.assertEqual([(b["task"],b["state"]) for b in active],[("baseline","running")])
+
     def test_recent_boundary_moves_with_valid_parent_window(self):
         for ordinal in range(1, 10):
             self.m.turn(ordinal, "controller")
