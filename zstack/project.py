@@ -145,7 +145,9 @@ def read(archive, *, journal=True, task=None, t3=None):
         res["capture"]=dict(command="v10.pyz note -", input="stdin",
             fields=["expected_version=cursor","entry={finding,next,task?,methods?[],source?}"],
             usage="仅获准时写待核候选。主控公开答复只写给用户，勿附协议。")
-    if journal:
+    if journal and "observation" in res:
+        res["journal"]={"status":"monitor_only"}
+    elif journal:
         from .journal import read as recent
         t3=t3 or Path.home()/".t3"/"userdata"/"statev2.sqlite"
         try:
@@ -206,8 +208,9 @@ def main():
             print("note rejected: "+str(exc),file=sys.stderr)
             return 2
     elif opt.action=="doctor":
+        from .monitor import health
         r=read(package)
-        result=dict(version=__version__,binding=r["binding"],project=r["project"],online=r["comparison"].get("online",[]),
+        result=dict(version=__version__,monitor=health(r),binding=r["binding"],project=r["project"],online=r["comparison"].get("online",[]),
                     excluded=r["comparison"].get("excluded",{}),journal=r["journal"]["status"],
                     journal_count=r["journal"].get("count"),cursor=r["cursor"],
                     evidence_version=r["evidence_version"],

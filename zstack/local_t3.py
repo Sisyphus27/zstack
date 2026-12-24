@@ -11,7 +11,7 @@ __all__ = ["snapshot", "discover"]
 # The turn ordinal survives a second poll. Never renumber a filtered message
 # list, reuse a pagination cursor, or turn a message UUID into a position.
 _MESSAGES = """
-SELECT t.ordinal, t.status, m.streaming, r.status,
+SELECT t.ordinal, t.status, m.streaming, r.run_id, r.status,
        CASE WHEN length(CAST(m.payload_json AS BLOB)) <= 4194304
             THEN json_extract(m.payload_json, '$.text') END
 FROM orchestration_v2_projection_turn_items AS t
@@ -21,36 +21,65 @@ JOIN orchestration_v2_projection_messages AS m
 JOIN orchestration_v2_projection_runs AS r
   ON r.thread_id=t.thread_id AND r.run_id=t.run_id
 WHERE t.thread_id=? AND t.type='assistant_message' AND m.role='assistant'
- AND r.status NOT IN ('rolled_back','cancelled','canceled')
+ AND r.status != 'rolled_back'
  AND coalesce(json_extract(t.payload_json,'$.phase'),'') IN ('','commentary','final_answer')
 ORDER BY t.ordinal
 LIMIT 10001
 """
 
 
+def _delivery_phase(db, thread, runs):
+    """The subagent run_id belongs to its parent. It cannot identify a child retry."""
+    phase, _, ordinal = runs[0]
+    columns = {row[1] for row in db.execute("PRAGMA table_info(orchestration_v2_projection_subagents)")}
+    if "child_thread_id" not in columns:
+        return phase
+    fields = [key if key in columns else "NULL" for key in ("status", "completion_delivery_state")]
+    links = db.execute(f"""
+        SELECT {', '.join(fields)} FROM orchestration_v2_projection_subagents
+        WHERE child_thread_id=? LIMIT 2
+    """, (thread,)).fetchall()
+    if not links:
+        return phase
+    status, delivery = links[0]
+    for flag in (status, delivery):
+        if flag == "disposed":
+            return "interrupted"
+        if flag in _TERMINAL and flag != "completed":
+            return flag
+    # Never transfer a delegated attempt to another turn. A later success
+    # cannot restore a disposed delegation or identify which run was assigned.
+    if len(links) != 1 or len(runs) != 1 or ordinal != 1:
+        return "interrupted"
+    if phase == "completed" and "status" in columns and status != "completed":
+        return "waiting"
+    return phase
+
+
 def _read(db, thread):
-    run = db.execute("""
-        SELECT status, run_id FROM orchestration_v2_projection_runs
+    runs = db.execute("""
+        SELECT status, run_id, ordinal FROM orchestration_v2_projection_runs
         WHERE thread_id=? AND status != 'rolled_back'
-        ORDER BY ordinal DESC LIMIT 1
-    """, (thread,)).fetchone()
-    if not run:
+        ORDER BY ordinal DESC LIMIT 2
+    """, (thread,)).fetchall()
+    if not runs:
         raise ValueError("T3 thread has no visible run")
-    if run[0] not in _ACTIVE + _TERMINAL:
+    phase = _delivery_phase(db, thread, runs)
+    run_id = _identifier(runs[0][1])
+    if phase not in _ACTIVE + _TERMINAL:
         raise ValueError("unsupported T3 run status")
 
     # A controller can finish a turn while a remote child is still running.
     # Inspect lifecycle only, not the child prompt, tool output or transcript.
-    phase = run[0]
     if phase == "completed" and db.execute("""
         SELECT 1 FROM orchestration_v2_projection_turn_items
         WHERE thread_id=? AND run_id=? AND type='subagent'
           AND status IN ('queued','preparing','starting','running','waiting') LIMIT 1
-    """, (thread, run[1])).fetchone():
+    """, (thread, run_id)).fetchone():
         phase = "waiting"
     items = []
     budget = 2 * 1024 * 1024
-    for pos, status, streaming, run_status, text in db.execute(_MESSAGES, (thread,)):
+    for pos, status, streaming, owner, run_status, text in db.execute(_MESSAGES, (thread,)):
         if len(items) >= 10000 or not isinstance(text, str):
             raise ValueError("missing or oversized T3 assistant data")
         if type(pos) is not int or pos < 0 or (items and pos <= items[-1]["position"]):
@@ -62,9 +91,9 @@ def _read(db, thread):
             raise ValueError("T3 assistant output exceeds 2 MiB")
         # The latest run can be an empty success after an interrupted attempt.
         # Keep the owning run with each public message, including live counters.
-        items.append(dict(position=pos, type="assistant_message", text=text, runStatus=run_status,
+        items.append(dict(position=pos, type="assistant_message", text=text, runId=owner, runStatus=run_status,
                           status="running" if streaming else status))
-    return dict(thread=dict(threadId=thread, status=phase), items=items, hasMore=False)
+    return dict(thread=dict(threadId=thread, runId=run_id, status=phase), items=items, hasMore=False)
 
 
 @contextmanager

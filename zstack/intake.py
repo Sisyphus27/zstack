@@ -94,6 +94,11 @@ def collect(snapshot, *, thread, attempt):
         if not isinstance(text, str) or len(text) > available or len(text.encode()) > available:
             raise ValueError("missing or oversized T3 assistant text")
         available -= len(text.encode())
+        # A local snapshot carries the current run ID and the message's owner.
+        # Legacy live pages can report progress before terminal confirmation.
+        current = "runId" not in meta or item.get("runId") == meta["runId"]
+        successful = (item.get("runStatus", "completed") == "completed"
+                      and (status == "completed" or "runStatus" not in item and status in _ACTIVE))
         frame = 0
         for line in text.split("\n"):
             if not line.startswith(_PREFIX):
@@ -106,9 +111,8 @@ def collect(snapshot, *, thread, attempt):
                 raise ValueError("too many frames in a single message")
             suffix = "" if frame == 1 else f"#{frame}"
             report = dict(claim, source=f"t3:{thread}:{pos}{suffix}")
-            # A completed message is not necessarily from a successful run.
-            # Keep such measurements available for negative evidence only.
-            if claim["kind"] == "result" and item.get("runStatus", "completed") != "completed":
+            # Failed or superseded runs can still supply negative evidence.
+            if claim["kind"] == "result" and not (current and successful):
                 unconfirmed.append(report)
             else:
                 reports[(pos, frame)] = report

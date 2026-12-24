@@ -19,7 +19,7 @@ _SCHEMA = (
 
 
 @contextmanager
-def transaction(path, *, create=False, read=False):
+def transaction(path, *, create=False, read=False, timeout=8):
     file = Path(path).expanduser().resolve()
     if not create and not file.is_file():
         raise ValueError("no initialized project database")
@@ -37,7 +37,7 @@ def transaction(path, *, create=False, read=False):
         except FileExistsError:
             pass
     mode = "ro" if read else "rw"
-    db = sqlite3.connect(file.as_uri()+"?mode="+mode, uri=True, timeout=8, isolation_level=None)
+    db = sqlite3.connect(file.as_uri()+"?mode="+mode, uri=True, timeout=timeout, isolation_level=None)
     try:
         db.row_factory = sqlite3.Row
         if read:

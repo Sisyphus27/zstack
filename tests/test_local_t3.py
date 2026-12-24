@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 from examples.rehearse import PLAN
+from zstack.executor import execute
 from zstack.intake import collect
 from zstack.local_t3 import discover, snapshot
 from zstack.runtime import apply
@@ -43,6 +44,117 @@ class LocalT3Tests(unittest.TestCase):
         self.db.execute(f"INSERT INTO {MESSAGES} VALUES (?,?,?,?,?,?,?)",
                         (thread, run, key, role, streaming, json.dumps(dict(text=text)), pos))
         self.db.commit()
+
+    def delegate(self):
+        # The delegation belongs to the parent run. The child's own run is "r".
+        with self.db:
+            for name in ("run_id", "status", "completion_delivery_state"):
+                self.db.execute(f"ALTER TABLE {CHILDREN} ADD COLUMN {name}")
+            self.db.execute(f"INSERT INTO {RUNS} VALUES ('parent','parent-run',1,'running')")
+            self.db.execute(f"INSERT INTO {CHILDREN} VALUES ('parent',?,'parent-run','completed','delivered')",
+                            (THREAD,))
+
+    def ticket(self, project):
+        ledger = self.path.with_name("ledger.db")
+        binding = dict(project=project, controller="host", epoch=1)
+        apply(ledger, "init", dict(binding, plan=PLAN))
+        order = apply(ledger, "dispatch", dict(binding, task="baseline", worker="node-b"))
+        task = dict(binding, task="baseline", attempt=order["brief"]["task"]["attempt"])
+        apply(ledger, "bind", dict(task, thread=THREAD))
+        return ledger, task
+
+    @staticmethod
+    def result(task, value=True):
+        return "ZSTACK/1 " + json.dumps(dict(attempt=task["attempt"], kind="result",
+                                             summary="same sample?", facts={"same_input": value}))
+
+    def test_child_retry_cannot_complete_an_old_delegation(self):
+        self.delegate()
+        self.db.execute(f"UPDATE {RUNS} SET status='interrupted' WHERE thread_id=?", (THREAD,))
+        self.db.execute(f"INSERT INTO {RUNS} VALUES (?, 'retry', 2, 'completed')", (THREAD,))
+        for i, (status, delivery) in enumerate((("interrupted", "disposed"), ("failed", "delivered"),
+                                               ("completed", "disposed"), ("completed", "delivered"))):
+            with self.subTest(status=status, delivery=delivery):
+                ledger, task = self.ticket("study"+str(i))
+                self.db.execute(f"UPDATE {CHILDREN} SET status=?, completion_delivery_state=?", (status, delivery))
+                self.add(i, self.result(task), run="retry")
+                snap = snapshot(self.path, THREAD)
+                self.assertNotEqual(snap["thread"]["status"], "completed")
+                result = apply(ledger, "ingest", dict(task, snapshot=snap))
+                self.assertEqual((result["received"], result["task"]["state"]), (0, "missing"))
+                with self.assertRaises(ValueError):
+                    apply(ledger, "verify", dict(task, source="raw", facts={"same_input":True}))
+                self.add(100+i, self.result(task, False), run="retry")
+                result = apply(ledger, "ingest", dict(task, snapshot=snapshot(self.path, THREAD)))
+                self.assertEqual(result["task"]["state"], "held")
+        with self.db:
+            self.db.execute(f"DELETE FROM {RUNS} WHERE thread_id=? AND ordinal=1", (THREAD,))
+        self.assertNotEqual(snapshot(self.path, THREAD)["thread"]["status"], "completed")
+
+    def test_child_run_success_does_not_override_delegation_failure(self):
+        self.delegate()
+        self.db.execute(f"UPDATE {RUNS} SET status='completed' WHERE thread_id=?", (THREAD,))
+        self.add(1, self.result({"attempt": "task-1"}))
+        self.add(2, REPORT)
+        for phase in ("interrupted", "failed", "cancelled"):
+            with self.db:
+                self.db.execute(f"UPDATE {CHILDREN} SET status=?", (phase,))
+            snap = snapshot(self.path, THREAD)
+            self.assertEqual(snap["thread"]["status"], phase)
+            page = collect(snap, thread=THREAD, attempt="task-1")
+            self.assertEqual([r["kind"] for r in page["reports"]], ["counter"])
+
+    def test_disposed_child_cannot_reconfirm_an_accepted_delivery(self):
+        self.delegate()
+        ledger, task = self.ticket("study")
+        self.add(1, self.result(task))
+
+        def ingest():
+            return apply(ledger, "ingest", dict(task, snapshot=snapshot(self.path, THREAD)))["task"]
+
+        self.assertEqual(ingest()["state"], "running")
+        with self.db:
+            self.db.execute(f"UPDATE {RUNS} SET status='completed' WHERE thread_id=?", (THREAD,))
+            self.db.execute(f"UPDATE {CHILDREN} SET status='running'")
+        self.assertEqual(ingest()["state"], "running")
+        self.assertEqual(collect(snapshot(self.path, THREAD), thread=THREAD, attempt=task["attempt"])["reports"], [])
+        with self.db:
+            self.db.execute(f"UPDATE {CHILDREN} SET status='completed'")
+        self.assertEqual(ingest()["state"], "review")
+        check = dict(task, source="raw", facts={"same_input": True})
+        self.assertEqual(apply(ledger, "verify", check)["state"], "accepted")
+        self.assertEqual(apply(ledger, "status", task)["eligible"], ["export"])
+        with self.db:
+            self.db.execute(f"UPDATE {CHILDREN} SET completion_delivery_state='disposed'")
+        with self.assertRaisesRegex(ValueError, "cannot confirm fresh delivery"):
+            execute(ledger, dict(task, task="export"), refresh=lambda row: snapshot(self.path, row["thread"]),
+                    handlers={("study", 1, "export"): lambda: self.fail("stale execution")})
+        self.assertTrue(ingest()["delivery_pending"])
+        self.assertEqual(apply(ledger, "status", task)["eligible"], [])
+        with self.assertRaises(ValueError):
+            apply(ledger, "verify", check)
+        with self.assertRaises(ValueError):
+            apply(ledger, "release", dict(task, task="export"))
+
+    def test_only_the_owning_turn_can_supply_success_but_counters_survive(self):
+        self.db.execute(f"DROP TABLE {CHILDREN}")
+        self.db.execute(f"UPDATE {RUNS} SET status='completed'")
+        self.add(1, self.result({"attempt":"task-1"}))
+
+        def page():
+            return collect(snapshot(self.path, THREAD), thread=THREAD, attempt="task-1")
+
+        self.assertEqual(page()["reports"][0]["kind"], "result")
+        self.db.execute(f"INSERT INTO {RUNS} VALUES (?, 'next', 2, 'running')", (THREAD,))
+        self.add(2, REPORT, run="next")
+        self.add(3, self.result({"attempt":"task-1"}), run="next")
+        self.assertEqual([r["kind"] for r in page()["reports"]], ["counter"])
+        with self.db:
+            self.db.execute(f"UPDATE {RUNS} SET status='completed' WHERE run_id='next'")
+        self.assertEqual([r["source"] for r in page()["reports"]], [f"t3:{THREAD}:2", f"t3:{THREAD}:3"])
+        with self.db:
+            self.db.execute(f"UPDATE {RUNS} SET status='cancelled' WHERE run_id='next'")
+        self.assertEqual([r["kind"] for r in page()["reports"]], ["counter"])
 
     def test_remote_child_outlives_parent_turn(self):
         self.add(1, "Waiting for the remote delivery")

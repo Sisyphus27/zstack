@@ -249,6 +249,8 @@ def _release(conn, state, data, note):
 
 def _change(conn, state, action, d, note):
     if action=="ingest":
+        if "observer_epoch" in d and d["observer_epoch"]!=state["epoch"]:
+            raise ValueError("expired observation")
         return _receive(conn,state,d,note)
     _authority(state,d)
     if action=="focus":
@@ -362,13 +364,18 @@ def apply(db, action, data):
                 return resume(conn, state, data.get("task"), original_task=data.get("original_task"))
             if action=="brief":
                 _authority(state,data)
-                from .record import task_brief
-                return task_brief(conn,state,key(data.get("task")))
+                from .record import overview, task_brief
+                result = task_brief(conn,state,key(data.get("task")))
+                result["feedback"] = overview(conn,state)["feedback"]
+                return result
             if action in ("record", "update", "note"):
                 from .record import change
                 result = change(conn, state, action, data, note, _change)
             else:
                 result = _change(conn,state,action,data,note)
+        if action in ("dispatch","propose"):
+            from .record import overview
+            result["feedback"] = overview(conn,state)["feedback"]
         body=encode(state)
         if not row or body != row[0]:
             conn.execute("INSERT INTO projects VALUES(?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",

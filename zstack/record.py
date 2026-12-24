@@ -82,6 +82,9 @@ def _blocked(state, counters):
 
 
 def require_clear(conn, state, task):
+    if index(state)[task]["kind"]=="action":
+        from .monitor import require_live
+        require_live(conn,state)
     if task in _blocked(state, _memory(conn, state)["counters"]):
         raise ValueError("unresolved project counter")
 
@@ -150,6 +153,13 @@ def overview(conn, state):
         follow = result["focus"] or result["question"]
     result["next"] = follow
     result["candidate_review"] = [item["seq"] for item in memory["candidates"]]
+    from .feedback import assess
+    from .monitor import current, check_context
+    observed = current(conn,state)
+    if observed is not None:
+        result["observation"] = observed
+    result["feedback"] = assess(result,observed)
+    check_context(conn,result)
     return result
 
 
@@ -170,6 +180,8 @@ def task_brief(conn, state, name):
 
 def resume(conn, state, task=None, *, original_task=None):
     result = overview(conn, state)
+    from .monitor import recent
+    result["discussion_excerpts"] = recent(conn,state)
     specs = index(state)
     default = result["default_task"]
     if not default and state["revision"] == 1 and original_task in specs:

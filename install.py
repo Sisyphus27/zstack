@@ -18,7 +18,7 @@ VENDOR = ROOT / "vendor/pstack"
 SKILL = ROOT / "skills/z-mode"
 RUNTIME_FILES = {"__init__.py", "__main__.py", "bridge.py", "intake.py", "local_t3.py", "executor.py",
                  "plan.py", "runtime.py", "storage.py", "view.py", "station.py",
-                 "semantics.py", "journal.py", "project.py", "record.py"}
+                 "semantics.py", "journal.py", "project.py", "record.py", "monitor.py", "feedback.py", "observe.py", "context.py"}
 SHORTCUT_MARKER = "<!-- z-mode:shortcut -->"
 SHORTCUT_POLICY = b"policy:\n  allow_implicit_invocation: false\n"
 RETIRED_SKILLS = ("codex-orchestration", "architecture-checkpoint", "research-dialogue")

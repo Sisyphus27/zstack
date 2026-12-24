@@ -132,6 +132,14 @@ def render(status):
         lines.append(f"主控交接　{handoff['previous']} 交给 {status['controller']}。{handoff['reason']}")
     if status.get("next"):
         lines.append("下一步　"+status["next"])
+    obs=status.get("observation")
+    if obs:
+        from .monitor import health
+        info=health(status)
+        lines.append(f"观测　{info['observation']}　子代理 {encode(info['children'])}　"
+                     f"有回调记录的提供方 {len(info['callback_outputs'])}")
+        if obs["status"]!="ok":
+            lines.append("观测待核　"+"、".join(obs["issues"]))
     for run in status.get("uncertain", []):
         lines.append(f"执行待核　版本 {run['revision']} 的 {run['task']}，订单 {run['order']}"
                      f"（{run['stage']}），请核对实际回执，勿重跑。")

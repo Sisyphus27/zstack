@@ -62,15 +62,31 @@ def sync(db,project,t3,parent=None):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     sub=parser.add_subparsers(required=True,dest="action")
-    for op in ("init","status","resume","history","call","sync","watch","mcp","station"):
+    for op in ("init","status","resume","history","call","sync","watch","mcp","station","monitor","context"):
         p=sub.add_parser(op)
         p.add_argument("--db",required=True)
         p.add_argument("--project",required=True)
-        if op in ("init","mcp","station"):
+        if op in ("monitor","context"):
+            p.add_argument("--directory",required=True)
+            p.add_argument("--parent",required=True)
+        if op=="monitor":
+            p.add_argument("--t3-db",required=True)
+            p.add_argument("--interval",type=float,default=10)
+            p.add_argument("--since",help="explicit UTC start, otherwise first activation")
+            p.add_argument("--once",action="store_true")
+            p.add_argument("--require-context",nargs=2,metavar=("PROVIDER","SESSION"),
+                           help="also require an output from the selected session for the current decision")
+            p.add_argument("--guard-execution",action="store_true",help="require live observation at action release and reservation")
+            p.add_argument("--ingest-bound",action="store_true",help="also poll bound direct work receipts")
+        if op=="context":
+            p.add_argument("--provider",choices=("codex","antigravity"),required=True)
+            p.add_argument("--template",action="store_true",help="print a configuration fragment, never install")
+            p.add_argument("--session",required=True,help="specific provider session or conversation")
+        if op in ("init","mcp","station","monitor","context"):
             p.add_argument("--controller", required=True)
         if op=="init":
             p.add_argument("--plan", required=True)
-        if op in ("mcp","station"):
+        if op in ("mcp","station","monitor","context"):
             p.add_argument("--epoch",type=int,required=True)
         if op=="station":
             p.add_argument("--directory",required=True)
@@ -92,6 +108,12 @@ def main():
     args=parser.parse_args()
     db,pr,op=args.db,args.project,args.action
     d={"project":pr}
+    if op=="monitor":
+        from .monitor import run
+        return run(args)
+    if op=="context":
+        from .context import run
+        return run(args)
     if op=="station":
         from .station import prepare
         current=apply(db,"status",d)

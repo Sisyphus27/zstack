@@ -90,15 +90,19 @@ def serve(db, project, controller, epoch, *, inp=None, out=None, outbox=False):
             return apply(path, action, data)
         if action != "dispatch":
             raise ValueError("this station only accepts a supervised dispatch")
-        # A supervised read-only client requests a ticket via its public stdout.
-        # The project-scoped observer validates the completed tool call separately.
-        brief = apply(path, "brief", {**binding, "task":data["task"]})
+        # The read-only request and its feedback must refer to the same epoch.
+        # Use this authorized brief, never a second, unbound status read.
+        brief = apply(path, "brief", {**binding, "task":data["task"]}).copy()
         task = brief["task"]
         if task["state"] == "running" and data["worker"] == task.get("worker"):
-            return {"created":False, "brief":brief}
-        if data["worker"] not in task.get("workers", []):
+            result = {"created": False, "brief": brief}
+        elif data["worker"] not in task.get("workers", []):
             raise ValueError("dispatch not available")
-        return {"request":data, "pending":True}
+        else:
+            result = {"request": data, "pending": True}
+        if "feedback" in brief:
+            result["feedback"] = brief.pop("feedback")
+        return result
     source = sys.stdin.buffer if inp is None else inp
     target = sys.stdout if out is None else out
     phase = "new"
