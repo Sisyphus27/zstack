@@ -21,6 +21,8 @@ python -I -S -B examples/fleet.py enroll --origin URL --public "ssh-ed25519 BASE
 python -I -S -B examples/fleet.py status --directory ROOT
 ```
 
+如果主目录位于 Git 树内，登记时必须加 --backup-parent PRIVATE_DIR，指向已存在、独立且不在任何仓库内的个人私有目录。每次升级都会重新检查。
+
 最初没有主控的设备保留原来的 --first-since 时间，替代 --parent。自定义库需传 --t3-db。单独的维护线程可用 --maintenance-thread 指定排除，不能排除主控。登记成功后重新启动原有 watch 服务，等两次轮询再检查状态。未能登记时也应恢复原监控。无需改动项目 Hook、全局信任、模型账号或 T3 程序。
 
 ## 自动更新如何验收

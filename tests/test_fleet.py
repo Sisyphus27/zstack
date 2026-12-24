@@ -20,6 +20,23 @@ from zstack.project import activate
 
 @unittest.skipUnless(shutil.which("git") and shutil.which("ssh-keygen"),"needs Git and OpenSSH")
 class FleetTests(unittest.TestCase):
+    def test_home_git_requires_external_private_backup(self):
+        with tempfile.TemporaryDirectory() as temp:
+            d = Path(temp).resolve()
+            home, private = d/"home", d/"private"
+            base = home/".zstack/deploy/test"
+            base.mkdir(parents=True)
+            (home/".git").mkdir()
+            private.mkdir()
+            cfg = dict(root=str(d/"study"),repo=str(d/"source"))
+            with self.assertRaises(ValueError):
+                fleet.backup_parent(base,cfg)
+            cfg["backup_parent"] = str(private)
+            self.assertEqual(fleet.backup_parent(base,cfg),private)
+            (private/".git").touch()
+            with self.assertRaises(ValueError):
+                fleet.backup_parent(base,cfg)
+
     def test_signed_update_and_isolated_observer(self):
         with tempfile.TemporaryDirectory() as temp:
             d = Path(temp).resolve()

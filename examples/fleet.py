@@ -159,12 +159,25 @@ def options(cfg):
             "--revision",str(cfg["revision"]),*scope]
 
 
+def backup_parent(base, cfg):
+    # Some users keep a dotfiles repository at HOME. Never put private
+    # project backups anywhere in that repository, even if gitignored.
+    path = Path(cfg.get("backup_parent", base))
+    require(path.is_absolute() and path.resolve(strict=True)==path and path.is_dir(),
+            "use an existing private backup directory")
+    require(not any(os.path.lexists(p/".git") for p in (path,*path.parents)) and
+            not any(path.is_relative_to(Path(cfg[k])) for k in ("root","repo")),
+            "backup must be outside source control and the project")
+    return path
+
+
 def apply(base, cfg, commit):
     repo, root = Path(cfg["repo"]), Path(cfg["root"])
     with lock(base), tempfile.TemporaryDirectory() as tmp:
         active = read(base/"active.json") if (base/"active.json").exists() else None
         if active:
             channel._ancestor(repo,active["commit"],commit)
+        parent = backup_parent(base,cfg)
         clean(repo)
         channel._ancestor(repo,"HEAD",commit)
         require(hooks(root)==cfg["hooks"],"review changed hooks")
@@ -191,7 +204,7 @@ def apply(base, cfg, commit):
             channel._git(repo,"merge","--ff-only","--no-edit",commit)
         require(channel._git(repo,"rev-parse","HEAD")==commit,"source changed")
         require(idle(cfg),"busy")
-        backup = base/("backup-"+str(time.time_ns()))
+        backup = parent/("backup-"+str(time.time_ns()))
         result = run(script,"apply","--directory",root,"--backup",backup)
         require(result["pending"]==0 and all(result[k]==preview[k] for k in
                 ("version","sha256","package_sha256")),"incomplete migration")
@@ -285,6 +298,7 @@ def main():
     enroll.add_argument("--origin",required=True)
     enroll.add_argument("--public",required=True)
     enroll.add_argument("--maintenance-thread")
+    enroll.add_argument("--backup-parent",type=Path)
     enroll.add_argument("--epoch",type=int,required=True)
     enroll.add_argument("--revision",type=int,required=True)
     enroll.add_argument("--t3-db",type=Path,default=Path.home()/".t3/userdata/statev2.sqlite")
@@ -313,13 +327,20 @@ def main():
                since=a.first_since,parent=a.parent,maintenance=a.maintenance_thread)
     base = folder(root)
     require(not (base/"active.json").exists(),"already enrolled")
+    if a.backup_parent:
+        cfg["backup_parent"] = str(a.backup_parent.absolute())
     if (base/"profile.json").exists():
-        require(read(base/"profile.json")==cfg,"enrollment differs")
+        previous = read(base/"profile.json")
+        # A prior incomplete enrollment may add its missing backup location.
+        if "backup_parent" not in previous and a.backup_parent:
+            previous["backup_parent"] = cfg["backup_parent"]
+        require(previous==cfg,"enrollment differs")
     clean(ROOT)
     commit = channel.fetch(ROOT,a.origin,a.public)
     require(commit==channel._git(ROOT,"rev-parse","HEAD"),"first enroll from the signed checkout")
     base.mkdir(mode=0o700,parents=True,exist_ok=True)
     require(base.resolve()==base,"linked enrollment directory")
+    backup_parent(base,cfg)
     save(base/"profile.json",cfg)
     return apply(base,cfg,commit)
 
