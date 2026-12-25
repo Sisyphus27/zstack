@@ -1,7 +1,7 @@
 """Build a self-contained, inspectable Python zipapp for one trusted project."""
 from pathlib import Path
 import argparse
-import json
+from tempfile import TemporaryDirectory
 import zipfile
 
 from zstack.plan import encode, validate, key, text
@@ -31,6 +31,20 @@ def bundle(spec, destination):
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("seed",type=Path)
-    p.add_argument("out",type=Path)
+    p.add_argument("out",nargs="?",type=Path)
+    p.add_argument("--activate",type=Path,metavar="DIR",help="build and activate a new project")
     args=p.parse_args()
-    bundle(json.loads(args.seed.read_bytes()),args.out)
+    if args.out is None and args.activate is None:
+        p.error("specify an output file or --activate DIR")
+    from zstack.__main__ import load_file
+    from zstack.project import activate
+    spec=load_file(args.seed)
+    if args.out is not None:
+        bundle(spec,args.out)
+        if args.activate is not None:
+            print(encode(activate(args.out,args.activate)))
+    else:
+        with TemporaryDirectory() as directory:
+            archive=Path(directory)/"project.pyz"
+            bundle(spec,archive)
+            print(encode(activate(archive,args.activate)))

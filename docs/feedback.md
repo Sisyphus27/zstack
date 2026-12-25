@@ -1,6 +1,6 @@
 # 第三阶段　自动观测与主线反馈
 
-`10.3.1` 沿用既有部署方式。T3 继续运行原客户端。观测器只读本机 T3 投影，在项目账本的独立表保存逐轮线索。只有明确启用时才开始，默认不安装常驻进程，不给任何线程发消息。
+`10.4.0` 沿用既有部署方式。T3 继续运行原客户端。观测器只读本机 T3 投影，在项目账本的独立表保存逐轮线索。只有明确启用时才开始，默认不安装常驻进程，不给任何线程发消息。
 
 ## 哪些环节能验证
 
@@ -106,3 +106,9 @@ python -B -m examples.trial_feedback "$SECOND_TEST_ROOT" --rotate
 每个子线程一次最多回补 8 轮。反馈最多列三项，优先各保留一个当前风险、在途任务和最近结果。已延期的事项退出摘要，历史未决项仍可在 `resume --full` 中通过 `delegation_events` 和 `delegation_sources` 追溯。新轮次成功不会替旧失败销账。已完成轮次仅从 `delivered` 变为 `acknowledged` 不重开核验。交付更正可能触发复核。T3 原生通知照常工作。
 
 对 `delegation_events` 中的某项，受信宿主可用 `record` 登记 `kind=delegation`、`key`、`version`、`action` 和对应的 `task`。延期或另核用 `defer` 或 `verify` 并给出 `revisit`，项目继续处于未决状态。采用或驳回用 `adopt` 或 `reject`，`evidence` 指向本项目当前版本的证据事件序号。普通委派须先用 `delegation` 和 `delegation_version` 关联独立核查的 finding、counter 或不适用的 decision。用 decision 驳回时附 reason。受管工单的采用须有同次尝试的独立核验。更正可能使旧结论进入复核。主控用原问题与原件判断影响，只有高代价分歧仍无法消解时才请未参与者先独立复核。
+
+## 更换 T3 主线程
+
+`daily check` 和 `fleet status` 返回 `bound_parent`。同目录其他顶层主线程晚于已绑定主线程最近活动时，返回 `coverage=partial` 与 `unmonitored_threads`。覆盖提示只计数，已登记的维护线程和子线程不计入。旧绑定的 `observation` 仍反映该主线程自身状态。
+
+用受信源码运行 `python -B -m examples.daily rebind --directory ROOT --parent NEW --epoch N --revision R --to CONTROLLER --reason REASON`。已登记 fleet 的项目改用 `python -B -m examples.fleet rebind --directory ROOT --parent NEW --to CONTROLLER --reason REASON`，要求项目空闲。可用 `--handoff FILE` 提供含 `to` 和 `reason` 的 JSON。默认预览。加 `--apply` 才会推进任期、更新已装本地回调并同步 fleet 登记。独立 `watch` 进程在换任后用新父线程和任期重启。开启执行保护或要求特定回调的绑定沿用原有受信宿主交接流程。

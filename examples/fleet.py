@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,16 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
+def profile(root):
+    path=folder(root)/"profile.json"
+    if not os.path.lexists(path):
+        return None
+    from zstack.project import _checked
+    cfg=json.loads(_checked(path))
+    require(Path(cfg["root"])==root and path.resolve()==path,"wrong or linked profile")
+    return cfg
+
+
 def save(path, data):
     handle, tmp = tempfile.mkstemp(dir=path.parent)
     try:
@@ -73,9 +84,13 @@ def run(*args):
 
 
 @contextmanager
-def lock(base):
+def lock(base, *, name="update.lock"):
     # OS releases this lock if the process dies. Never remove another owner's lock.
-    with (base/"update.lock").open("a+b") as stream:
+    path=base/name
+    if (path.is_symlink() or getattr(path,"is_junction",lambda: False)()
+            or path.exists() and (not path.is_file() or path.stat().st_nlink!=1)):
+        raise ValueError("unsafe lock path")
+    with path.open("a+b") as stream:
         stream.seek(0)
         if os.name == "nt":
             import msvcrt
@@ -174,6 +189,9 @@ def backup_parent(base, cfg):
 def apply(base, cfg, commit):
     repo, root = Path(cfg["repo"]), Path(cfg["root"])
     with lock(base), tempfile.TemporaryDirectory() as tmp:
+        enrolled=profile(root)
+        require(not enrolled or all(enrolled.get(k)==cfg.get(k)
+                for k in ("parent","epoch","revision","hooks")),"profile changed")
         active = read(base/"active.json") if (base/"active.json").exists() else None
         if active:
             channel._ancestor(repo,active["commit"],commit)
@@ -238,6 +256,7 @@ def supervise(argv):
         while True:
             start = time.monotonic()
             try:
+                cfg = profile(root)
                 current = read(base/"active.json")
                 if future and future.done():
                     job, future = future, None
@@ -260,7 +279,7 @@ def supervise(argv):
                 current = read(base/"active.json")
                 package = base/(current["commit"]+".pyz")
                 require(sha(package.read_bytes())==current["digest"],"invalid observer")
-                result = run(package,"watch",*argv,"--once")
+                result = run(package,"watch",*options(profile(root)),"--once")
                 require(not result.get("isolated"),"inactive observer")
                 log.update(observer=result["status"],commit=current["commit"],tick=int(time.time()))
             except Exception:
@@ -281,16 +300,59 @@ def status(root):
     check = run(observer,"check",*options(cfg)) if sha(observer.read_bytes())==active["digest"] else {}
     require(active["commit"]==channel._git(Path(cfg["repo"]),"rev-parse","HEAD"),"source differs")
     verify = run(Path(cfg["repo"])/"examples/managed_update.py","check","--directory",root)
+    bound=check.get("bound_parent",cfg.get("parent"))
+    if "coverage" in check:
+        scope={k:check[k] for k in ("coverage","unmonitored_threads")}
+    elif bound:
+        from zstack.observe import coverage
+        scope=coverage(Path(cfg["t3"]),root,bound,cfg.get("maintenance"))
+    else:
+        scope=dict(coverage="unknown",unmonitored_threads=None)
     age = int(time.time())-health.get("tick",0)
     ok = (0<=age<60 and active["commit"]==health.get("commit") and
           active["commit"]==channel._git(Path(cfg["repo"]),"rev-parse","HEAD")
           and health.get("observer") in ("ok","waiting_for_first_parent")
           and health.get("channel")=="current" and 0<=time.time()-health.get("checked",0)<420
+          and scope["coverage"]!="partial"
           and hooks(root)==cfg["hooks"] and not verify["pending"] and
           all(active[k]==verify[k] for k in ("sha256","package_sha256","version")) and
           (check.get("status")=="waiting_for_first_parent" or
            (check.get("status")=="bound" and check.get("observation")=="ok")))
-    return dict(active,health=health,age=age,ok=ok,as_of=check.get("as_of"))
+    return dict(active,health=health,age=age,ok=ok,as_of=check.get("as_of"),
+                bound_parent=bound,observation=check.get("observation"),**scope)
+
+
+def rebind(root, args):
+    from examples import daily
+    from zstack.project import _checked, _write
+
+    base=folder(root)
+    with lock(base):
+        cfg=profile(root)
+        require(cfg and Path(cfg["repo"])==ROOT,"use the enrolled source checkout")
+        require(hooks(root)==cfg["hooks"] and idle(cfg),"busy or changed hooks")
+        path=base/"profile.json"
+        original=_checked(path)
+
+        @contextmanager
+        def stage_profile(directory,parent,epoch,revision):
+            require(_checked(path)==original and idle(cfg),"profile changed or project busy")
+            target=dict(cfg,parent=parent,epoch=epoch,revision=revision,since=None,hooks=hooks(directory))
+            updated=json.dumps(target,sort_keys=True).encode()
+            save(path,target)
+            try:
+                require(_checked(path)==updated,"profile changed during rebind")
+                yield
+            except BaseException:
+                if _checked(path)==updated:
+                    _write(path,original)
+                raise
+
+        local=SimpleNamespace(**vars(args))
+        local.directory=root
+        local.t3_db=Path(cfg["t3"])
+        local.epoch,local.revision=cfg["epoch"],cfg["revision"]
+        return daily.rebind(local,maintenance=cfg.get("maintenance"),stage_profile=stage_profile)
 
 
 def main():
@@ -310,7 +372,11 @@ def main():
     group.add_argument("--parent")
     group.add_argument("--first-since")
     check = sub.add_parser("status")
-    for command in (enroll,check):
+    switch = sub.add_parser("rebind")
+    from examples.daily import handoff_options
+    handoff_options(switch)
+    switch.add_argument("--parent",required=True)
+    for command in (enroll,check,switch):
         command.add_argument("--directory",type=Path,required=True)
     a = parser.parse_args()
     if a.action=="publish":
@@ -326,6 +392,9 @@ def main():
     root = a.directory.resolve(strict=True)
     if a.action=="status":
         return status(root)
+    if a.action=="rebind":
+        a.directory=root
+        return rebind(root,a)
     cfg = dict(repo=str(ROOT),root=str(root),public=a.public,origin=a.origin,hooks=hooks(root),
                t3=str(a.t3_db.resolve(strict=True)),epoch=a.epoch,revision=a.revision,
                since=a.first_since,parent=a.parent,maintenance=a.maintenance_thread)

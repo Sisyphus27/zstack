@@ -6,8 +6,8 @@ import tempfile
 import unittest
 
 from examples.bundle import bundle
-from examples.switch import OLD, switch
-from zstack.project import START, activate, read
+from examples.switch import OLD, V10_3_1, switch
+from zstack.project import START, activate, read, seed
 
 
 class ProjectTests(unittest.TestCase):
@@ -64,6 +64,33 @@ class ProjectTests(unittest.TestCase):
             activate(self.archive,self.project)
         self.assertFalse((self.project/"AGENTS.md").exists())
 
+    def test_activate_and_refresh_require_the_matching_project_and_cursor(self):
+        source=self.root/"seed.json"
+        spec=seed(self.archive)
+        source.write_text(json.dumps(spec),encoding="utf-8")
+        repo=Path(__file__).resolve().parents[1]
+        cmd=[sys.executable,"-B","-m","examples.bundle",str(source),"--activate"]
+        wrong=subprocess.run([*cmd,str(self.root)],cwd=repo,capture_output=True,timeout=15)
+        self.assertNotEqual(wrong.returncode,0)
+        self.assertFalse((self.root/".zstack").exists())
+        built=subprocess.run([*cmd,str(self.project)],cwd=repo,capture_output=True,timeout=15)
+        self.assertEqual(built.returncode,0,built.stderr)
+        archive=self.project/".zstack/v10.pyz"
+        cursor=read(archive,journal=False)["cursor"]
+        evidence_path=self.root/"refresh.json"
+        data=dict(expected_version=cursor,plan=dict(spec["plan"],question="更新后的问题"),task="m",
+                  source="report",evidence={"total":91},reason="研究转向",focus="复核新范围")
+        evidence_path.write_text(json.dumps(data),encoding="utf-8")
+        command=[sys.executable,"-I","-S","-B",str(archive),"update",str(evidence_path)]
+        done=subprocess.run(command,cwd=self.project,capture_output=True,timeout=15)
+        self.assertEqual(done.returncode,0,done.stderr)
+        fresh=read(archive,journal=False)
+        self.assertEqual((fresh["revision"],fresh["question"],fresh["focus"],fresh["evidence"]),
+                         (2,"更新后的问题","复核新范围",{"total":91}))
+        stale=subprocess.run(command,cwd=self.project,capture_output=True,timeout=15)
+        self.assertEqual(stale.returncode,2,stale.stderr)
+        self.assertEqual(read(archive,journal=False)["cursor"],fresh["cursor"])
+
     def test_profile_switch_guards_custom_edits(self):
         files=[self.root/f/"skills/z-mode/SKILL.md" for f in (".gemini/config",".codex")]
         for f in files:
@@ -78,3 +105,8 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(len(switch(self.root,True)),2)
         self.assertEqual(len(switch(self.root)),2)
         self.assertEqual(switch(self.root),[])
+        target=files[0].read_bytes()
+        for path in files:
+            path.write_bytes(V10_3_1.replace("<PSTACK_DIR>",(self.root/".pstack").as_posix()).encode())
+        self.assertEqual(len(switch(self.root)),2)
+        self.assertEqual([path.read_bytes() for path in files],[target,target])

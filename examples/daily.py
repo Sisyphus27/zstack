@@ -1,7 +1,7 @@
 """Project-scoped T3 observer and native provider feedback. No global settings.
 
-Run the trusted copy outside the research checkout. Only 'configure --apply'
-creates project hook files. No provider trust edits or permission decisions.
+Run the trusted copy outside the research checkout. 'configure --apply'
+creates project hook files. 'rebind --apply' replaces installed feedback handlers. No provider trust edits or permission decisions.
 """
 import argparse
 import json
@@ -12,6 +12,8 @@ import sqlite3
 import sys
 import tempfile
 import time
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 if __name__ == "__main__" and __package__ in (None, ""):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -42,8 +44,9 @@ from zstack import auto, context, monitor
 from zstack.intake import _identifier, _unique
 from zstack.journal import _root, _utc
 from zstack.local_t3 import _open, callback_origin
-from zstack.observe import _binding
-from zstack.plan import encode
+from zstack.observe import _binding, coverage, primary_threads
+from zstack.plan import encode, fields, key, text
+from zstack.runtime import apply
 from zstack.storage import transaction
 
 PROVIDERS = ("codex", "antigravity")
@@ -232,7 +235,106 @@ def _probe(db, binding):
             previous = snapshots
 
 
+def handoff_options(parser):
+    parser.add_argument("--to")
+    parser.add_argument("--reason")
+    parser.add_argument("--handoff",help="UTF-8 JSON with to and reason")
+    parser.add_argument("--apply",action="store_true")
+
+
+def _handoff(args):
+    if args.handoff:
+        if args.to is not None or args.reason is not None:
+            raise ValueError("use --handoff or --to with --reason")
+        from zstack.__main__ import load_file
+        entry=load_file(args.handoff)
+        fields(entry,("to","reason"))
+    else:
+        entry=dict(to=args.to,reason=args.reason)
+    return dict(to=key(entry["to"]),reason=text(entry["reason"],"reason"))
+
+
+def _prior_commands(root, previous, provider):
+    scope=SimpleNamespace(directory=root,t3_db=Path(previous["t3"]),epoch=previous["epoch"],
+                          revision=previous["revision"],parent=previous["parent"])
+    yield _command(scope,provider)
+    # Hooks installed before the first parent was known use the same cutoff,
+    # but can spell the fraction with fewer trailing zeroes.
+    seconds, fraction=_utc(previous["since"]).split(".")
+    scope.parent=None
+    for width in range(len(fraction.rstrip("0")),7):
+        scope.first_since=seconds+("."+fraction[:width] if width else "")+"Z"
+        yield _command(scope,provider)
+
+
+def rebind(args, *, maintenance=None, stage_profile=None):
+    """Validate against local metadata, then advance the ledger with matching hooks."""
+    from examples.fleet import lock
+    from examples.local_hooks import stage
+
+    handoff=_handoff(args)
+    root, db, project=auto._local(args.directory)
+    parent=_identifier(args.parent)
+    with lock(root/".zstack",name="rebind.lock") if args.apply else nullcontext():
+        with transaction(db,read=True) as conn:
+            state, current=auto._read(conn,project)
+            rows=(conn.execute("SELECT binding FROM z_watch WHERE project=? ORDER BY epoch",(project,)).fetchall()
+                  if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='z_watch'").fetchone() else ())
+        history=[json.loads(r[0]) for r in rows]
+        previous=current or (history[-1] if history else None)
+        if not previous:
+            raise ValueError("expected an existing observation binding")
+        old_version=(previous["epoch"],previous["revision"])
+        version=(state["epoch"],state["revision"])
+        revised=(not current and previous["epoch"]<state["epoch"] and previous["revision"]<state["revision"])
+        enrolled=(next((b for b in history if (b["epoch"],b["revision"])==(args.epoch,args.revision)),None)
+                  if stage_profile else None)
+        # Fleet's enrolled profile names the installed hooks, even if monitor --once
+        # already enrolled the revised epoch. Daily's explicit flags name the ledger.
+        valid_caller=(bool(enrolled) and (args.epoch,args.revision)<=version
+                      if stage_profile else (args.epoch,args.revision)==version)
+        prior_bindings=(enrolled,) if stage_profile else tuple(history)
+        stale_hooks=(bool(stage_profile and (args.epoch,args.revision)<version) or revised)
+        if (not valid_caller and not stage_profile):
+            raise ValueError("expected a matching, unguarded binding and a rebindable parent")
+        if not stale_hooks and not stage_profile and len(history)>1:
+            from examples.local_hooks import _PATHS, _read
+            older={cmd for b in history[:-1] for p in PROVIDERS for cmd in _prior_commands(root,b,p)}
+            stale_hooks=any((raw:=_read(root/rel)) is not None and any(cmd.encode() in raw for cmd in older)
+                            for rel in _PATHS.values())
+        if (not valid_caller or len(parent)>256
+                or not (revised or current and old_version==version and previous["controller"]==state["controller"])
+                or not stale_hooks and previous["parent"]==parent
+                or any(Path(b["directory"])!=root or Path(b["t3"])!=args.t3_db
+                       or b.get("guard") or b.get("required_context") for b in (*prior_bindings,previous))):
+            raise ValueError("expected a matching, unguarded binding and a rebindable parent")
+        with _open(args.t3_db) as conn:
+            if parent not in primary_threads(conn,root,maintenance) or not _match(conn,root,parent):
+                raise ValueError("expected a top-level controller in this project")
+
+        # Rebind is a handoff even when a plan revision already advanced the epoch.
+        epoch,revision=state["epoch"]+1,state["revision"]
+        new=SimpleNamespace(directory=root,t3_db=args.t3_db,parent=parent,epoch=epoch,revision=revision)
+        commands={provider:_command(new,provider) for provider in PROVIDERS}
+        def prior(provider):
+            return tuple(cmd for b in prior_bindings for cmd in _prior_commands(root,b,provider))
+
+        result=dict(applied=args.apply,bound_parent=parent,epoch=epoch,revision=revision,controller=handoff["to"])
+        with stage(root,commands,apply=args.apply,previous=prior) as hook_result:
+            result["changed_hooks"]=hook_result["changed"]
+            if args.apply:
+                actor={k:state[k] for k in ("project","controller","epoch")}
+                with stage_profile(root,parent,epoch,revision) if stage_profile else nullcontext():
+                    apply(db,"handoff",dict(actor,**handoff),rebind=(previous,parent))
+        return result
+
+
 def command(args):
+    if args.action=="rebind":
+        from examples import fleet
+        if fleet.profile(args.directory) is not None:
+            raise ValueError("use fleet rebind for an enrolled project")
+        return rebind(args)
     if args.action=="configure":
         from examples.local_hooks import configure
         if not args.remove:
@@ -244,15 +346,19 @@ def command(args):
     if args.action=="check":
         result=resolve(args)
         if not result:
-            return dict(status="waiting_for_first_parent")
+            return dict(status="waiting_for_first_parent",bound_parent=None,
+                        coverage="unknown",unmonitored_threads=None)
         from zstack.record import overview
         db,binding=result
         with transaction(db,read=True) as conn:
             status=overview(conn,monitor._state(conn,binding))
             captured=conn.execute("SELECT count(*) FROM z_turns WHERE project=? AND epoch=?",
                          (binding["project"],binding["epoch"])).fetchone()[0] if status.get("observation") else 0
-            return dict(monitor.health(status),captured=captured,
-                        status="bound" if status.get("observation") else "ready")
+        info=monitor.health(status)
+        from examples import fleet
+        profile=fleet.profile(args.directory) or {}
+        return dict(info,captured=captured,status="bound" if info["bound_parent"] else "ready",
+                    **coverage(args.t3_db,args.directory,info["bound_parent"],profile.get("maintenance")))
     try:
         isolated = args.action=="probe" or (args.once and _inactive_bundle(args.directory))
     except auto._ERRORS:
@@ -282,7 +388,7 @@ def command(args):
 
 def main():
     cli=argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("action",choices=("configure","watch","probe","check","hook"))
+    cli.add_argument("action",choices=("configure","watch","probe","check","hook","rebind"))
     cli.add_argument("--directory",required=True,type=Path)
     cli.add_argument("--t3-db",type=Path,default=Path.home()/".t3/userdata/statev2.sqlite")
     scope=cli.add_mutually_exclusive_group(required=True)
@@ -292,10 +398,14 @@ def main():
     cli.add_argument("--revision",required=True,type=int)
     cli.add_argument("--provider",choices=PROVIDERS)
     cli.add_argument("--providers",choices=PROVIDERS,nargs="+",default=PROVIDERS)
-    cli.add_argument("--apply",action="store_true")
+    handoff_options(cli)
     cli.add_argument("--remove",action="store_true")
     cli.add_argument("--once",action="store_true")
     args=cli.parse_args()
+    if args.action=="rebind" and (not args.parent or args.remove or args.once):
+        cli.error("rebind requires --parent")
+    if args.action!="rebind" and any((args.to,args.reason,args.handoff)):
+        cli.error("handoff options require rebind")
     if args.action=="hook":
         try:
             args.directory=args.directory.resolve(strict=True)

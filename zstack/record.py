@@ -21,7 +21,7 @@ def _events(conn, state, kinds):
 
 def _memory(conn, state):
     pending, decisions, findings, executions, candidates = {}, {}, {}, {}, {}
-    latest = None
+    latest = project_decision = None
     late = {}
     for row, detail in _events(conn, state, ("memo", "execution", "candidate", "late_counter", "amended")):
         if row["kind"] == "amended":
@@ -65,13 +65,15 @@ def _memory(conn, state):
             findings[item["task"]] = item
         if kind in ("decision", "resolve"):
             decisions[item["task"]] = item
+        if kind == "decision" and item["task"] is None:
+            project_decision = item
         latest = item
     return dict(late_counters=list(late.values()),
                 candidates=sorted(candidates.values(),key=lambda r:r["seq"],reverse=True),
                 counters=[v for v in pending.values() if v["kind"]=="counter"],
                 decisions_needed=[v for v in pending.values() if v["kind"]=="question"],
                 findings=list(findings.values()), decisions=list(decisions.values()),
-                latest=latest, executions=list(executions.values()))
+                latest=latest, project_decision=project_decision, executions=list(executions.values()))
 
 
 def _blocked(state, counters):
@@ -158,10 +160,11 @@ def _flag_counter(row):
         row.update(state="waiting", reason="尚有未解决的项目反证")
 
 
-def overview(conn, state):
+def overview(conn, state, *, live_callback=False):
     """Read one consistent version of the plan, work queues and durable decisions."""
     result = view(state)
     memory = _memory(conn, state)
+    project_decision = memory.pop("project_decision")
     baseline = _baseline(conn, state)
     result.update(memory, cursor=_cursor(conn, state), evidence=baseline["evidence"] if baseline else {},
                   evidence_source=baseline["source"] if baseline else None,
@@ -226,10 +229,16 @@ def overview(conn, state):
     if observed is not None:
         result["observation"] = observed
     from .context import apply_request
-    apply_request(conn,state,result)
+    apply_request(conn,state,result,live_callback=live_callback)
     result["feedback"] = assess(result,observed)
-    if observed:
-        result["working"] = working_view(result,index(state))
+    superseded=False
+    if state["revision"]==1 and not baseline and project_decision and result["focus"]:
+        first=conn.execute("""SELECT kind,detail FROM events WHERE project=? AND kind<>'init'
+                              ORDER BY seq LIMIT 1""",(state["project"],)).fetchone()
+        # Bundles record their seed focus immediately after init.
+        superseded=first["kind"]!="focus" or json.loads(first["detail"])["topic"]!=result["focus"]
+    if observed or superseded:
+        result["working"] = working_view(result,index(state),project_decision if superseded else None)
     check_context(conn,result)
     return result
 
@@ -240,19 +249,30 @@ def _branch(result,specs,row):
                 return_when=specs[row["id"]]["expected"],state=row["state"])
 
 
-def working_view(result,specs):
+def working_view(result,specs,project_decision=None):
     """A bounded projection. No observer action can grant work or amend evidence."""
     from .feedback import select_delegations
     selected=select_delegations(result)
     active=[row for row in result["tasks"] if row["state"] in
             ("running","review","held","missing","reconciling")]
     focus=active or [r for r in result["tasks"] if r["id"]==result["default_task"]]
+    managed=0
+    unmanaged=dict(active=0,failed=0,completed=0)
+    for item in result["delegation_events"]:
+        if item["task"] or result["delegation_sources"][item["key"]]["attempt"]:
+            managed+=1
+        else:
+            phase=item["status"]
+            group="active" if phase in ("running","waiting") else "completed" if phase=="completed" else "failed"
+            unmanaged[group]+=1
     return dict(goal=result["goal"],question=result["question"],prior_focus=result["focus"],
-                scope=result["scope"],observation=result["observation"]["status"],
+                scope=result["scope"],observation=(result.get("observation") or {}).get("status","not_configured"),
+                plan_superseded=project_decision is not None,latest_project_decision=project_decision,
                 branches=[_branch(result,specs,row) for row in focus[:4]],
                 delegates=[{k:v for k,v in item.items() if k in
                            ("ref","task","status","correction","disposition")} for item in selected],
                 unresolved=len(result["delegation_events"]),
+                managed_unresolved=managed,unmanaged_observed=unmanaged,
                 risk_refs=[item["seq"] for item in result["counters"]+result["late_counters"]],
                 decisions=[item["seq"] for item in result["decisions"]],
                 boundary=result.get("request",{}).get("stop"),
@@ -298,7 +318,7 @@ def resume(conn, state, task=None, *, original_task=None):
     # Early bundles had no evidence update. Only resume knows the original
     # selection. Never invent one from task order or revive a prior revision.
     working=result.get("working")
-    if (working and not working["branches"] and task is None and name==default
+    if (working and not working["plan_superseded"] and not working["branches"] and task is None and name==default
             and not result["default_task"] and result["evidence_version"] is None):
         link=_branch(result,specs,selected)
         link.update(state="historical",notice="初始计划，仅供追溯。先核用户最新纠偏，不据此启动或恢复任务。")

@@ -36,6 +36,7 @@ def current(conn, state, *, now=None):
                         guard_execution=True,contexts=[],children=[],parent=None)
         return None
     obs = json.loads(row["body"])
+    obs["bound_parent"] = json.loads(row["binding"])["parent"]
     obs["as_of"] = _stamp(dt.datetime.fromtimestamp(row["heartbeat"], dt.timezone.utc))
     obs.pop("window",None)
     trusted = _trusted(conn,state)
@@ -252,10 +253,26 @@ def health(status):
     for child in obs.get("children",[]):
         label=child["status"]
         counts[label]=counts.get(label,0)+1
-    return dict(observation=obs.get("status","not_configured"),as_of=obs.get("as_of"),
+    return dict(bound_parent=obs.get("bound_parent"),
+                observation=obs.get("status","not_configured"),as_of=obs.get("as_of"),
                 issues=obs.get("issues",[]),children=counts,guard_execution=obs.get("guard_execution",False),
                 required_provider=obs.get("required_provider"),context_current=obs.get("context_current"),
                 callback_outputs=obs.get("contexts",[]),priority=status["feedback"]["priority"])
+
+
+def bind_handoff(conn, state, previous, parent):
+    """Join a verified local rebind to the host handoff transaction."""
+    if (not previous or _last_binding(conn,state["project"])!=previous or previous.get("guard")
+            or previous.get("required_context") or _row(conn,state["project"],state["epoch"])):
+        raise ValueError("observation binding or protection changed")
+    actor = {k:state[k] for k in ("project","revision","epoch","controller")}
+    now=_now()
+    binding = dict(previous,**actor,parent=parent,since=_stamp(now))
+    obs = dict(status="unavailable",issues=["新任期等待首次观测"],parent=None,children=[],
+               guard_execution=False,trusted_seq=_trusted(conn,state)["seq"],turns_since_update=0,
+               project=actor["project"],epoch=actor["epoch"],revision=actor["revision"])
+    conn.execute("INSERT INTO z_watch VALUES(?,?,?,?,?,?,?)",
+                 (state["project"],state["epoch"],encode(binding),now.timestamp(),60,encode(obs),"[]"))
 
 
 def recent(conn, state, limit=3):

@@ -131,8 +131,11 @@ def brief(state, name):
 
 def render(status):
     """A decision-first resume. The full trace stays in history and status."""
-    lines = ["研究目标　"+status["goal"], "当前问题　"+status["question"]]
-    if status.get("focus") and not status.get("request"):
+    working=status.get("working") or {}
+    request=status.get("request") or {}
+    superseded=working.get("plan_superseded")
+    lines = ["研究目标　"+status["goal"], ("初版问题，待刷新　" if superseded else "当前问题　")+status["question"]]
+    if status.get("focus") and (superseded or not request):
         lines.append("正在深入　"+status["focus"])
     if status.get("last_decision"):
         lines.append("上次决策　"+status["last_decision"])
@@ -140,7 +143,7 @@ def render(status):
     if handoff:
         lines.append(f"主控交接　{handoff['previous']} 交给 {status['controller']}。{handoff['reason']}")
     if status.get("next"):
-        lines.append(("本轮　" if status.get("request") else "历史建议，待核　")+status["next"])
+        lines.append(("本轮　" if request and request.get("active",True) else "历史建议，待核　")+status["next"])
     obs=status.get("observation")
     if obs:
         from .monitor import health
@@ -149,12 +152,15 @@ def render(status):
                      f"有回调记录的提供方 {len(info['callback_outputs'])}")
         if obs["status"]!="ok":
             lines.append("观测待核　"+"、".join(obs["issues"]))
-    delegated = status.get("delegation_events", [])
-    if delegated:
-        from .feedback import delegation_summary, select_delegations
-        selected = select_delegations(status)
-        lines.append(f"委派待核　含历史共 {len(delegated)} 项"+
-                     ("　"+delegation_summary(selected) if selected else ""))
+    if working.get("managed_unresolved"):
+        lines.append(f"受管委派待核　{working['managed_unresolved']} 项")
+    ordinary=working.get("unmanaged_observed",{})
+    if any(ordinary.values()):
+        lines.append(f"普通子代理观测　活跃 {ordinary['active']}，失败或未明 {ordinary['failed']}，"
+                     f"结束 {ordinary['completed']}")
+    if working.get("delegates"):
+        from .feedback import delegation_summary
+        lines.append("相关委派　"+delegation_summary(working["delegates"]))
     for run in status.get("uncertain", []):
         lines.append(f"执行待核　版本 {run['revision']} 的 {run['task']}，订单 {run['order']}"
                      f"（{run['stage']}），请核对实际回执，勿重跑。")

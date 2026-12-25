@@ -30,6 +30,8 @@ class ManualReview(ValueError):
 
 # 1df4592, skills/z-mode/harness-t3.md before expanding <PSTACK_DIR>.
 _A6_MAPPING = "44c3a4aa933fac7a16591c5cb8dcbc429e50cc2dd8d6eccbc0489af769ff5503"
+# a96157f, from the same template.
+_V10_3_1_MAPPING = "eed3953e7cc0a45236c4d958b4444d78866d763450be49ab2d091e2443f64099"
 
 
 def _check_rules(home):
@@ -99,7 +101,7 @@ def _preflight(home, root):
     desired.update(mappings)
     existing = {p: _bytes(p) for p in desired}
     # Validate the same bytes we back up, including both launchers. Only
-    # the exact a6 mapping expanded for this home can be replaced.
+    # an exact prior mapping expanded for this home can be replaced.
     prefix = (home / ".pstack").as_posix()
     base = prefix.encode()
     for path, target in mappings.items():
@@ -110,7 +112,7 @@ def _preflight(home, root):
         if old != target:
             template = old.replace(base, b"<PSTACK_DIR>")
             if (template.replace(b"<PSTACK_DIR>", base) != old or
-                    sha256(template).hexdigest() != _A6_MAPPING):
+                    sha256(template).hexdigest() not in (_A6_MAPPING, _V10_3_1_MAPPING)):
                 raise ManualReview()
     runtime = home / ".zstack/runtime/zstack"
     if {p.name for p in runtime.glob("*.py")} != install.RUNTIME_FILES:

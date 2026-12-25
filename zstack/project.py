@@ -228,15 +228,28 @@ def capture(archive, payload):
     return dict(candidate=result["cursor"]["seq"],verified=False)
 
 
+def refresh(package, payload):
+    from .auto import _local
+    root, db, project=_local(Path.cwd())
+    if package!=root/".zstack/v10.pyz":
+        raise ValueError("run update from the installed project root")
+    fields(payload,("expected_version","task","source","evidence"),("plan","reason","focus"))
+    cursor=payload["expected_version"]
+    if not isinstance(cursor,dict):
+        raise ValueError("expected a project cursor")
+    return apply(db,"update",dict(project=project,controller=cursor.get("controller"),
+                                  epoch=cursor.get("epoch"),**payload))
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     cli=argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("action",choices=["activate","resume","brief","check","doctor","note"])
+    cli.add_argument("action",choices=["activate","resume","brief","check","doctor","note","update"])
     cli.add_argument("value",nargs="?")
     cli.add_argument("--full",action="store_true",help="include detailed delegation history in resume")
     cli.add_argument("--archive",type=Path,help="inspect an existing trusted project bundle read-only")
     opt=cli.parse_args()
-    if opt.archive and opt.action in ("activate","note"):
+    if opt.archive and opt.action in ("activate","note","update"):
         cli.error("--archive is for read-only inspection")
     package=(opt.archive or Path(sys.argv[0])).resolve()
     if opt.action=="activate":
@@ -250,10 +263,21 @@ def main():
         except (ValueError,OSError,sqlite3.Error,RecursionError) as exc:
             print("note rejected: "+str(exc),file=sys.stderr)
             return 2
+    elif opt.action=="update":
+        from .__main__ import load_file
+        if opt.value is None:
+            cli.error("update requires a trusted JSON file or - for stdin")
+        try:
+            result=refresh(package,load_file(opt.value))
+        except (ValueError,OSError,sqlite3.Error,RecursionError) as exc:
+            print("update rejected: "+str(exc),file=sys.stderr)
+            return 2
     elif opt.action=="doctor":
         from .monitor import health
         r=read(package,hydrate=False)
-        result=dict(version=__version__,monitor=health(r),binding=r["binding"],project=r["project"],online=r["comparison"].get("online",[]),
+        info=health(r)
+        result=dict(version=__version__,monitor=info,bound_parent=info["bound_parent"],
+                    binding=r["binding"],project=r["project"],online=r["comparison"].get("online",[]),
                     excluded=r["comparison"].get("excluded",{}),journal=r["journal"]["status"],
                     journal_count=r["journal"].get("count"),cursor=r["cursor"],
                     evidence_version=r["evidence_version"],
@@ -274,7 +298,7 @@ def main():
         # Avoid burying user corrections behind every historical receipt.
         for field in ("delegation_events","delegation_sources","retired_attempts"):
             result.pop(field,None)
-        result["observation"].pop("children",None)
+        (result.get("observation") or {}).pop("children",None)
         result["trace"]="resume --full"
     print(encode(result))
     return 0

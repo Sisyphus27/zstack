@@ -55,6 +55,37 @@ def _binding(db, parent, root):
     return _id(rows[0][0]), _time(rows[0][2])
 
 
+def primary_threads(db, directory, maintenance=None, *, bound_parent=None):
+    """Workspace-scoped lifecycle metadata, with no titles or message reads."""
+    db.create_function("workspace_key",1,_root)
+    db.create_function("utc",1,_utc)
+    clocks = ("completed_at","updated_at","started_at","requested_at","created_at")
+    columns = _columns(db,"runs")
+    activity = ",".join(f"utc(r.{name})" for name in clocks if name in columns)
+    latest = (f"(SELECT max(coalesce({activity},NULL)) FROM {_TABLE}runs r "
+              "WHERE r.thread_id=t.thread_id)") if activity else "NULL"
+    return dict(db.execute(f"""
+        SELECT t.thread_id, max(coalesce(utc(t.created_at),''),coalesce({latest},''))
+        FROM {_TABLE}threads t JOIN projection_projects p ON p.project_id=t.project_id
+        WHERE workspace_key(p.workspace_root)=? AND p.deleted_at IS NULL
+          AND t.archived_at IS NULL AND t.deleted_at IS NULL
+          AND (t.fork_run_ids_json IS NULL OR t.fork_run_ids_json='[]')
+          AND (t.thread_id=? OR (t.thread_id NOT LIKE 'mcp:%' AND t.thread_id NOT LIKE 'thread:%'
+                                AND t.thread_id<>?))
+          AND NOT EXISTS (SELECT 1 FROM {_TABLE}subagents s WHERE s.child_thread_id=t.thread_id)
+    """,(_root(str(directory)),bound_parent,maintenance or "")))
+
+
+def coverage(t3, directory, parent, maintenance=None):
+    with _open(t3) as db:
+        threads=primary_threads(db,directory,maintenance,bound_parent=parent)
+    cutoff=threads.pop(parent,None)
+    if not cutoff:
+        return dict(coverage="unknown",unmonitored_threads=None)
+    count=sum(at>cutoff for at in threads.values())
+    return dict(coverage="partial" if count else "full",unmonitored_threads=count)
+
+
 def _unknown(thread):
     return dict(thread=thread, run=None, status="unknown", at=None, started_at=None, completed_at=None)
 

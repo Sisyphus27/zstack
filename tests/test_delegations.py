@@ -70,10 +70,24 @@ class Delegations(unittest.TestCase):
         self.assertNotIn("untrusted-thread",json.dumps(b["delegation_events"]))
         self.assertNotIn("untrusted-thread",json.dumps(b["feedback"]))
         self.assertNotIn("PRIVATE CHILD RESULT",json.dumps(b))
-        self.assertIn("委派待核",render(b))
+        self.assertIn("普通子代理观测",render(b))
         self.assertFalse(self.poll()["changed"])
         self.m.record()
         self.assertEqual(self.m.call("status")["feedback"]["priority"],"high")
+
+    def test_working_counts_managed_and_ordinary_children_separately(self):
+        self.m.child()
+        self.child("ordinary-live","running")
+        self.child("ordinary-failed","failed")
+        self.child("ordinary-ended")
+        self.poll()
+        result=self.m.call("resume")
+        work=result["working"]
+        self.assertEqual(work["unresolved"],4)
+        self.assertEqual(work["managed_unresolved"],1)
+        self.assertEqual(work["unmanaged_observed"],dict(active=1,failed=1,completed=1))
+        self.assertIn("受管委派待核　1 项",render(result))
+        self.assertIn("普通子代理观测　活跃 1，失败或未明 1，结束 1",render(result))
 
     def test_summary_prioritizes_current_assignment_without_discarding_backlog(self):
         for n in range(23):

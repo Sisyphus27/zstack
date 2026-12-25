@@ -74,40 +74,63 @@ def classify(raw):
     if re.search(r"(?m)^\s*(?:>|\x60{3}|~~~|用户[:：]|assistant:|user:|<[^>]+>)",s):
         return "unknown"
     s=re.sub(r'“[^”]*”|「[^」]*」|"[^"]*"|\x60[^\x60]*\x60', " ", s)
-    # An explicit stop takes precedence over a status question. Quoted material,
-    # tool results and earlier approvals are never treated as commands.
-    if re.search(r"暂停|停一下|停止|停下|先停|先放一放|先搁|先等等|取消|别再往下|先到这里|\b(?:pause|stop)\b",s):
+    stop = r"暂停|停一下|停止|停下|先停|先放一放|先搁|先等等|取消|别再往下|先到这里|\b(?:pause|stop)\b"
+    # A negated stop does not establish a pause or a global read-only request.
+    s = re.sub(r"(?:不要|别|不用|不必|do not |don['’]t )(?:再)?(?:" + stop + ")", "", s)
+    if re.search(stop,s):
         return "pause"
+    first = re.split(r"[。.!！](?!\d)",s,maxsplit=1)[0].lstrip(" ，,、")
+    question = r"[?？]|能否|可否|能不能|吗|是否|假如|如果|据说|了没有|了没|(?:完|好)没(?:有)?"
+    inquiry = r"如何|怎么|怎样|什么情况|到哪|多久|有没有"
+    reported = (r"(?<!能)不能|不可(?:以)?(?:直接|现在|执行)|不得|并非|不是|不该|不应|无需|暂缓|"
+                r"曾经|说过|当时|原话|之前说|提到过|误操作|"
+                r"\b(?:never|cannot|should not|used to|previously|instead of)\b")
+    action = (r"实施|推进|做完|做|启动|运行|执行|修复|修完|修好|改完|改好|改动|修改|"
+              r"部署|推送|提交|发布|更新|验证|测试|完成|放到|跑")
+    direct = (r"^(?:(?:请|那就|直接|现在|先|麻烦|替我|帮我|继续|接着|获准|开始|照)\s*)*"
+              r"(?:按.{0,16}?(?:先|计划)\s*)?(?:把.{0,32}?)?(" + action + r")"
+              r"|^(?:please\s+)?(implement|run|deploy|apply|fix)\b")
     if re.search(r"(?:给|要|提|出|写|提供|设计).{0,14}(?:方案|修改方式|实施步骤)|只.{0,3}规划|"
                  r"(?:先|修改的).{0,6}(?:思路|样例|预览)|怎么安排|打算怎么|等我.{0,5}再|plan only",s):
         return "plan"
-    if re.search(r"只读|(?:不要|别|禁止|不许|不用|先不|没让你)(?:去|再)?(?:动|改|写|推|执行|部署|启动|训练)|"
-                 r"只(?:要|需)?(?:解释|分析|查|讨论|看|审|列)|read.only|do not |don't |no changes",s):
+    negative = r"(?:不要|别|禁止|不许|不用|先不|没让你)\s*(?:去|再)?\s*"
+    english_negative = r"(?:do not|don['’]t)\s+"
+    read_only_scope = (r"只读|只(?:要|需)?(?:解释|分析|查|讨论|看|审|列)|read.only|no changes|"
+                       r"(?:但是?|不过|现在)\s*仅|" + negative +
+                       r"(?:动|修改|改|修|写)(?:代码|文件|任何|(?=$|[，,。.!！；;]))|" +
+                       english_negative + r"(?:change|modify|edit)\s+(?:the\s+)?(?:code|files|anything)\b")
+    status_only = r"只(?:要|需)?(?:汇报|报告|反馈)(?:一下)?(?:进度|进展|情况|状态)"
+    readonly = (read_only_scope + "|" + negative +
+                r"(?:动|改|修|写|推|执行|部署|启动|训练|提交|发布)|" + english_negative)
+    # A downstream exclusion can start its own clause without punctuation.
+    clause = r"[，,；;]|(?:但是?|不过)\s*(?=" + negative + r"(?:部署|推送|提交|发布))"
+    primary = re.split(clause,first,maxsplit=1)[0]
+    command=re.match(direct,primary)
+    nominal = r"\s*(?:的\s*)?(?:之前|前|时候|时|进度|情况|状态|结果|问题|原因|方案|计划)"
+    if command and not re.match(nominal,first[command.end():]):
+        verb=command[1] or command[2]
+        report = r"(?:完(?:成)?|好|后)[，, ]*(?:再)?(?:汇报|报告)(?:一下)?(?:进度|结果|情况|状态|进展)(?:如何|怎么样|怎样)?"
+        negated_verb = "(?:" + negative + "|" + english_negative + ")" + re.escape(verb)
+        if (not re.search(question + "|" + reported,first)
+                and not re.search(inquiry,re.sub(report," ",first))
+                and not re.search(readonly,primary)
+                and not re.search(read_only_scope + "|" + status_only + "|" + negated_verb,s)):
+            return "execute"
+    if re.search(readonly,s):
         return "review" if re.search(r"审|检验|核查|review",s) else "investigate"
     if re.search(r"先.{0,5}(?:讲清|解释|分析|判断|评估|说明)|要不要|是否应该|之后再说",s):
         return "investigate"
-    if re.search(r"什么情况|汇报|进度|进展|到哪|多久|有没有提交|(?:还没|已经|是否|到底).{0,10}"
+    if re.search(r"什么情况|汇报|进度|进展|到哪|多久|有没有|了没有|了没|(?:完|好)没(?:有)?|(?:还没|已经|是否|到底).{0,10}"
                  r"(?:推送|同步|完成|部署|更新|解决)|status\b|progress\b",s):
         return "status"
-    # Embedded imperatives in a report, hypothetical or negated clause
-    # do not even warrant an implementation hint.
-    if re.search(r"(?<!能)不能|不可(?:以)?(?:直接|现在|执行)|不得|并非|不是|不该|不应|无需|暂缓|"
-                 r"曾经|说过|当时|原话|之前说|提到过|假设|误操作|"
-                 r"\b(?:never|cannot|should not|used to|previously|instead of)\b",s):
+    if re.search(reported + r"|假设",s):
         return "discuss"
     if re.search(r"^(?:请)?(?:独立)?(?:审查|复核|核查|review\b)|冷审",s):
         return "review"
-    # Examine an imperative in the first sentence separately from a later
-    # question. A question about running something remains a discussion.
-    first=re.split(r"[。.!！](?!\d)",s,maxsplit=1)[0]
-    if not re.search(r"[?？]|能否|可否|能不能|可以吗|(?:要|行|对)吗|是否|假如|如果|据说",first):
-        if re.fullmatch(r"(?:请|那就)?(?:继续|接着来|continue|resume)[呀吧。.!！ ]*",s) or re.search(
+    if not re.search(question,first):
+        if re.fullmatch(r"(?:请|那就)?(?:继续|接着来|continue|resume)[呀吧。.!！ ]*",s.strip(" ，,、")) or re.search(
                 r"(?:接着|继续).{0,12}(?:上次|剩下|未完|没做完)",first):
             return "resume"
-        if re.search(r"(?:直接|现在|先|请|照|按.{0,16}计划|获准|开始|麻烦|替我|帮我)(?:继续)?(?:把.{0,32})?"
-                     r"(?:实施|推进|做|启动|运行|执行|修复|改好|改动|修改|部署|推送|提交|更新|验证|测试|完成|放到)"
-                     r"|^(?:implement|run|deploy|apply|fix)\b|^(?:执行|启动|部署|推送|修复|实施|照做)",first):
-            return "execute"
     if re.search(r"查一查|调查|分析|原因|为什么|investigate|explain",s):
         return "investigate"
     if re.search(r"[?？]|区别|讨论|比较|差异|怎么看|discuss|compare",s):
@@ -118,11 +141,14 @@ def classify(raw):
 def _request(conn,state):
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='z_requests'").fetchone():
         return None
-    row=conn.execute("""SELECT epoch,body FROM z_requests WHERE project=? AND epoch<=? AND revision=?
-                     ORDER BY epoch DESC LIMIT 1""",
+    row=conn.execute("""SELECT epoch,revision,body FROM z_requests WHERE project=? AND epoch<=? AND revision<=?
+                     ORDER BY revision DESC,epoch DESC LIMIT 1""",
                      (state["project"],state["epoch"],state["revision"])).fetchone()
     if not row:
         return None
+    if row["revision"]!=state["revision"]:
+        # A new plan retires the request, while the project remains managed.
+        return dict(mode="resume",deliverable="unknown",owner=None,turn=None,after=0)
     data=json.loads(row["body"])
     if row["epoch"]!=state["epoch"]:
         # Never transfer a provider identity or a positive intent on handoff.
@@ -182,7 +208,7 @@ def _remember(conn,state,identity,event,name,parent_run,*,origin=None):
     return True
 
 
-def apply_request(conn,state,result):
+def apply_request(conn,state,result,*,live_callback=False):
     from .record import work_state
     work=work_state(conn,state)
     request=_request(conn,state)
@@ -215,8 +241,14 @@ def apply_request(conn,state,result):
         parent=(obs.get("parent") or {}).get("run")
         result["request"]["event"]=(request or {}).get("turn") or (
             hashlib.sha256(encode(parent).encode()).hexdigest() if parent else None)
-    result["historical_next"]=result["next"]
-    result["next"]=stop
+    stale_wake=(not live_callback and (request or {}).get("origin")=="automatic"
+                and ((result.get("observation") or {}).get("parent") or {}).get("status")=="completed")
+    if stale_wake:
+        result["request"].update(active=False,stale_origin="automatic",
+                                 stop="旧自动回传已结束，接续先核正式判断。本轮无可启动的新动作。")
+    else:
+        result["historical_next"]=result["next"]
+        result["next"]=stop
     for row in result["tasks"]:
         if not permitted(work,request,row["id"]):
             row.pop("workers",None)
@@ -269,7 +301,7 @@ def respond(args, event, *, origin=None):
         parent_run=(json.loads(row["body"]).get("parent") or {}).get("run")
         if not _remember(conn,state,identity,event,name,parent_run,origin=origin):
             return {}
-        result=overview(conn,state)
+        result=overview(conn,state,live_callback=True)
         feedback=result["feedback"]
         obs=result["observation"]
         # No raw answers, tool output, caller-supplied prompts, or proposal text enter
@@ -299,14 +331,18 @@ def respond(args, event, *, origin=None):
         }.get(category,"")
         previous=conn.execute("""SELECT stamp FROM z_context WHERE project=? AND epoch=?
                                AND provider=? AND session=?""",identity).fetchone()
-        lines=["项目接续信息，仅供核对，不改变授权。",
-               "目标　"+_short(result["goal"]),"问题　"+_short(result["question"])]
-        if result.get("focus") and result.get("request",{}).get("mode")=="resume":
-            lines.append("上次关注，待核　"+_short(result["focus"]))
+        working=result["working"]
+        lines=["项目接续信息，仅供核对，不改变授权。", "目标　"+_short(result["goal"])]
+        if working["plan_superseded"]:
+            lines.extend(("初版计划待刷新", "当前关注　"+_short(result["focus"]),
+                          "全项目决策　"+_short(working["latest_project_decision"]["text"])))
+        else:
+            lines.append("问题　"+_short(result["question"]))
+            if result.get("focus") and result.get("request",{}).get("mode")=="resume":
+                lines.append("上次关注，待核　"+_short(result["focus"]))
         if result.get("evidence_version") is None:
             lines.append("旧项目尚无现行证据快照，勿以历史计划覆盖本轮要求。")
         from .feedback import delegation_summary
-        working=result["working"]
         counts = _children(obs)
         if counts and any(counts):
             lines.append("直属委派窗口　在途 %d，失败或未知 %d，结束 %d。结束不代表已核验。" % counts)

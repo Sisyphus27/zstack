@@ -75,8 +75,10 @@ def feedback(directory, parent, *, epoch=None):
                 return ""
             status = overview(conn, state)
         # Do not interpolate a notice: it can contain excerpts or a proposed task.
+        request=status.get("request") or {}
+        live=request and request.get("active",True)
         lines = [label+"　"+_short(status[name])[:54] for label,name in (
-            ("目标","goal"), ("问题","question"), ("本轮" if status.get("request") else "旧建议待核","next"))]
+            ("目标","goal"), ("问题","question"), ("本轮" if live else "旧建议待核","next"))]
         risks = []
         if status["uncertain"]:
             risks.append("回执待核，勿重跑")

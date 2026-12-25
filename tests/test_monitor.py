@@ -1,4 +1,5 @@
 """A synthetic T3 host, real SQLite, and fresh provider callback processes."""
+from contextlib import closing
 import datetime as dt
 import json
 import os
@@ -293,7 +294,7 @@ class MonitorTests(unittest.TestCase):
         proc=subprocess.Popen(command,env=self.env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         try:
             def counts():
-                with sqlite3.connect(self.ledger) as conn:
+                with closing(sqlite3.connect(self.ledger)) as conn:
                     try:
                         return conn.execute("select count(*) from z_turns").fetchone()[0]
                     except sqlite3.OperationalError:

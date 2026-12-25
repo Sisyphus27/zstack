@@ -387,7 +387,7 @@ def _change(conn, state, action, d, note):
     raise ValueError("unknown operation")
 
 
-def apply(db, action, data):
+def apply(db, action, data, *, rebind=None):
     """Apply one request atomically. The DB and administrative CLI are trusted."""
     if not isinstance(data,dict):
         raise ValueError("expected object")
@@ -431,6 +431,11 @@ def apply(db, action, data):
                 result = change(conn, state, action, data, note, _change)
             else:
                 result = _change(conn,state,action,data,note)
+        if rebind is not None:
+            if action!="handoff":
+                raise ValueError("rebind requires a handoff")
+            from .monitor import bind_handoff
+            bind_handoff(conn,state,*rebind)
         if action in ("dispatch","propose"):
             from .record import overview
             result["feedback"] = overview(conn,state)["feedback"]

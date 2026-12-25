@@ -7,15 +7,21 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
+
+import test_daily as fixture
 
 import install
 from examples import fleet, release_channel
 from examples.bundle import bundle
 from examples.rehearse import PLAN
 from zstack.project import activate
+from zstack.storage import transaction
 
 
 @unittest.skipUnless(shutil.which("git") and shutil.which("ssh-keygen"),"needs Git and OpenSSH")
@@ -36,6 +42,152 @@ class FleetTests(unittest.TestCase):
             (private/".git").touch()
             with self.assertRaises(ValueError):
                 fleet.backup_parent(base,cfg)
+
+    def test_idle_rebind_updates_profile_and_excludes_maintenance(self):
+        d=fixture.DailyTests()
+        self.addCleanup(d.doCleanups)
+        d.setUp()
+        d.thread()
+        d.cli("configure",extra=("--apply",))
+        d.cli("watch")
+        d.thread("next",native="new",born="2026-01-01T00:00:03Z")
+        d.thread("maintenance",born="2026-01-01T00:00:04Z")
+        with d.conn as conn:
+            for field in ("status","completion_delivery_state"):
+                conn.execute(f"ALTER TABLE {fixture.P}subagents ADD COLUMN {field}")
+            conn.execute(f"INSERT INTO {fixture.P}runs VALUES ('maintenance','m',1,'running',?,NULL)",
+                         ("2026-01-01T00:00:05Z",))
+        with patch.object(fleet,"HOME",d.base/".zstack"):
+            base=fleet.folder(d.root)
+            base.mkdir(parents=True)
+            path=base/"profile.json"
+            cfg=dict(repo=str(fleet.ROOT),root=str(d.root),t3=str(d.t3),epoch=1,revision=1,
+                     parent="main",maintenance="maintenance",hooks=fleet.hooks(d.root))
+            fleet.save(path,cfg)
+            args=SimpleNamespace(parent="maintenance",to="two",reason="rotate",handoff=None,apply=True)
+            with self.assertRaises(ValueError):
+                fleet.rebind(d.root,args)
+            self.assertEqual(fleet.read(path),cfg)
+            check=d.cli("check")
+            self.assertEqual((check["observation"],check["unmonitored_threads"]),("ok",1))
+            candidate=b"observer fixture"
+            (base/"release.pyz").write_bytes(candidate)
+            receipt=dict(commit="release",digest=fleet.sha(candidate),version="10.4.0",
+                         sha256="runtime",package_sha256="package")
+            fleet.save(base/"active.json",receipt)
+            now=int(time.time())
+            fleet.save(base/"health.json",dict(observer="ok",channel="current",commit="release",tick=now,checked=now))
+            with patch.object(release_channel,"_git",return_value="release"), patch.object(
+                    fleet,"run",side_effect=[check,dict(receipt,pending=0)]):
+                status=fleet.status(d.root)
+            self.assertEqual((status["bound_parent"],status["observation"],status["coverage"],
+                              status["unmonitored_threads"]),("main","ok","partial",1))
+            self.assertFalse(status["ok"])
+            covered=dict(check,coverage="full",unmonitored_threads=0)
+            with patch.object(release_channel,"_git",return_value="release"), patch.object(
+                    fleet,"run",side_effect=[covered,dict(receipt,pending=0)]):
+                self.assertTrue(fleet.status(d.root)["ok"])
+            (base/"active.json").unlink()  # Resume with the real source hook.
+            args.parent="next"
+            with d.conn as conn:
+                conn.execute(f"INSERT INTO {fixture.P}runs VALUES ('next','n',1,'running',?,NULL)",
+                             ("2026-01-01T00:00:05Z",))
+            with self.assertRaisesRegex(ValueError,"busy"):
+                fleet.rebind(d.root,args)
+            self.assertEqual(fleet.read(path),cfg)
+            with d.conn as conn:
+                conn.execute(f"UPDATE {fixture.P}runs SET status='completed',completed_at=? WHERE thread_id='next'",
+                             ("2026-01-01T00:00:06Z",))
+            before=d.db.read_bytes()
+            with patch("examples.daily.apply",side_effect=ValueError("synthetic handoff conflict")):
+                with self.assertRaisesRegex(ValueError,"synthetic handoff"):
+                    fleet.rebind(d.root,args)
+            self.assertEqual(fleet.read(path),cfg)
+            self.assertEqual(fleet.hooks(d.root),cfg["hooks"])
+            self.assertEqual(d.db.read_bytes(),before)
+            self.assertTrue(fleet.rebind(d.root,args)["applied"])
+            new=fleet.read(path)
+            self.assertEqual((new["parent"],new["epoch"],new["hooks"]),("next",2,fleet.hooks(d.root)))
+            self.assertEqual(new["maintenance"],cfg["maintenance"])
+            self.assertNotEqual(new["hooks"],cfg["hooks"])
+            self.assertEqual(d.hook(),{})
+            self.assertIn("hookSpecificOutput",d.hook(parent="next",epoch=2,session="new"))
+
+    def test_rebind_after_plan_update_refreshes_enrolled_profile(self):
+        for pre_enrolled in (False, True):
+            with self.subTest(pre_enrolled=pre_enrolled):
+                self._check_rebind_after_plan_update(pre_enrolled)
+
+    def _check_rebind_after_plan_update(self, pre_enrolled):
+        d=fixture.DailyTests()
+        self.addCleanup(d.doCleanups)
+        d.setUp()
+        d.thread()
+        d.cli("configure",extra=("--apply",))
+        self.assertEqual(d.cli("watch")["status"],"ok")
+        with d.conn as conn:
+            for field in ("status","completion_delivery_state"):
+                conn.execute(f"ALTER TABLE {fixture.P}subagents ADD COLUMN {field}")
+
+        with patch.object(fleet,"HOME",d.base/".zstack"):
+            base=fleet.folder(d.root)
+            base.mkdir(parents=True)
+            path=base/"profile.json"
+            old=dict(repo=str(fleet.ROOT),root=str(d.root),t3=str(d.t3),epoch=1,revision=1,
+                     parent="main",hooks=fleet.hooks(d.root))
+            fleet.save(path,old)
+            observer=base/"release.pyz"
+            package=fleet.pack(fleet.ROOT)
+            observer.write_bytes(package)
+            receipt=dict(commit="release",digest=fleet.sha(package),version="10.4.0",
+                         sha256="runtime",package_sha256="package")
+            fleet.save(base/"active.json",receipt)
+            updated=d.update_plan()
+            self.assertEqual((updated["epoch"],updated["revision"]),(2,2))
+            if pre_enrolled:
+                d.actor["epoch"]=2
+                binding=fixture.monitor._prepare(d.db,d.actor,d.root,"main",d.t3,None)
+                self.assertEqual(fixture.monitor.tick(d.db,binding)["status"],"ok")
+            self.assertEqual(fleet.read(path),old)
+            done=d.invoke([sys.executable,"-I","-S","-B",str(fleet.ROOT/"examples/fleet.py"),
+                           "rebind","--directory",str(d.root),"--parent","main","--to","host",
+                           "--reason","resume observation","--apply"])
+            self.assertTrue(done["applied"])
+            self.assertEqual(set(done["changed_hooks"]),set(fleet.HOOKS))
+            self.assertEqual(fleet.read(base/"active.json"),receipt)
+            profile=fleet.read(path)
+            self.assertEqual((profile["epoch"],profile["revision"],profile["parent"]),(3,2,"main"))
+            self.assertEqual(profile["hooks"],fleet.hooks(d.root))
+            with transaction(d.db,read=True) as conn:
+                binding=json.loads(conn.execute("SELECT binding FROM z_watch WHERE epoch=3").fetchone()[0])
+            self.assertEqual((binding["epoch"],binding["revision"],binding["parent"]),(3,2,"main"))
+            for name in fleet.HOOKS:
+                hooks=(d.root/name).read_text(encoding="utf-8")
+                for option in ("--epoch 3","--revision 2","--parent main"):
+                    self.assertIn(option,hooks)
+            watched=d.cli("watch",epoch=3,revision=2)
+            self.assertEqual(watched["status"],"ok")
+            self.assertFalse(watched.get("isolated"))
+            self.assertIn("hookSpecificOutput",d.hook(epoch=3,revision=2))
+            state=d.call("status")
+            self.assertEqual((state["epoch"],state["revision"],state["observation"]["bound_parent"]),
+                             (3,2,"main"))
+            now=int(time.time())
+            fleet.save(base/"health.json",dict(observer=watched["status"],channel="current",
+                      commit=receipt["commit"],tick=now,checked=now))
+            run=fleet.run
+
+            def run_checks(path,*args):
+                if path==observer:
+                    return run(path,*args)
+                self.assertEqual(path,fleet.ROOT/"examples/managed_update.py")
+                return dict(receipt,pending=0)
+
+            with patch.dict(os.environ,d.env), patch.object(release_channel,"_git",return_value="release"), \
+                    patch.object(fleet,"run",side_effect=run_checks):
+                status=fleet.status(d.root)
+            self.assertTrue(status["ok"])
+            self.assertEqual((status["bound_parent"],status["observation"]),("main","ok"))
 
     def test_signed_update_and_isolated_observer(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -8,7 +8,7 @@ from unittest.mock import patch
 import test_daily as daily
 import test_monitor as mon
 from zstack.context import _remember, classify
-from zstack.monitor import tick
+from zstack.monitor import _prepare, tick
 from zstack.storage import transaction
 from zstack.view import render
 
@@ -64,6 +64,88 @@ class Requests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 d.call("dispatch",task="baseline",worker="node-b")
         self.assertNotIn("同意优先级".encode(),d.db.read_bytes())
+
+    def test_implementation_survives_local_exclusions_and_reporting(self):
+        for prompt in ("不要停止，继续执行","别停下，接着执行","请修复，但不要部署",
+                       "请修复，别改其他目录","请修复后汇报进度","按这个假设先跑一次验证",
+                       "please fix, don't deploy"):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(classify(prompt),"execute")
+        self.assertEqual(classify("don't stop, continue"),"resume")
+        self.assertNotEqual(classify("do not pause"),"pause")
+        self.assertEqual(classify("不要停止。先暂停另一项"),"pause")
+        for prompt in ("请执行，但不要执行","我曾说过请执行","请执行，不能直接实施","请修复，可以吗？"):
+            with self.subTest(prompt=prompt):
+                self.assertNotEqual(classify(prompt),"execute")
+
+    def test_question_read_only_and_compound_imperative_boundaries(self):
+        for prompt,mode in (("部署进度如何","status"),
+                            ("修完了没有，只汇报进度","status"),
+                            ("执行前，先别动代码，只解释原因","investigate"),
+                            ("修完汇报进度","execute"),
+                            ("修复但别部署","execute")):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(classify(prompt),mode)
+                self.d.hook(prompt=prompt,turn_id=mode+prompt)
+                request=self.d.call("status")["request"]
+                self.assertEqual(request["mode"],mode)
+                self.assertEqual("ref" in request,mode=="execute")
+        self.d.hook(prompt="请执行第一步",turn_id="grant-before-status")
+        self.work(source="user:grant-before-status")
+        self.d.hook(prompt="修完了没有，只汇报进度",turn_id="ask-completion-status")
+        self.assertFalse(self.d.call("status")["available"])
+        self.d.hook(prompt="继续",turn_id="resume-after-completion-status")
+        self.assertEqual(self.d.call("status")["available"],["baseline"])
+
+    def test_plan_update_keeps_callback_work_gate_until_new_enrollment(self):
+        d=self.d
+        self.assertTrue(d.hook(prompt="先暂停",turn_id="paused"))
+        old=d.call("status")
+        self.assertEqual(old["request"]["mode"],"pause")
+        self.assertNotIn("work",old)
+        updated=d.update_plan()
+        self.assertEqual((updated["epoch"],updated["revision"]),(2,2))
+        d.actor["epoch"]=2
+        with self.assertRaisesRegex(ValueError,"work boundary"):
+            d.call("dispatch",task="baseline",worker="node-b")
+        request=d.call("status")["request"]
+        self.assertEqual((request["mode"],request["deliverable"]),("resume","unknown"))
+        self.assertNotIn("ref",request)
+        with self.assertRaisesRegex(ValueError,"no current implementation request"):
+            self.work()
+
+        binding=_prepare(d.db,d.actor,d.root,"main",d.t3,None)
+        tick(d.db,binding)
+        self.assertTrue(d.hook(prompt="请执行第一步",turn_id="new-work",epoch=2,revision=2))
+        self.assertIn("ref",d.call("status")["request"])
+        with self.assertRaisesRegex(ValueError,"work boundary"):
+            d.call("dispatch",task="baseline",worker="node-b")
+        self.work(source="user:new-work")
+        self.assertTrue(d.call("dispatch",task="baseline",worker="node-b")["created"])
+
+    def test_completed_automatic_wake_keeps_formal_next_and_closes_gate(self):
+        d=self.d
+        d.cli("watch",first=True)
+        d.hook(prompt="请执行第一项",turn_id="first")
+        self.work()
+        plan_next="核对正式决策的样本范围"
+        d.call("record",expected_version=d.call("status")["cursor"],entry=dict(
+            kind="decision",source="local",text="保留同批样例",impact="固定口径",next=plan_next))
+        live=self.invocation("请执行第一项","automatic")
+        self.assertIn("自动回传",live["next"])
+        self.assertFalse(live["available"])
+        with d.conn as conn:
+            conn.execute(f"UPDATE {daily.P}runs SET status='completed',completed_at=?",(daily.TURN,))
+        self.assertEqual(d.cli("watch")["status"],"ok")
+        cold=d.call("resume")
+        self.assertEqual(cold["observation"]["parent"]["status"],"completed")
+        self.assertEqual(cold["next"],plan_next)
+        self.assertFalse(cold["request"]["active"])
+        self.assertEqual(cold["request"]["stale_origin"],"automatic")
+        self.assertNotIn("ref",cold["request"])
+        self.assertFalse(cold["available"])
+        with self.assertRaises(ValueError):
+            d.call("dispatch",task="baseline",worker="node-b")
 
     def test_grants_are_task_scoped_not_minted_by_prompts(self):
         d=self.d
@@ -173,6 +255,52 @@ class Requests(unittest.TestCase):
             self.assertIn("只读审查",request["stop"])
             self.assertNotIn("ref",request)
         self.assertNotIn("命中即停止",self.invocation("请给新方案","user")["request"]["stop"])
+
+    def test_superseded_seed_shows_current_scope_in_non_resume_callback(self):
+        d=self.d
+        with transaction(d.db) as conn:
+            conn.execute("DELETE FROM events WHERE kind='baseline'")
+        note=dict(kind="decision",source="local",text="以新数据定义为准",impact="转向",next="核对新来源")
+        d.call("record",expected_version=d.call("status")["cursor"],entry=dict(note,task="baseline"))
+        d.hook(prompt="进度如何",turn_id="task-only")
+        self.assertFalse(d.call("resume")["working"]["plan_superseded"])
+        d.call("record",expected_version=d.call("status")["cursor"],entry=note)
+        self.assertFalse(d.call("resume")["working"]["plan_superseded"])
+        d.call("focus",topic="转向当前主要问题")
+        message=d.hook(prompt="进度如何",turn_id="whole-project")["hookSpecificOutput"]["additionalContext"]
+        view=d.call("resume",original_task="baseline")
+        for current in (message,render(view)):
+            self.assertIn("转向当前主要问题",current)
+            self.assertIn("以新数据定义为准",current)
+        self.assertNotIn(view["question"],message)
+        self.assertTrue(view["working"]["plan_superseded"])
+        self.assertFalse(view["working"]["branches"])
+        d.call("record",expected_version=view["cursor"],entry=dict(note,kind="question"))
+        state=d.call("status")
+        d.call("record",expected_version=state["cursor"],entry=dict(
+            note,kind="resolve",target=state["decisions_needed"][0]["seq"],text="单独问题已核实"))
+        self.assertEqual(d.call("resume")["working"]["latest_project_decision"]["text"],note["text"])
+
+    def test_resolving_project_question_keeps_original_plan_in_callback(self):
+        d=self.d
+        with transaction(d.db) as conn:
+            conn.execute("DELETE FROM events WHERE kind='baseline'")
+        d.call("focus",topic="核对原计划的输入")
+        note=dict(source="local",impact="原计划不变",next="沿原计划核对")
+        d.call("record",expected_version=d.call("status")["cursor"],entry=dict(
+            note,kind="question",text="输入是否已准备好？"))
+        state=d.call("status")
+        target=state["decisions_needed"][0]["seq"]
+        d.call("record",expected_version=state["cursor"],entry=dict(
+            note,kind="resolve",target=target,text="输入已经准备好"))
+        message=d.hook(prompt="进度如何",turn_id="resolved")["hookSpecificOutput"]["additionalContext"]
+        view=d.call("resume")
+        self.assertEqual(view["revision"],1)
+        self.assertIsNone(view["evidence_version"])
+        self.assertFalse(view["decisions_needed"])
+        self.assertFalse(view["working"]["plan_superseded"])
+        self.assertIn("问题　"+view["question"],message)
+        self.assertNotIn("全项目决策",message)
 
     def test_no_turn_id_never_reuses_authorization_from_cached_run(self):
         for origin,task in ((None,"baseline"),("user","latency")):

@@ -1,4 +1,5 @@
 """Preview, add or remove scoped feedback hooks. Never run commands or grant trust."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -54,7 +55,7 @@ def _conflicts(command, handler):
             or re.search(r"(?:^|/)examples/daily\.py\s+hook(?:\s|$)", normalized) is not None)
 
 
-def _codex(data, handler, remove):
+def _codex(data, handler, remove, prior):
     hooks = data.get("hooks", {})
     if not isinstance(hooks, dict):
         raise ValueError("unexpected Codex hooks format")
@@ -65,13 +66,16 @@ def _codex(data, handler, remove):
         if not isinstance(groups, list):
             raise ValueError("unexpected Codex hook event")
         found = False
-        for group in groups:
+        for index, group in enumerate(groups):
             if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
                 raise ValueError("unexpected Codex hook group")
-            if group == target:
+            if group == target or group in prior:
                 if found:
                     raise ValueError("duplicate Codex feedback hook")
                 found = True
+                if group in prior and group != target:
+                    groups[index] = target
+                    modified = True
                 continue
             for entry in group["hooks"]:
                 if not isinstance(entry, dict):
@@ -83,7 +87,7 @@ def _codex(data, handler, remove):
             groups.remove(target)
             if not groups:
                 del hooks[event]
-        elif not remove and not found:
+        elif not remove and not found and not prior:
             modified = True
             hooks[event] = [*groups, target]
     if not modified:
@@ -94,17 +98,18 @@ def _codex(data, handler, remove):
         data.pop("hooks", None)
 
 
-def _merge(provider, raw, command, remove):
+def _merge(provider, raw, command, remove, prior=()):
     handler = _command(command)
     data = json.loads(raw, object_pairs_hook=_unique) if raw is not None else {}
     if not isinstance(data, dict):
         raise ValueError("expected hook configuration object")
     before = json.dumps(data, allow_nan=False)
     if provider == "codex":
-        _codex(data, handler, remove)
+        _codex(data, handler, remove, [{"hooks":[_command(cmd)]} for cmd in prior])
     else:
         group = {"PreInvocation":[handler]}
-        if _GROUP in data and data[_GROUP] != group:
+        known = [{"PreInvocation":[_command(cmd)]} for cmd in prior]
+        if _GROUP in data and data[_GROUP] != group and data[_GROUP] not in known:
             raise ValueError("conflicting Antigravity feedback hook")
         for key, other in data.items():
             if key != _GROUP and isinstance(other, dict) and isinstance(other.get("PreInvocation"), list):
@@ -113,7 +118,7 @@ def _merge(provider, raw, command, remove):
                     raise ValueError("duplicate Antigravity feedback hook")
         if remove:
             data.pop(_GROUP, None)
-        else:
+        elif not prior or _GROUP in data:
             data[_GROUP] = group
     if before == json.dumps(data, allow_nan=False):
         return raw
@@ -134,6 +139,13 @@ def _read(path):
 
 def configure(directory: Path, commands: dict, *, apply=False, remove=False) -> dict:
     """Merge exact handlers, preserving other keys. Preview unless apply=True."""
+    with stage(directory,commands,apply=apply,remove=remove) as result:
+        return result
+
+
+@contextmanager
+def stage(directory, commands, *, apply=False, remove=False, previous=None):
+    """Keep the exact original bytes available until the enclosing operation commits."""
     root = Path(directory).resolve(strict=True)
     codex_home = os.environ.get("CODEX_HOME")
     if (not root.is_dir() or is_link(Path(directory)) or root == root.parent or root == Path.home().resolve()
@@ -148,14 +160,18 @@ def configure(directory: Path, commands: dict, *, apply=False, remove=False) -> 
             continue
         path = root/name
         raw = _read(path)
-        new = _merge(provider, raw, commands[provider], remove)
-        if not remove or raw != new:
+        prior = previous(provider) if previous and raw is not None else ()
+        if previous and raw is None:
+            continue
+        new = _merge(provider, raw, commands[provider], remove, prior)
+        if raw != new or not (remove or previous):
             _git_guard(root, name, remove)
         if raw != new:
             changes[name] = raw, new
     result = dict(action="remove" if remove else "install", applied=False, changed=list(changes))
     if not apply or not changes:
-        return result
+        yield result
+        return
     done, created = [], []
     try:
         for name, (old, new) in changes.items():
@@ -171,6 +187,7 @@ def configure(directory: Path, commands: dict, *, apply=False, remove=False) -> 
         for name, (_, new) in changes.items():
             if _read(root/name) != new:
                 raise ValueError("hook configuration changed during installation")
+        yield dict(result, applied=True)
     except BaseException:
         for name in reversed(done):
             old, new = changes[name]
@@ -180,4 +197,3 @@ def configure(directory: Path, commands: dict, *, apply=False, remove=False) -> 
             if not is_link(parent) and not any(parent.iterdir()):
                 parent.rmdir()
         raise
-    return dict(result, applied=True)

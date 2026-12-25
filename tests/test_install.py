@@ -260,7 +260,9 @@ class InstallTests(unittest.TestCase):
             overlay = (folder / "overlay.md").read_text(encoding="utf-8")
             for token in ("zstack_status", "zstack_brief", "zstack_dispatch", "zstack_propose",
                           "brief.instruction", "ZSTACK/1", "created=true", "仅已接入的受控操作走 MCP",
-                          "拒绝/失联只停该项，禁降级绕行", "实跑相关 `.agents/skills/verify-*/SKILL.md`"):
+                          "拒绝/失联只停该项，禁降级绕行", "实跑相关 `.agents/skills/verify-*/SKILL.md`",
+                          "agent-transcripts/", "recall", "session-pickup", "show-me-your-work",
+                          "t3_thread_read", "禁扫无关会话"):
                 self.assertIn(token, host)
             for doc in (host, overlay):
                 self.assertNotRegex(doc, r"<[A-Z][A-Z_]*_DIR>")

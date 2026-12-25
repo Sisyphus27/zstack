@@ -1,6 +1,6 @@
 # 项目接续
 
-项目包在首次激活时把初始计划和证据写入项目的 `.zstack/decision.sqlite`。请让[受信宿主](runtime.md)与项目入口使用同一份账本。接续不依赖常驻服务，也不自动启用工单或执行器。ZIP 仍含初始快照，不用作后续版本的证据。
+当前版本 `10.4.0`。项目包在首次激活时把初始计划和证据写入项目的 `.zstack/decision.sqlite`。请让[受信宿主](runtime.md)与项目入口使用同一份账本。接续不依赖常驻服务，也不自动启用工单或执行器。ZIP 仍含初始快照，不用作后续版本的证据。
 
 ## 准备项目包
 
@@ -40,10 +40,10 @@
 以下命令从源码根目录执行，假设仓库的上级目录已有 `private/project.json` 和待绑定的 `private/catalog/`。Python 3.9 及以上可用，Windows 可把 `python` 换成 `py -3`，macOS 可换成 `python3`。输出文件名须未被占用。
 
 ```sh
-python -B -m examples.bundle ../private/project.json ../private/catalog.zip
-cd ../private/catalog
-python -I -S -B ../catalog.zip activate .
+python -B -m examples.bundle ../private/project.json --activate ../private/catalog
 ```
+
+如只需构建包，将 `--activate ../private/catalog` 换成未占用的输出路径，例如 `../private/catalog.zip`。
 
 包内的 `project.json` 为明文，包本身可执行。只分发给获准访问该项目的人，并在执行前核对来源。激活时创建 `.zstack/`、忽略规则、`v10.pyz`、状态库和项目设置。激活程序在 `AGENTS.md` 和 `GEMINI.md` 末尾追加有边界标记的指引，保留现有内容。发现其他版本的状态目录时拒绝覆盖。独立运行时安装不会升级已经嵌入的项目包。
 
@@ -60,7 +60,7 @@ python -B .zstack/v10.pyz check keyword
 python -B .zstack/v10.pyz check review
 ```
 
-- `doctor` 显示版本、入口标记、方法资格和讨论记录的读取状态。能读取讨论库不代表已经存在有效交接。
+- `doctor` 显示版本、入口标记、已绑定的 T3 主线程、方法资格和讨论记录的读取状态。能读取讨论库不代表已经存在有效交接。
 - `resume` 返回项目重点、当前任务、证据和讨论记录。有观测时默认精简委派明细。`resume --full` 补列待核事件、来源、已退役的尝试及当前子代理窗口，方便追溯。`brief` 可选择另一核验任务。
 - `check keyword` 应返回 0，`check review` 应返回 2。检查仅判断方法能否作为在线对照，不授予执行权限。
 - 方法的 `availability` 可取 `online`、`offline`、`unknown`。只有候选集合中标为 `online` 的方法合格。报告与独立核验中的对照字段必须一致，其他判据仍需满足。来源和分类的真实性由项目负责人核对。
@@ -69,7 +69,7 @@ python -B .zstack/v10.pyz check review
 
 主控换人或会话重启后，先读一次 `resume`。给用户的答复直接回答当前问题，省略所有交接协议。单项询问无需逐项复述账本。
 
-有[观测绑定](feedback.md)时先看 `working`。核对 `question` 和本轮边界 `boundary`，再看最多四个分支的 `impact`（关联假设）和 `return_when`（应带回的证据）。老项目尚无证据快照且没有在途分支时，首版计划中的原选任务可标为 `historical`，仅供追溯。`delegates` 最多列出三项相关委派，`unresolved` 统计全部未处置完的历史记录。以 `risk_refs`、`decisions` 指向的反证和决策核对原件。
+有[观测绑定](feedback.md)时先看 `working`。核对 `question` 和本轮边界 `boundary`，再看最多四个分支的 `impact`（关联假设）和 `return_when`（应带回的证据）。老项目尚无证据快照且没有在途分支时，首版计划中的原选任务可标为 `historical`，仅供追溯。`plan_superseded=true` 提示初版静态计划待刷新，此时先读 `prior_focus` 与 `latest_project_decision`。`delegates` 最多列出三项相关委派。`managed_unresolved` 统计有工单绑定的待核项，`unmanaged_observed` 按活跃、失败或未明、结束统计普通子代理观测。`unresolved` 保留历史总数。以 `risk_refs`、`decisions` 指向的反证和决策核对原件。
 
 仅在本机项目根目录运行当前 `.zstack/v10.pyz resume`（含 `--full`）时，项目包才按绑定回查 T3 主线程。它从成功轮次提取最多四条用户引述，跳过自动唤醒和常见的简短接续请求。超过 480 字符的引述保留首尾并标明省略。`working.inputs` 标记 `verified=false`，可用于找回用户修正，不能作为新授权。用户引述不写入项目账本，也不经 `brief`、`--archive` 或提供方回调返回。输出可能含私有内容，请勿公开。
 
@@ -121,6 +121,8 @@ request = dict(controller=current["controller"], epoch=current["epoch"],
 - counter 必填 premise。反证沿任务依赖阻止新派单、放行和启动，保留独立分支。resolve 须给出 target 序号与依据，解除反证须提供新来源。它不会把任务变为已核验。未决项不会被最近几条讨论挤出。换版后找不到原任务时，先核对其影响范围再继续放行。
 - `update` 使用 task、source、evidence 替换快照，可传 focus。更换计划时一起提交 plan 和 reason。需先取得相应授权。受影响的在途、待核或已签发未完成工作存在时拒绝刷新。存在已核验依赖时须明确换版重新取证。失败会回滚，旧记录仍可通过 history 分页读取。独立 revise 未附快照时不再引用初始 ZIP 里的证据。
 - 以上接口依赖宿主信任边界，controller 和 cursor 防止陈旧写入，不能替代系统权限。拥有文件系统完全访问权限的进程仍可绕开该接口。不能将项目账本同步机制理解为跨主机锁。
+
+在项目根可直接运行 `python -B .zstack/v10.pyz update refresh.json`。JSON 提供 `expected_version`（从 `resume` 复制完整游标）、`task`、`source` 与 `evidence`。研究转向时一起提供 `plan`、`reason` 和新的 `focus`。更新计划会进入新任期，观察器需显式更新绑定。
 
 ### 旧版兼容
 
