@@ -1,12 +1,13 @@
 """Read local T3 v2 public output or find a directly delegated work order."""
 from contextlib import closing, contextmanager
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
 
 from .intake import _ACTIVE, _PREFIX, _TERMINAL, _identifier, _unique, _truncated
 
-__all__ = ["snapshot", "discover"]
+__all__ = ["snapshot", "discover", "phase_answer"]
 
 # The turn ordinal survives a second poll. Never renumber a filtered message
 # list, reuse a pagination cursor, or turn a message UUID into a position.
@@ -288,7 +289,7 @@ def _turn_inputs(db, parent, run, raw, item_columns):
     return inputs
 
 
-def _current_input(db, parent, provider):
+def _current_input(db, parent, provider, *, completed=False):
     """Latest input of the current native run. Text never leaves the adapter."""
     from .observe import _columns
     if (not {"thread_id","run_id","ordinal","status","provider","provider_thread_id","payload_json"}
@@ -306,7 +307,7 @@ def _current_input(db, parent, provider):
             or len(rows) > 1 and (rows[0][5] == rows[1][5] or rows[0][0] == rows[1][0])):
         return None
     run, phase, driver, active, payload, _ = rows[0]
-    if driver != provider or not active or phase not in _ACTIVE:
+    if driver != provider or not active or phase not in (("completed",) if completed else _ACTIVE):
         return None
     inputs = _turn_inputs(db, parent, run, payload, _columns(db, "turn_items"))
     ordinal, origin, text = inputs[-1]
@@ -374,6 +375,187 @@ def active_user_input(db, parent, *, ending):
                      LIMIT 1""",(parent,run)).fetchone():
         return None
     return run, ordinal, text.strip()
+
+
+def _phase_selection(request, question, options):
+    """Use the question's own key. T3 encodes live replies and messages differently."""
+    questions = request.get("questions")
+    if not isinstance(questions,list) or len(questions)!=1 or not isinstance(questions[0],dict):
+        raise ValueError("expected a single question")
+    offered = questions[0]
+    field = _identifier(offered.get("id"))
+    choices = offered.get("options")
+    if (offered.get("question") != question or not isinstance(choices,list)
+            or not all(isinstance(c,dict) for c in choices)
+            or [c.get("label") for c in choices] != list(options)):
+        raise ValueError("different stage or options")
+    mode = request.get("responseMode")
+    if mode == "message":
+        if any(c.get("description")!=c["label"] for c in choices):
+            raise ValueError("inconsistent message options")
+    elif mode is None:
+        # Native live prompts have explanatory captions. Only the exact
+        # question and chosen label appear in the independently linked user input.
+        mode = "live"
+    else:
+        raise ValueError("unsupported response")
+    answer = request.get("questionAnswer")
+    if not isinstance(answer,dict) or not isinstance(answer.get("answers"),dict):
+        raise ValueError("missing native choice")
+    selected = answer["answers"].get(field)
+    if selected not in options or answer != dict(requestId=request["requestId"],
+            questionTextById={field:question},answers={field:selected},attachmentsByQuestionId={}):
+        raise ValueError("answer differs from original question")
+    return mode,field,selected
+
+
+def phase_answer(db, parent, *, run, steer, question, options, since, origin_digest, completed=False):
+    """Verify a choice on the latest native turn. Recovery cannot authorize new work."""
+    from .observe import _columns, _time
+
+    if (not isinstance(question, str) or not question.strip()
+            or not isinstance(options, (list, tuple)) or not options
+            or any(not isinstance(option, str) or not option.strip() for option in options)
+            or len(set(options)) != len(options)
+            or steer is not None and (type(steer) is not int or steer <= 0)):
+        return None
+    try:
+        _identifier(parent)
+        _identifier(run)
+        current = _current_input(db,parent,"codex",completed=completed)
+        if not current or current[3]!="user" or current[1]!=("completed" if completed else "running"):
+            return None
+        answer_run, _, answer_ordinal, _, _ = current
+        same_run = run == answer_run
+        if same_run != (answer_ordinal is not None):
+            return None
+
+        runs = db.execute("""
+            SELECT run_id, ordinal, status, provider, provider_thread_id,
+                   requested_at, completed_at,
+                   CASE WHEN length(CAST(payload_json AS BLOB))<=131072 THEN payload_json END
+            FROM orchestration_v2_projection_runs WHERE thread_id=? ORDER BY ordinal DESC LIMIT 3
+        """, (parent,)).fetchall()
+        if not runs or runs[0][0] != answer_run or len(runs) < (1 if same_run else 2):
+            return None
+        owner, position, status, driver, provider_thread, opened_at, closed_at, raw = runs[0 if same_run else 1]
+        if (owner != run or driver != "codex" or provider_thread != runs[0][4]
+                or type(position) is not int or position < 0):
+            return None
+        _identifier(provider_thread)
+        if not same_run and (status != "completed" or position + 1 != runs[0][1]
+                or len(runs) > 2 and (runs[2][1] == position or runs[2][0] == run)):
+            return None
+
+        item_columns = _columns(db, "turn_items")
+        inputs = _turn_inputs(db, parent, run, raw, item_columns)
+        # A message can be projected before its turn item. Until both are
+        # visible, an apparent latest input may already be superseded.
+        counts = dict(db.execute("""
+            SELECT run_id,count(*) FROM orchestration_v2_projection_messages
+            WHERE thread_id=? AND run_id IN (?,?) AND role='user' GROUP BY run_id
+        """, (parent, run, answer_run)))
+        if counts.get(run) != len(inputs) or not same_run and counts.get(answer_run) != 1:
+            return None
+        if same_run:
+            if len(inputs) < 2 or inputs[-1][:2] != (answer_ordinal, "user"):
+                return None
+            inputs = inputs[:-1]
+        if inputs[-1][:2] != (steer, "user") or any(row[1] == "unknown" for row in inputs):
+            return None
+        if hashlib.sha256(inputs[-1][2].strip().encode("utf-8")).hexdigest() != origin_digest:
+            return None
+        # The start input is represented by None in _turn_inputs even when
+        # its turn item has an ordinal. Keep that item before the question.
+        lower = db.execute("""
+            SELECT max(ordinal) FROM orchestration_v2_projection_turn_items
+            WHERE thread_id=? AND run_id=? AND type='user_message' AND (? IS NULL OR ordinal<?)
+        """, (parent, run, answer_ordinal, answer_ordinal)).fetchone()[0]
+        requests = db.execute("""
+            SELECT turn_item_id, node_id, provider_thread_id, provider_turn_id, ordinal, status,
+                   CASE WHEN length(CAST(payload_json AS BLOB))<=131072 THEN payload_json END
+            FROM orchestration_v2_projection_turn_items
+            WHERE thread_id=? AND run_id=? AND type='user_input_request'
+              AND ordinal>? AND (? IS NULL OR ordinal<?) LIMIT 2
+        """, (parent, run, lower or 0, answer_ordinal, answer_ordinal)).fetchall()
+        if len(requests) != 1:
+            return None
+        item_id, node, request_thread, provider_turn, ordinal, item_status, raw_item = requests[0]
+        request = _input_payload(raw_item)
+        native = request.get("nativeItemRef")
+        request_id = _identifier(request.get("requestId"))
+        for value in (item_id, node, provider_turn):
+            _identifier(value)
+        if (request_thread != provider_thread or item_status != "completed"
+                or type(ordinal) is not int or type(request.get("ordinal")) is not int
+                or (request.get("id"), request.get("threadId"), request.get("runId"),
+                    request.get("nodeId"), request.get("providerThreadId"), request.get("providerTurnId"),
+                    request["ordinal"], request.get("type"), request.get("status"))
+                != (item_id, parent, run, node, provider_thread, provider_turn, ordinal,
+                    "user_input_request", "completed")
+                or not isinstance(native, dict) or native.get("driver") != "codex"
+                or native.get("strength") != "strong"):
+            return None
+        _identifier(native.get("nativeId"))
+        request_items = db.execute("""
+            SELECT 1 FROM orchestration_v2_projection_turn_items
+            WHERE thread_id=? AND node_id=? AND provider_turn_id=? AND type='user_input_request' LIMIT 2
+        """, (parent, node, provider_turn)).fetchall()
+        if len(request_items) != 1:
+            return None
+        mode,field,selected = _phase_selection(request,question,options)
+
+        runtime = db.execute("""
+            SELECT node_id, provider_turn_id, kind, status, created_at, resolved_at,
+                   CASE WHEN length(CAST(payload_json AS BLOB))<=131072 THEN payload_json END
+            FROM orchestration_v2_projection_runtime_requests
+            WHERE thread_id=? AND runtime_request_id=? LIMIT 2
+        """, (parent, request_id)).fetchall()
+        if len(runtime) != 1:
+            return None
+        runtime_node, runtime_turn, kind, state, created, resolved, raw_runtime = runtime[0]
+        record = _input_payload(raw_runtime)
+        capability = record.get("responseCapability")
+        if ((runtime_node, runtime_turn, kind, state) != (node, provider_turn, "user_input", "resolved")
+                or (record.get("id"), record.get("nodeId"), record.get("providerTurnId"),
+                    record.get("kind"), record.get("status"), record.get("createdAt"),
+                    record.get("resolvedAt"), record.get("answers"))
+                != (request_id, node, provider_turn, kind, state, created, resolved, {field: selected})
+                or not isinstance(capability, dict) or capability.get("type") != mode
+                or not (_time(since) <= _time(created) <= _time(resolved))
+                or completed and _time(resolved)>_time(runs[0][6])):
+            return None
+
+        message_id = _identifier("async-answer:" + request_id)
+        if same_run:
+            answers = db.execute("""
+                SELECT provider_thread_id, provider_turn_id,
+                       CASE WHEN length(CAST(payload_json AS BLOB))<=65536 THEN payload_json END
+                FROM orchestration_v2_projection_turn_items
+                WHERE thread_id=? AND run_id=? AND type='user_message' AND ordinal=? LIMIT 2
+            """, (parent, run, answer_ordinal)).fetchall()
+            if len(answers) != 1 or answers[0][:2] != (provider_thread, provider_turn):
+                return None
+            item = _input_payload(answers[0][2])
+            if (item.get("messageId"), item.get("providerTurnId")) != (message_id, provider_turn):
+                return None
+        elif (not (_time(opened_at) <= _time(created) <= _time(closed_at) <= _time(resolved))
+                or _time(closed_at) > _time(runs[0][5])
+                or _input_payload(runs[0][7]).get("userMessageId") != message_id):
+            return None
+
+        # A second copy under another run is a replay, even if the active
+        # run otherwise carries a valid reference and matching text.
+        copies = db.execute("""
+            SELECT 1 FROM orchestration_v2_projection_messages
+            WHERE thread_id=? AND message_id=? LIMIT 2
+        """, (parent, message_id)).fetchall()
+        if len(copies) == 1 and _input_record(db, parent, answer_run, message_id) == (
+                "user", question + "\n" + selected):
+            return options.index(selected), message_id
+    except (ValueError, sqlite3.Error):
+        return None
+    return None
 
 
 def callback_origin(db, parent, provider, raw):

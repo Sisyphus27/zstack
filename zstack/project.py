@@ -269,7 +269,7 @@ def _inquiry_list(ticket, labels):
 def inquiry(package, ticket, payload):
     """Update a live turn's self-assessment without recording a decision."""
     from .auto import _local, _read
-    from .context import _inquiry_request, inquiry_status, literal_fingerprint
+    from .context import _inquiry_request, _save_request, inquiry_status, literal_fingerprint
     from .storage import transaction
 
     if not isinstance(payload,dict):
@@ -289,7 +289,7 @@ def inquiry(package, ticket, payload):
         state,binding=_read(conn,project)
         if not binding or Path(binding["directory"])!=root:
             raise ValueError("expected a live project binding")
-        request=_inquiry_request(conn,state,binding,ticket)
+        request,_=_inquiry_request(conn,state,binding,ticket)
         assessment=request["inquiry"]
         prior=assessment.copy()
         items=assessment.get("items",[])
@@ -352,15 +352,72 @@ def inquiry(package, ticket, payload):
             assessment["reviewed"]={**reviewed,**updates}
 
         if assessment!=prior:
-            update=conn.execute("""UPDATE z_requests SET body=?
-                                   WHERE project=? AND epoch=? AND revision=?""",
-                                (encode(request),project,state["epoch"],state["revision"]))
-            if update.rowcount!=1:
-                raise ValueError("inquiry request changed")
+            _save_request(conn,state,request)
         return inquiry_status(assessment)
 
 
-def _run_inquiry(args):
+def _clause(value):
+    """A short plain-data field, safe to display in a single confirmation."""
+    value = text(value, "phase field", 120)
+    if (not value.isprintable() or value != value.strip() or not any(c.isalnum() for c in value)
+            or any(c in value for c in "<>[]\x60*\\|")):
+        raise ValueError("expected a single plain clause")
+    return value
+
+
+def phase(package, ticket, payload):
+    """Annotate a live request. Only the trusted host may turn a reply into a decision."""
+    from .auto import _local, _read
+    from .context import _inquiry_request, _save_request, phase_question
+    from .monitor import _now, _stamp
+    from .record import _cursor, explore, overview
+    from .storage import transaction
+
+    if not isinstance(payload,dict) or len(payload)!=1:
+        raise ValueError("expected one phase action")
+    action,value = next(iter(payload.items()))
+    root,db,project = _local(Path.cwd())
+    if package != root/".zstack"/"v10.pyz":
+        raise ValueError("use the installed bundle")
+    with transaction(db) as conn:
+        state,binding = _read(conn,project)
+        if not binding or Path(binding["directory"]) != root:
+            raise ValueError("inactive binding")
+        request,(run,steer,raw) = _inquiry_request(conn,state,binding,ticket)
+        turn = request["inquiry"]
+        if turn.get("version") != _cursor(conn,state) or turn.get("held"):
+            raise ValueError("stale phase input")
+        if action in ("explore","clear"):
+            if "proposal" in turn or action=="clear" and value is not True:
+                raise ValueError("invalid exploration")
+            topic = _clause(value) if action=="explore" else None
+            source = dict(thread=binding["parent"],run=run,steer=steer)
+            explore(conn,state,topic,source)
+            return dict(status="provisional" if topic else "cleared",verified=False)
+        if action=="propose":
+            fields(value, ("text","question","tension"))
+            content = {k:_clause(v) for k,v in value.items()}
+        elif action=="retire" and value is True:
+            current = overview(conn,state).get("working",{}).get("phase")
+            if not current:
+                raise ValueError("no active phase")
+            content = dict(text=_clause(current["text"]))
+        else:
+            raise ValueError("invalid phase action")
+        draft = turn.get("proposal")
+        if draft:
+            if draft["action"]!=action or draft["content"]!=content:
+                raise ValueError("proposal already pending")
+        else:
+            draft = dict(action=action,content=content,run=run,steer=steer,since=_stamp(_now()),
+                         origin_digest=hashlib.sha256(raw.encode()).hexdigest())
+            turn["proposal"] = draft
+            request.pop("unsettled", None)
+            _save_request(conn,state,request)
+        return dict(status="pending", **phase_question(project,draft))
+
+
+def _run_feedback(command, args):
     from .intake import _unique
 
     try:
@@ -370,10 +427,10 @@ def _run_inquiry(args):
         if len(raw)>_INQUIRY_BYTES:
             raise ValueError("inquiry input too large")
         payload=json.loads(raw.decode("utf-8-sig"),object_pairs_hook=_unique)
-        result=inquiry(Path(sys.argv[0]).resolve(),args[0],payload)
+        result=command(Path(sys.argv[0]).resolve(),args[0],payload)
     except (ValueError,OSError,sqlite3.Error,TypeError,KeyError,RuntimeError,zipfile.BadZipFile):
         # Ticket, supplied text and any local source details are private.
-        print("inquiry rejected",file=sys.stderr)
+        print(command.__name__+" rejected",file=sys.stderr)
         return 2
     print(encode(result))
     return 0
@@ -381,16 +438,16 @@ def _run_inquiry(args):
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
-    if sys.argv[1:2]==["inquiry"]:
-        return _run_inquiry(sys.argv[2:])
+    if sys.argv[1:2] in (["inquiry"],["phase"]):
+        return _run_feedback(inquiry if sys.argv[1]=="inquiry" else phase,sys.argv[2:])
     cli=argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("action",choices=["activate","resume","brief","check","doctor","note","update","inquiry"])
+    cli.add_argument("action",choices=["activate","resume","brief","check","doctor","note","update","inquiry","phase"])
     cli.add_argument("value",nargs="?")
     cli.add_argument("--full",action="store_true",help="include detailed delegation history in resume")
     cli.add_argument("--archive",type=Path,help="inspect an existing trusted project bundle read-only")
     opt=cli.parse_args()
-    if opt.action=="inquiry":
-        cli.error("use inquiry TICKET without options")
+    if opt.action in ("inquiry","phase"):
+        cli.error("use a turn ticket without options")
     if opt.archive and opt.action in ("activate","note","update"):
         cli.error("--archive is for read-only inspection")
     package=(opt.archive or Path(sys.argv[0])).resolve()

@@ -408,6 +408,10 @@ def command(args):
                 obs=_probe(*result) if isolated else monitor.tick(*result,interval=15)
                 summary=dict(status=obs["status"],children=len(obs["children"]))
                 summary["would_capture" if isolated else "captured"]=obs["captured"]
+                if not isolated and obs["status"]=="ok" and obs.get("parent")=="completed":
+                    settled = context.recover_phase(*result)
+                    if settled:
+                        summary["phase"] = settled
             else:
                 summary=dict(status="waiting_for_first_parent")
         except auto._ERRORS:

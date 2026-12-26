@@ -387,6 +387,11 @@ def _change(conn, state, action, d, note):
     raise ValueError("unknown operation")
 
 
+def _append_event(conn, state, kind, name, detail):
+    conn.execute("INSERT INTO events(project,revision,epoch,kind,task,detail) VALUES(?,?,?,?,?,?)",
+                 (state["project"],state["revision"],state["epoch"],kind,name,encode(detail)))
+
+
 def apply(db, action, data, *, rebind=None):
     """Apply one request atomically. The DB and administrative CLI are trusted."""
     if not isinstance(data,dict):
@@ -394,8 +399,7 @@ def apply(db, action, data, *, rebind=None):
     project = key(data.get("project"))
     with transaction(db,create=action=="init",read=action in ("status","brief","history","resume")) as conn:
         def note(kind, name, detail):
-            conn.execute("INSERT INTO events(project,revision,epoch,kind,task,detail) VALUES(?,?,?,?,?,?)",
-                         (project,state["revision"],state["epoch"],kind,name,encode(detail)))
+            _append_event(conn, state, kind, name, detail)
         row = conn.execute("SELECT body FROM projects WHERE id=?",(project,)).fetchone()
         if action=="init":
             if row:

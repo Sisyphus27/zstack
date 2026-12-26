@@ -146,8 +146,9 @@ def classify(raw):
         return "review" if re.search(r"审|检验|核查|review",s) else "investigate"
     if re.search(r"先.{0,5}(?:讲清|解释|分析|判断|评估|说明)|要不要|是否应该|之后再说",s):
         return "investigate"
-    if re.search(r"什么情况|汇报|进度|进展|到哪|多久|有没有|了没有|了没|(?:完|好)没(?:有)?|(?:还没|已经|是否|到底).{0,10}"
-                 r"(?:推送|同步|完成|部署|更新|解决)|status\b|progress\b",s):
+    # Only a compact display hint. General question particles, duration and
+    # tense cannot distinguish an investigation from a progress request.
+    if re.search(r"汇报|进度|进展|到哪|status\b|progress\b",s):
         return "status"
     if re.search(reported + r"|假设",s):
         return "discuss"
@@ -182,6 +183,7 @@ def _request(conn,state):
         data.pop("ref",None)
         data.pop("anchor",None)
         data.pop("inquiry",None)
+        data.pop("unsettled",None)
     return data
 
 
@@ -196,6 +198,13 @@ def _anchor(ref,run,steer,raw):
     return hashlib.sha256(encode([ref,run,steer,raw.strip()]).encode()).hexdigest()
 
 
+def _session_for(conn,state,owner):
+    sessions = conn.execute("""SELECT session FROM z_context WHERE project=? AND epoch=?
+                               AND provider='codex'""", (state["project"],state["epoch"]))
+    return next((s for (s,) in sessions if _tokens(
+        (state["project"],state["epoch"],"codex",s), None)[1] == owner), None)
+
+
 def _inquiry_request(conn, state, binding, ticket):
     """Only the current parent may annotate its own reply. This is not a work ref."""
     from .local_t3 import _open, active_user_input, matches_session
@@ -204,10 +213,7 @@ def _inquiry_request(conn, state, binding, ticket):
     if (not inquiry or not ticket or ticket != inquiry["ticket"] or not request.get("turn")
             or any(binding.get(k) != state[k] for k in ("project", "controller", "epoch", "revision"))):
         raise ValueError("inactive inquiry")
-    sessions = conn.execute("""SELECT session FROM z_context WHERE project=? AND epoch=?
-                               AND provider='codex'""", (state["project"],state["epoch"]))
-    sid = next((s for (s,) in sessions if _tokens(
-        (state["project"],state["epoch"],"codex",s), None)[1] == request["owner"]), None)
+    sid = _session_for(conn,state,request["owner"])
     with _open(binding["t3"]) as db:
         if not sid or not matches_session(db, binding["directory"], binding["parent"],
                                           provider="codex", session=sid):
@@ -215,7 +221,15 @@ def _inquiry_request(conn, state, binding, ticket):
         current = active_user_input(db, binding["parent"], ending=False)
         if not current or inquiry["anchor"] != _anchor(ticket, *current):
             raise ValueError("superseded inquiry")
-    return request
+    return request, current
+
+
+def _save_request(conn, state, request):
+    update = conn.execute("""UPDATE z_requests SET body=?
+                             WHERE project=? AND epoch=? AND revision=?""",
+                          (encode(request),state["project"],state["epoch"],state["revision"]))
+    if update.rowcount != 1:
+        raise ValueError("request changed")
 
 
 def inquiry_status(inquiry):
@@ -292,9 +306,9 @@ def _inquiry_hint(inquiry):
     py = "py -3" if os.name=="nt" else "python3"
     command = f"{py} -B .zstack/v10.pyz inquiry {inquiry['ticket']}"
     if not check["count"]:
-        return ("仅多项科研分析或推导且允许本地自检时，结合用户原话和所指前文拆分本轮交付，先在项目根运行 " + command +
-                '，标准输入 JSON {"items":["要点一","要点二"]}。重要分歧先告诉用户什么观察会改变下一步。'
-                "改目标只列新范围，单问、进度、暂停不登记。自检不授权操作，不在公开答复附核对码。")
+        return ("仅多项科研且获准自检时，在项目根运行 " + command +
+                '，标准输入 {"items":["要点一","要点二"]}。按原话和所指前文列交付，改题只列新范围。'
+                "单问、进度、暂停不登记。核对码不公开，不授权操作。")
     if check.get("unlisted"):
         return ("按原话复核时比已登记多 "+str(check["unlisted"])+" 项，可能漏列。核对拆分粒度。用 "+
                 command+' 和 {"add":["漏项"]} 补登，或更正 scope。只核原授权。')
@@ -350,6 +364,16 @@ def _remember(conn,state,identity,event,name,parent_run,*,origin=None,steer=None
     if mode in ("pause","execute","unknown"):
         after=conn.execute("SELECT max(seq) FROM events WHERE project=?",(state["project"],)).fetchone()[0]
     body=dict(mode=mode,deliverable=previous,owner=owner,turn=token,after=after,conditional=conditional)
+    # A native answer can trigger Submit before T3 has projected the answer
+    # and its resolved request together. Retire the old ticket and grants now.
+    # Carry only the inert proposal for the adjacent input, never its authority.
+    if (prior and prior["owner"]==owner and origin in ("unknown","user")
+            and mode!="pause" and identity[2]=="codex"):
+        inquiry=prior.get("inquiry",{})
+        if inquiry.get("proposal") and not inquiry.get("held"):
+            body["unsettled"]={k:inquiry[k] for k in ("proposal","version")}
+        elif prior.get("unsettled") and (origin=="unknown" or not inquiry):
+            body["unsettled"]=prior["unsettled"]
     if token and steer is not None:
         body["steer"]=steer
     if origin=="automatic":
@@ -358,9 +382,11 @@ def _remember(conn,state,identity,event,name,parent_run,*,origin=None,steer=None
     # A distinct nonce for feedback, even when no work grant can exist. The
     # controller resolves references to previous answers and chooses the items.
     # Existing restrictive hints only veto; no prompt pattern starts research.
-    if human and mode not in ("pause","status") and not conditional:
+    if human and mode != "pause":
         ticket = os.urandom(12).hex()
-        body["inquiry"] = dict(ticket=ticket, anchor=_anchor(ticket,parent_run,steer,raw))
+        from .record import _cursor
+        body["inquiry"] = dict(ticket=ticket, anchor=_anchor(ticket,parent_run,steer,raw),
+                               version=_cursor(conn,state))
     if mode=="execute":
         body["ref"]=os.urandom(16).hex()
         if human:
@@ -387,15 +413,19 @@ def apply_request(conn,state,result,*,live_callback=False):
     if mode=="unknown" and request.get("origin")=="automatic":
         mode="automatic"
         stop="自动回传，仅核对已有任务及其影响，不据此启动新动作。"
-    elif mode=="unknown" and request.get("inquiry"):
-        stop="结合最新原话和所指前文确认交付，旧计划不构成授权。"
+    elif request and request.get("inquiry") and mode not in ("resume","execute"):
+        # A legacy mode can restrict work. It cannot settle a research question.
+        stop="按原话和所指前文确认交付。只问进度就汇报，讨论、方案、只读审查不实施。旧计划不授权。"
     else:
         stop=_STOPS[mode]
     if (mode!=previous and mode in ("resume","unknown","automatic") and
             previous in ("plan","discuss","investigate","review","pause","unknown")):
-        stop+=" 上次边界仍须核对。"+_STOPS[previous]
+        if previous=="pause" or not request.get("inquiry"):
+            stop+=" 上次边界仍须核对。"+_STOPS[previous]
+        else:
+            stop+=" 若在接续，核对上轮方案或只读审查的适用范围，不扩大授权。"
     if (request or {}).get("conditional"):
-        stop+=" 先核版本或排除条件，命中即停止该分支。"
+        stop+=" 若原话确有排除条件，核对后命中即停止该分支。"
     if work:
         active=[t for t,v in work.items() if v["status"]=="active" and permitted(work,request,t)]
         stop+=(" 获准未完 "+ "、".join(active[:4])+"。" if active else " 本轮无可启动的新动作。")
@@ -540,6 +570,96 @@ def _finish(conn,state,identity,event,live):
                 "暂停、改目标、在途、受阻或需新授权就停。此提醒不授权任何操作。")
 
 
+def phase_question(project, draft):
+    """Exactly the fields that can become durable, with no hidden model instructions."""
+    payload = draft["content"]
+    if draft["action"] == "retire":
+        question = f"结束「{project}」的当前阶段「{payload['text']}」并保留历史吗？"
+        options = ["结束并记入本地项目", "保留原阶段"]
+    else:
+        question = (f"把以下内容记为「{project}」的当前阶段，供下次接续吗？"
+                    f"\n阶段目标　{payload['text']}\n研究问题　{payload['question']}\n未决分歧　{payload['tension']}")
+        options = ["确认并记入本地项目", "不记入，保留原状"]
+    return dict(question=question,options=options)
+
+
+def recover_phase(db,binding):
+    """A trusted daily watch can reconcile an answer projected after the last hook."""
+    with transaction(db,timeout=0.3) as conn:
+        state = _state(conn,binding)
+        row = _row(conn,state["project"],state["epoch"])
+        if not row or row["binding"]!=encode(binding) or binding["revision"]!=state["revision"]:
+            return None
+        return _accept_phase(conn,state,binding,identity=None)
+
+
+def _accept_phase(conn, state, binding, identity):
+    """Consume one native confirmation under the same writer lock as the decision."""
+    from .local_t3 import _open, matches_session, phase_answer
+    from .record import _cursor, change
+    from .runtime import _append_event
+
+    request = _request(conn,state) or {}
+    turn = request.get("inquiry",{})
+    if not turn.get("proposal") and not turn.get("held"):
+        turn = request.get("unsettled",{})
+    draft = turn.get("proposal")
+    if not draft or turn.get("held"):
+        return None
+    current = _cursor(conn,state)
+    proposed = turn["version"]
+    # A note is advisory. It may have been appended while the answer was in
+    # flight. Re-read under lock and veto every change except a pending note.
+    if (dict(proposed,seq=current["seq"])!=current or proposed["seq"]>current["seq"]
+            or conn.execute("""SELECT 1 FROM events WHERE project=? AND seq>? AND kind<>'candidate'
+                                LIMIT 1""",(state["project"],proposed["seq"])).fetchone()):
+        return None
+    session = identity[3] if identity else _session_for(conn,state,request["owner"])
+    if (not session or identity and request["owner"]!=_tokens(identity,None)[1]
+            or binding.get("required_context") and binding["required_context"]!=["codex",session]):
+        return None
+    with _open(binding["t3"]) as db:
+        if not matches_session(db,binding["directory"],binding["parent"],provider="codex",session=session):
+            return None
+        answer = phase_answer(db,binding["parent"],run=draft["run"],steer=draft["steer"],
+                              since=draft["since"],origin_digest=draft["origin_digest"],
+                              completed=identity is None,**phase_question(state["project"],draft))
+    if answer is None:
+        return None
+    choice,message = answer
+    # One proposal dies with its input. A selected option is not a new work request.
+    request.update(mode="unknown",deliverable="unknown",after=current["seq"])
+    for field in ("inquiry","unsettled","anchor","ref"):
+        request.pop(field,None)
+    _save_request(conn,state,request)
+    if choice != 0:
+        return "用户未采纳阶段提议，原记录不变。"
+    content = draft["content"]
+    entry = dict(kind="decision",source="user:"+message, text=content["text"],
+                 impact="仅更新阶段接续，不改变长期目标、计划或授权。",next="先核对最新用户要求和未解分歧。")
+    if draft["action"] == "propose":
+        entry["phase"] = dict(question=content["question"],tension=content["tension"])
+    else:
+        entry["text"] = "结束阶段　"+entry["text"]
+    data = dict(project=state["project"],controller=state["controller"],epoch=state["epoch"],
+                expected_version=current,entry=entry)
+    def note(kind, name, detail):
+        _append_event(conn,state,kind,name,detail)
+    change(conn,state,"record",data,note,None)
+    return "已核实用户选择并更新阶段记录，不改变其他授权。"
+
+
+def _phase_hint(turn):
+    if turn.get("proposal"):
+        return "阶段提案待核。只在尚需决定时原样使用命令返回的问题与选项，选择前不生效。以 resume 的 working.phase 为准。"
+    py = "py -3" if os.name=="nt" else "python3"
+    return (f"仅方向实质变化且获准记录时，在项目根运行 {py} -B .zstack/v10.pyz phase {turn['ticket']}，"
+            '标准输入 {"explore":"暂时线索"} 或 {"clear":true}。固定阶段用 '
+            '{"propose":{"text":"本阶段目的","question":"问题","tension":"分歧"}}，'
+            '结束用 {"retire":true}。后两项用 T3 交互卡原样询问返回的 question 和 options，'
+            "选择后核对 resume。追问、转述和猜想不提案。")
+
+
 def _receipt(conn, identity, name, outcome):
     # Bounded diagnostics, separate from both grants and deduplication. No
     # messages, tool inputs, command lines or model output are retained here.
@@ -568,6 +688,13 @@ def respond(args, event, *, origin=None, steer=None, live=None):
             return {}
         if binding.get("required_context") and binding["required_context"]!=[args.provider,args.session]:
             return {}
+        if live and args.provider=="codex":
+            settled = _accept_phase(conn,state,binding,identity)
+            if settled:
+                _receipt(conn,identity,name,"phase")
+                if name=="Stop":
+                    return {}
+                return {"hookSpecificOutput":{"hookEventName":name,"additionalContext":settled}}
         if name=="Stop":
             reply=_finish(conn,state,identity,event,live)
             _receipt(conn,identity,name,reply.get("decision","allow"))
@@ -631,6 +758,8 @@ def respond(args, event, *, origin=None, steer=None, live=None):
             lines.append("问题　"+_short(result["question"]))
             if result.get("focus") and result.get("request",{}).get("mode")=="resume":
                 lines.append("上次关注，待核　"+_short(result["focus"]))
+        if working.get("exploration"):
+            lines.append("另有探索线索，见项目 resume 的 working.exploration。仅供核原件，未确认、未授权。")
         if result.get("evidence_version") is None:
             lines.append("旧项目尚无现行证据快照，勿以历史计划覆盖本轮要求。")
         from .feedback import delegation_summary
@@ -667,7 +796,12 @@ def respond(args, event, *, origin=None, steer=None, live=None):
                 lines.append("若需从数据做选择、解释原因或比较假说，即使只读也先读项目指定的 "
                              "z-mode 下 references/research.md。首个影响判断的事实在结论前告诉用户。")
             if inquiry and live:
-                lines.append(_inquiry_hint(inquiry))
+                if result["request"]["mode"]!="status" or inquiry.get("items"):
+                    lines.append(_inquiry_hint(inquiry))
+                elif not inquiry.get("held"):
+                    lines.append("若还包含多项科研交付，按项目科研指引，用同一个本轮核对码运行 inquiry 自检。")
+                if not inquiry.get("held"):
+                    lines.append(_phase_hint(inquiry))
         else:
             lines.append("旧计划仅作参考，先核对当前交付与授权。")
         message="\n".join(lines)

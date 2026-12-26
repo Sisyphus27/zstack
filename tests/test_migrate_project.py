@@ -14,7 +14,7 @@ from zstack.project import instructions, read
 from zstack.runtime import apply
 
 _RELEASES={"10.3.1":"a96157f", "10.4.0":"68ba7a6", "10.4.1":"1dc416c", "10.5.0":"4fef676",
-           "10.6.0":"8f08d18"}
+           "10.6.0":"8f08d18", "10.7.0":"0080c90"}
 
 
 def original_file(test, version, name):
@@ -133,6 +133,9 @@ class MigrationTests(unittest.TestCase):
 
     def test_exact_10_6_0_upgrade_preserves_seed_and_ledger(self):
         self.check_upgrade("10.6.0")
+
+    def test_exact_10_7_0_upgrade_preserves_seed_and_ledger(self):
+        self.check_upgrade("10.7.0")
 
     def check_upgrade(self, version):
         code=original_runtime(self,version)

@@ -2,7 +2,7 @@
 
 仅主控。单查、进度、暂停直办。讨论只读，守项目数据、试验与授权边界。
 
-1. 按最新原话和所指前文核对长期目标、已确认阶段、这次要决定什么及限制。接续核 working.phase 和原件。改目标立即跟随，旁支和模型猜想不改主线。
+1. 按最新原话和所指前文核对长期目标、阶段与本轮问题。改题立即跟随。接续核 working.phase 及原件，exploration 仅为线索。获准记录且方向变化时用本轮 `v10.pyz phase`。区分探索和阶段决定，推测不改主线。
 2. 建模读 `<PSTACK_DIR>/skills/principle-model-the-domain/SKILL.md`，核观测单位、可用时点和比较条件。解释数字读 `<PSTACK_DIR>/skills/principle-explain-the-number/SKILL.md`，复算原表和分母。
 3. 证据首次影响选择就告诉用户。若不同解释会导向不同做法，说明哪项观察能区分、各结果怎样改变建议。能核当场核，保留反证，不凑选项。局部完成回到本轮决定，授权内推进，仅实质取舍才问。
 4. 同一前提反复失败读 `<PSTACK_DIR>/skills/principle-attack-the-premise/SKILL.md`。条件改变重核旧结论。保留负结果、代价和未证项。

@@ -22,11 +22,13 @@ def _events(conn, state, kinds):
 def _memory(conn, state):
     pending, decisions, findings, executions, candidates = {}, {}, {}, {}, {}
     latest = project_decision = phase_decision = None
+    phase_boundary = 0
     late = {}
     for row, detail in _events(conn, state, ("memo", "execution", "candidate", "late_counter", "amended")):
         if row["kind"] == "amended":
             if row["revision"] == state["revision"]:
                 phase_decision = None
+                phase_boundary = row["seq"]
                 affected = {None, *detail["affected"]}
                 for task in affected:
                     candidates.pop(task, None)
@@ -70,6 +72,7 @@ def _memory(conn, state):
             project_decision = item
             if "delegation" not in item:
                 phase_decision = item if "phase" in item else None
+                phase_boundary = row["seq"]
         latest = item
     return dict(late_counters=list(late.values()),
                 candidates=sorted(candidates.values(),key=lambda r:r["seq"],reverse=True),
@@ -77,6 +80,7 @@ def _memory(conn, state):
                 decisions_needed=[v for v in pending.values() if v["kind"]=="question"],
                 findings=list(findings.values()), decisions=list(decisions.values()),
                 latest=latest, project_decision=project_decision, phase_decision=phase_decision,
+                phase_boundary=phase_boundary,
                 executions=list(executions.values()))
 
 
@@ -229,6 +233,8 @@ def overview(conn, state, *, live_callback=False):
     project_decision = memory.pop("project_decision")
     phase_decision = memory.pop("phase_decision")
     baseline = _baseline(conn, state)
+    boundary = max(memory.pop("phase_boundary"), baseline["seq"] if baseline else 0)
+    exploration = _exploration(conn, state, boundary)
     phase = None
     if phase_decision and (not baseline or phase_decision["seq"] > baseline["seq"]):
         phase = dict(phase_decision["phase"], text=phase_decision["text"],
@@ -304,10 +310,33 @@ def overview(conn, state, *, live_callback=False):
                               ORDER BY seq LIMIT 1""",(state["project"],)).fetchone()
         # Bundles record their seed focus immediately after init.
         superseded=first["kind"]!="focus" or json.loads(first["detail"])["topic"]!=result["focus"]
-    if observed or superseded or phase:
+    if observed or superseded or phase or exploration:
         result["working"] = working_view(result,index(state),project_decision if superseded else None,phase=phase)
+        if exploration:
+            result["working"]["exploration"] = exploration
     check_context(conn,result)
     return result
+
+
+def _exploration(conn, state, boundary):
+    """One provisional clue across handoffs, never a decision, grant or new cursor."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='z_exploration'").fetchone():
+        return None
+    row = conn.execute("""SELECT topic, source FROM z_exploration WHERE project=? AND revision=?
+                          AND after_seq>=?""", (state["project"],state["revision"],boundary)).fetchone()
+    if row:
+        return dict(topic=row["topic"], source=json.loads(row["source"]), verified=False)
+
+
+def explore(conn, state, topic, source):
+    conn.execute("""CREATE TABLE IF NOT EXISTS z_exploration(
+                    project TEXT PRIMARY KEY, revision INTEGER, after_seq INTEGER,
+                    topic TEXT NOT NULL, source TEXT NOT NULL)""")
+    if topic is None:
+        conn.execute("DELETE FROM z_exploration WHERE project=?", (state["project"],))
+    else:
+        conn.execute("INSERT OR REPLACE INTO z_exploration VALUES(?,?,?,?,?)",
+                     (state["project"],state["revision"],_cursor(conn,state)["seq"],topic,encode(source)))
 
 
 def _branch(result,specs,row):
