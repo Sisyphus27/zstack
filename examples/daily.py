@@ -43,37 +43,15 @@ if __name__ == "__main__" and __package__ in (None, ""):
 
 from zstack import auto, context, monitor
 from zstack.intake import _identifier, _unique
-from zstack.journal import _root, _utc
-from zstack.local_t3 import _open, callback_input, active_user_input
-from zstack.observe import _binding, coverage, primary_threads
+from zstack.journal import _utc
+from zstack.local_t3 import _open, callback_input, active_user_input, matches_session as _match
+from zstack.observe import coverage, primary_threads
 from zstack.plan import encode, fields, key, text
 from zstack.runtime import apply
 from zstack.storage import transaction
 
 PROVIDERS = ("codex", "antigravity")
 P = "orchestration_v2_projection_"
-
-
-def _match(conn, root, parent, *, provider=None, session=None):
-    """T3 provider_session_id is NOT the provider's native session id."""
-    _binding(conn, parent, _root(str(root)))
-    if not conn.execute(f"""SELECT 1 FROM {P}threads WHERE thread_id=?
-            AND archived_at IS NULL AND deleted_at IS NULL""",(parent,)).fetchone():
-        return False
-    if not provider:
-        return True
-    rows = conn.execute(f"""
-        SELECT t.thread_id, p.provider_instance_id, t.provider_instance_id
-        FROM {P}provider_threads p JOIN {P}threads t
-          ON p.thread_id=t.thread_id AND p.provider_thread_id=t.active_provider_thread_id
-        WHERE p.driver=? AND p.provider=?
-          AND json_extract(p.payload_json,'$.nativeThreadRef.nativeId')=?
-          AND json_extract(p.payload_json,'$.nativeThreadRef.driver')=?
-          AND json_extract(p.payload_json,'$.nativeThreadRef.strength')='strong'
-          AND t.deleted_at IS NULL AND t.archived_at IS NULL LIMIT 2
-    """,(provider, provider, session, provider)).fetchall()
-    return (len(rows)==1 and rows[0][0]==parent and bool(rows[0][1])
-            and rows[0][1]==rows[0][2])
 
 
 def _first(conn, root, since):
@@ -412,7 +390,8 @@ def command(args):
         info=monitor.health(status)
         from examples import fleet
         profile=fleet.profile(args.directory) or {}
-        return dict(info,captured=captured,status="bound" if info["bound_parent"] else "ready",
+        return dict(info,captured=captured, inquiry=status.get("request",{}).get("inquiry"),
+                    status="bound" if info["bound_parent"] else "ready",
                     **coverage(args.t3_db,args.directory,info["bound_parent"],profile.get("maintenance")))
     try:
         isolated = args.action=="probe" or (args.once and _inactive_bundle(args.directory))

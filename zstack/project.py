@@ -1,6 +1,7 @@
 """Portable, project-local entry point. User discussion cannot authorize an action."""
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import uuid
 import zipfile
 
 from . import __version__
-from .plan import encode, fields, key, validate
+from .plan import encode, fields, key, text, validate
 from .runtime import apply
 
 START = "<!-- zstack:project:v10 -->"
@@ -241,14 +242,136 @@ def refresh(package, payload):
                                   epoch=cursor.get("epoch"),**payload))
 
 
+_INQUIRY_ITEMS = 32
+_INQUIRY_BYTES = 128 * 1024
+
+
+def _inquiry_text(value, limit=512):
+    value = text(value,"inquiry text",limit).strip()
+    if not any(ch.isalnum() for ch in value):
+        raise ValueError("inquiry text needs content")
+    return value
+
+
+def _inquiry_digest(ticket, *values):
+    return hashlib.sha256(encode([ticket,*values]).encode()).hexdigest()
+
+
+def inquiry(package, ticket, payload):
+    """Update a live turn's self-assessment without recording a decision."""
+    from .auto import _local, _read
+    from .context import _inquiry_request, inquiry_status
+    from .storage import transaction
+
+    if not isinstance(payload,dict):
+        raise ValueError("expected an inquiry object")
+    encode(payload)
+    if payload.keys()=={"review","scope"}:
+        action="review"
+    elif len(payload)==1 and next(iter(payload)) in ("items","add","hold","show"):
+        action=next(iter(payload))
+    else:
+        raise ValueError("invalid inquiry form")
+
+    root,db,project=_local(Path.cwd())
+    if package!=root/".zstack"/"v10.pyz":
+        raise ValueError("expected the installed project bundle")
+    with transaction(db,read=action=="show") as conn:
+        state,binding=_read(conn,project)
+        if not binding or Path(binding["directory"])!=root:
+            raise ValueError("expected a live project binding")
+        request=_inquiry_request(conn,state,binding,ticket)
+        assessment=request["inquiry"]
+        prior=assessment.copy()
+        items=assessment.get("items",[])
+        reviewed=assessment.get("reviewed",{})
+        held=assessment.get("held",False)
+        if (not isinstance(items,list) or len(items)>_INQUIRY_ITEMS
+                or not isinstance(reviewed,dict) or type(held) is not bool):
+            raise ValueError("invalid inquiry state")
+
+        if action=="show":
+            if payload["show"] is not True:
+                raise ValueError("show must be true")
+        elif action=="hold":
+            _inquiry_text(payload["hold"])
+            assessment["held"]=True
+        elif held:
+            raise ValueError("inquiry is held")
+        elif action in ("items","add"):
+            labels=payload[action]
+            if not isinstance(labels,list) or not 1<=len(labels)<=_INQUIRY_ITEMS:
+                raise ValueError("invalid inquiry list")
+            digests=[_inquiry_digest(ticket," ".join(_inquiry_text(label,160).split())) for label in labels]
+            if len(set(digests))!=len(digests):
+                raise ValueError("duplicate inquiry item")
+            if action=="items":
+                if items and items!=digests:
+                    raise ValueError("inquiry is already registered")
+                items=digests
+            else:
+                if not items:
+                    raise ValueError("first register inquiry items")
+                items=items+[digest for digest in digests if digest not in items]
+            if len(items)>_INQUIRY_ITEMS:
+                raise ValueError("too many inquiry items")
+            assessment["items"]=items
+        else:
+            scope=_inquiry_text(payload["scope"])
+            reviews=payload["review"]
+            if not isinstance(reviews,list) or not 1<=len(reviews)<=len(items):
+                raise ValueError("invalid inquiry review")
+            updates={}
+            for review in reviews:
+                if not isinstance(review,list) or len(review)!=3:
+                    raise ValueError("invalid review entry")
+                index,conclusion,basis=review
+                if type(index) is not int or not 1<=index<=len(items) or str(index) in updates:
+                    raise ValueError("invalid review index")
+                updates[str(index)]=_inquiry_digest(ticket,_inquiry_text(conclusion),_inquiry_text(basis))
+            assessment["scope"]=_inquiry_digest(ticket,scope)
+            assessment["reviewed"]={**reviewed,**updates}
+
+        if assessment!=prior:
+            update=conn.execute("""UPDATE z_requests SET body=?
+                                   WHERE project=? AND epoch=? AND revision=?""",
+                                (encode(request),project,state["epoch"],state["revision"]))
+            if update.rowcount!=1:
+                raise ValueError("inquiry request changed")
+        return inquiry_status(assessment)
+
+
+def _run_inquiry(args):
+    from .intake import _unique
+
+    try:
+        if len(args)!=1 or args[0].startswith("-"):
+            raise ValueError("expected an inquiry ticket")
+        raw=sys.stdin.buffer.read(_INQUIRY_BYTES+1)
+        if len(raw)>_INQUIRY_BYTES:
+            raise ValueError("inquiry input too large")
+        payload=json.loads(raw.decode("utf-8-sig"),object_pairs_hook=_unique)
+        result=inquiry(Path(sys.argv[0]).resolve(),args[0],payload)
+    except (ValueError,OSError,sqlite3.Error,TypeError,KeyError,RuntimeError,zipfile.BadZipFile):
+        # Ticket, supplied text and any local source details are private.
+        print("inquiry rejected",file=sys.stderr)
+        return 2
+    print(encode(result))
+    return 0
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
+    if sys.argv[1:2]==["inquiry"]:
+        return _run_inquiry(sys.argv[2:])
     cli=argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("action",choices=["activate","resume","brief","check","doctor","note","update"])
+    cli.add_argument("action",choices=["activate","resume","brief","check","doctor","note","update","inquiry"])
     cli.add_argument("value",nargs="?")
     cli.add_argument("--full",action="store_true",help="include detailed delegation history in resume")
     cli.add_argument("--archive",type=Path,help="inspect an existing trusted project bundle read-only")
     opt=cli.parse_args()
+    if opt.action=="inquiry":
+        cli.error("use inquiry TICKET without options")
     if opt.archive and opt.action in ("activate","note","update"):
         cli.error("--archive is for read-only inspection")
     package=(opt.archive or Path(sys.argv[0])).resolve()

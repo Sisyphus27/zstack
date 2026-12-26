@@ -158,6 +158,9 @@ class ManagedUpdateTests(unittest.TestCase):
     def test_10_4_1_managed_upgrade_accepts_only_exact_predecessor(self):
         self.check_managed_upgrade("10.4.1")
 
+    def test_10_5_0_managed_upgrade_preserves_local_policy_and_checks_guide(self):
+        self.check_managed_upgrade("10.5.0")
+
     def check_managed_upgrade(self, version):
         code=original_runtime(self,version)
         mapping=original_file(self,version,"skills/z-mode/harness-t3.md")
@@ -165,8 +168,12 @@ class ManagedUpdateTests(unittest.TestCase):
         prefix=(self.home/".pstack").as_posix().encode()
         for client in (".codex/skills",".gemini/config/skills"):
             path=self.home/client/"z-mode"
-            (path/"references/research.md").unlink()
-            (path/"references").rmdir()
+            if version=="10.5.0":
+                guide=original_file(self,version,"skills/z-mode/references/research.md")
+                (path/"references/research.md").write_bytes(guide.replace(b"<PSTACK_DIR>",prefix))
+            else:
+                (path/"references/research.md").unlink()
+                (path/"references").rmdir()
             (path/"harness-t3.md").write_bytes(mapping.replace(b"<PSTACK_DIR>",prefix))
             (path/"SKILL.md").write_bytes(launcher.replace(b"<PSTACK_DIR>",prefix))
         runtime=self.module.parent

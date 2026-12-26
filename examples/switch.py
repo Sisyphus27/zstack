@@ -1,5 +1,6 @@
 """Upgrade known z-mode launchers and install the accompanying on-demand guide."""
 import argparse
+from hashlib import sha256
 from pathlib import Path
 import sys
 
@@ -68,15 +69,22 @@ disable-model-invocation: true
 """
 
 RESEARCH = "references/research.md"
+_RESEARCH_10_5 = "1bae79c3db1fccde0f74afedccfa7d3c01e399354ee77e0f02447a6d8a34d1eb"
 SOURCE = Path(__file__).resolve().parents[1] / "skills/z-mode"
 
 
 def research_guide(entry, prefix):
-    """First install or an exact match. Never replace a custom local reference."""
+    """First install, same bytes or the exact 10.5.0 guide for this home."""
     path = entry.parent / RESEARCH
     data = (SOURCE / RESEARCH).read_bytes().replace(b"<PSTACK_DIR>", prefix.encode())
-    if path.resolve() != path or _checked(path) not in (None, data):
+    if path.resolve() != path:
         raise ValueError("unexpected research guide: " + str(path))
+    old = _checked(path)
+    if old not in (None, data):
+        prior = old.replace(prefix.encode(), b"<PSTACK_DIR>")
+        if (prior.replace(b"<PSTACK_DIR>", prefix.encode()) != old or
+                sha256(prior).hexdigest() != _RESEARCH_10_5):
+            raise ValueError("unexpected research guide: " + str(path))
     return path, data
 
 

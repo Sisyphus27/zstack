@@ -181,6 +181,7 @@ def _request(conn,state):
         data.update(mode="resume",owner=None,turn=None)
         data.pop("ref",None)
         data.pop("anchor",None)
+        data.pop("inquiry",None)
     return data
 
 
@@ -193,6 +194,58 @@ def _tokens(identity,turn):
 
 def _anchor(ref,run,steer,raw):
     return hashlib.sha256(encode([ref,run,steer,raw.strip()]).encode()).hexdigest()
+
+
+def _inquiry_request(conn, state, binding, ticket):
+    """Only the current parent may annotate its own reply. This is not a work ref."""
+    from .local_t3 import _open, active_user_input, matches_session
+    request = _request(conn, state) or {}
+    inquiry = request.get("inquiry")
+    if (not inquiry or not ticket or ticket != inquiry["ticket"] or not request.get("turn")
+            or any(binding.get(k) != state[k] for k in ("project", "controller", "epoch", "revision"))):
+        raise ValueError("inactive inquiry")
+    sessions = conn.execute("""SELECT session FROM z_context WHERE project=? AND epoch=?
+                               AND provider='codex'""", (state["project"],state["epoch"]))
+    sid = next((s for (s,) in sessions if _tokens(
+        (state["project"],state["epoch"],"codex",s), None)[1] == request["owner"]), None)
+    with _open(binding["t3"]) as db:
+        if not sid or not matches_session(db, binding["directory"], binding["parent"],
+                                          provider="codex", session=sid):
+            raise ValueError("inactive parent")
+        current = active_user_input(db, binding["parent"], ending=False)
+        if not current or inquiry["anchor"] != _anchor(ticket, *current):
+            raise ValueError("superseded inquiry")
+    return request
+
+
+def inquiry_status(inquiry):
+    """Coverage is a controller claim. Only host receipts can verify evidence."""
+    n = len(inquiry.get("items", ()))
+    reviewed = inquiry.get("reviewed", {})
+    return dict(count=n, pending=[i for i in range(1,n+1) if str(i) not in reviewed],
+                held=bool(inquiry.get("held")), verified=False)
+
+
+def _numbers(ids):
+    return "第 " + "、".join(map(str,ids)) + " 项"
+
+
+def _inquiry_hint(inquiry):
+    check = inquiry_status(inquiry)
+    if check["held"]:
+        return "本轮科研自检已停。"
+    py = "py -3" if os.name=="nt" else "python3"
+    command = f"{py} -B .zstack/v10.pyz inquiry {inquiry['ticket']}"
+    if not check["count"]:
+        return ("仅多项科研分析或推导且允许本地自检时，结合用户原话和所指前文拆分本轮交付，先在项目根运行 " + command +
+                '，标准输入 JSON {"items":["要点一","要点二"]}。收尾先对照原话，缺项可追加。'
+                "改目标只列新范围，单问、进度、暂停不登记。自检不授权操作，不在公开答复附核对码。")
+    if check["pending"]:
+        return ("科研自检尚缺" + _numbers(check["pending"]) + "。交付前从最新用户原话和所指前文"
+                "独立还原范围，再和登记项、实际答案与依据逐项比对。用 " + command +
+                '，标准输入 {"scope":"从原话还原的范围","review":[[1,"结论","依据"]]}，'
+                '漏列用 {"add":["要点"]}，暂停、受阻或待决定用 {"hold":"原因"}。不批准任何操作。')
+    return "本轮已逐项自检，未独立验真。按最新要求交付，保留反例和未证项。"
 
 
 def _remember(conn,state,identity,event,name,parent_run,*,origin=None,steer=None):
@@ -242,9 +295,16 @@ def _remember(conn,state,identity,event,name,parent_run,*,origin=None,steer=None
         body["steer"]=steer
     if origin=="automatic":
         body["origin"]="automatic"
+    human = name=="UserPromptSubmit" and origin=="user" and token and parent_run
+    # A distinct nonce for feedback, even when no work grant can exist. The
+    # controller resolves references to previous answers and chooses the items.
+    # Existing restrictive hints only veto; no prompt pattern starts research.
+    if human and mode not in ("pause","status") and not conditional:
+        ticket = os.urandom(12).hex()
+        body["inquiry"] = dict(ticket=ticket, anchor=_anchor(ticket,parent_run,steer,raw))
     if mode=="execute":
         body["ref"]=os.urandom(16).hex()
-        if name=="UserPromptSubmit" and origin=="user" and token and parent_run:
+        if human:
             body["anchor"]=_anchor(body["ref"],parent_run,steer,raw)
     if body!=prior:
         conn.execute("""CREATE TABLE IF NOT EXISTS z_requests(
@@ -268,9 +328,11 @@ def apply_request(conn,state,result,*,live_callback=False):
     if mode=="unknown" and request.get("origin")=="automatic":
         mode="automatic"
         stop="自动回传，仅核对已有任务及其影响，不据此启动新动作。"
+    elif mode=="unknown" and request.get("inquiry"):
+        stop="结合最新原话和所指前文确认交付，旧计划不构成授权。"
     else:
         stop=_STOPS[mode]
-    if (mode in ("resume","unknown","automatic") and
+    if (mode!=previous and mode in ("resume","unknown","automatic") and
             previous in ("plan","discuss","investigate","review","pause","unknown")):
         stop+=" 上次边界仍须核对。"+_STOPS[previous]
     if (request or {}).get("conditional"):
@@ -279,6 +341,8 @@ def apply_request(conn,state,result,*,live_callback=False):
         active=[t for t,v in work.items() if v["status"]=="active" and permitted(work,request,t)]
         stop+=(" 获准未完 "+ "、".join(active[:4])+"。" if active else " 本轮无可启动的新动作。")
     result["request"]=dict(mode=mode,deliverable=previous)
+    if request and request.get("inquiry"):
+        result["request"]["inquiry"] = inquiry_status(request["inquiry"])
     if request and mode=="execute":
         result["request"]["ref"]=request["ref"]
         receipts=deliveries(conn,state,request)
@@ -350,8 +414,14 @@ def _finish(conn,state,identity,event,live):
         return {}
     request=_request(conn,state)
     token,owner=_tokens(identity,event.get("turn_id"))
-    if (not token or not request or request["mode"]!="execute" or request.get("conditional")
-            or request["owner"]!=owner or request["turn"]!=token or not request.get("anchor")):
+    if (not token or not request or request.get("conditional")
+            or request["owner"]!=owner or request["turn"]!=token):
+        return {}
+    inquiry = request.get("inquiry", {})
+    coverage = inquiry_status(inquiry)
+    pending = [] if coverage["held"] else coverage["pending"]
+    host = request["mode"]=="execute" and request.get("anchor") and request.get("ref")
+    if not (host or pending):
         return {}
     result=overview(conn,state,live_callback=True)
     obs=result.get("observation") or {}
@@ -363,8 +433,7 @@ def _finish(conn,state,identity,event,live):
                    "counters","late_counters","decisions_needed","delegation_events","reconciling"))
             or any(t.get("pending_stop") for t in result["tasks"])):
         return {}
-    # Only host-registered evidence tasks. A ready plan, an old focus, or a
-    # release awaiting approval never asks the provider to continue.
+    # Keep the host's work and its independent receipts separate from reply coverage.
     from .record import deliveries
     receipts=deliveries(conn,state,request)
     if any(v in ("blocked","withdrawn") for v in receipts.values()):
@@ -372,20 +441,24 @@ def _finish(conn,state,identity,event,live):
     ready={t["id"] for t in result["tasks"] if t["kind"]=="probe" and t["state"]=="ready"}
     opened=result["request"].get("outstanding",())
     work=result.get("work",{})
-    if not any(t in ready and (t not in work or t in result["available"]) for t in opened):
+    host_gap = host and any(t in ready and (t not in work or t in result["available"]) for t in opened)
+    if not (host_gap or pending):
         return {}
     # Re-read the T3 input as late as possible, under the ledger write lock.
     current=live()
     if (not current or current[0]!=parent.get("run")
-            or request["anchor"]!=_anchor(request["ref"],*current)):
+            or host_gap and request["anchor"]!=_anchor(request["ref"],*current)
+            or pending and inquiry["anchor"]!=_anchor(inquiry["ticket"],*current)):
         return {}
     conn.execute("CREATE TABLE IF NOT EXISTS z_stop_once(token TEXT PRIMARY KEY)")
     if not conn.execute("INSERT OR IGNORE INTO z_stop_once VALUES(?)",(token,)).rowcount:
         return {}
-    return dict(decision="block",reason=(
-        "本轮仍有登记的交付缺少独立核验。对照用户最新要求和原件，已完成就说明依据，"
-        "有缺口只补原已授权且可安全继续的部分。暂停、改目标、在途、受阻或需新授权就停，"
-        "不重复执行、不扩大范围。此提醒不授权任何操作。"))
+    reason = "本轮仍有登记的交付缺少独立核验。" if host_gap else ""
+    if pending:
+        reason += ("科研自检尚缺" + _numbers(pending) + "。重读最新用户原话和所指前文，逐项核对答复、"
+                   "依据和遗漏。用本轮 inquiry 复核，已答部分勿重做。")
+    return dict(decision="block", reason=reason + "只补原已授权且可安全继续的部分。"
+                "暂停、改目标、在途、受阻或需新授权就停。此提醒不授权任何操作。")
 
 
 def _receipt(conn, identity, name, outcome):
@@ -423,14 +496,16 @@ def respond(args, event, *, origin=None, steer=None, live=None):
         parent_run=(json.loads(row["body"]).get("parent") or {}).get("run")
         if not _remember(conn,state,identity,event,name,parent_run,origin=origin,steer=steer):
             return {}
-        if name=="PostToolUse" and live:
-            prior=_request(conn,state)
-            if prior and prior.get("anchor") and prior.get("ref"):
-                current=live()
-                if not current or prior["anchor"]!=_anchor(prior["ref"],*current):
-                    # Do not echo a superseded goal while a steer races its submit hook.
-                    _receipt(conn,identity,name,"unconfirmed")
-                    return {}
+        prior=_request(conn,state) or {}
+        inquiry=prior.get("inquiry")
+        if live and (inquiry or (name=="PostToolUse" and prior.get("anchor"))):
+            current=live()
+            if (not current or current[0]!=parent_run
+                    or inquiry and inquiry["anchor"]!=_anchor(inquiry["ticket"],*current)
+                    or prior.get("anchor") and prior["anchor"]!=_anchor(prior["ref"],*current)):
+                # Do not echo a superseded goal while a steer races its submit hook.
+                _receipt(conn,identity,name,"unconfirmed")
+                return {}
         result=overview(conn,state,live_callback=True)
         feedback=result["feedback"]
         obs=result["observation"]
@@ -503,6 +578,8 @@ def respond(args, event, *, origin=None, steer=None, live=None):
             if result["request"]["mode"] not in ("status","pause"):
                 lines.append("若需从数据做选择、解释原因或比较假说，即使只读也先读项目指定的 "
                              "z-mode 下 references/research.md。首个影响判断的事实在结论前告诉用户。")
+            if inquiry and live:
+                lines.append(_inquiry_hint(inquiry))
         else:
             lines.append("旧计划仅作参考，先核对当前交付与授权。")
         message="\n".join(lines)

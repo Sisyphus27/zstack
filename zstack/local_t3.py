@@ -313,6 +313,30 @@ def _current_input(db, parent, provider):
     return run, phase, ordinal, origin, text
 
 
+def matches_session(conn, root, parent, *, provider=None, session=None):
+    """T3 provider_session_id is NOT the provider's native session id."""
+    from .journal import _root
+    from .observe import _binding
+    _binding(conn, parent, _root(str(root)))
+    if not conn.execute("""SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=?
+            AND archived_at IS NULL AND deleted_at IS NULL""",(parent,)).fetchone():
+        return False
+    if not provider:
+        return True
+    rows = conn.execute("""
+        SELECT t.thread_id, p.provider_instance_id, t.provider_instance_id
+        FROM orchestration_v2_projection_provider_threads p JOIN orchestration_v2_projection_threads t
+          ON p.thread_id=t.thread_id AND p.provider_thread_id=t.active_provider_thread_id
+        WHERE p.driver=? AND p.provider=?
+          AND json_extract(p.payload_json,'$.nativeThreadRef.nativeId')=?
+          AND json_extract(p.payload_json,'$.nativeThreadRef.driver')=?
+          AND json_extract(p.payload_json,'$.nativeThreadRef.strength')='strong'
+          AND t.deleted_at IS NULL AND t.archived_at IS NULL LIMIT 2
+    """,(provider, provider, session, provider)).fetchall()
+    return (len(rows)==1 and rows[0][0]==parent and bool(rows[0][1])
+            and rows[0][1]==rows[0][2])
+
+
 def callback_input(db, parent, provider, raw):
     """Match the latest input of the current native run and identify a verified steer."""
     current = _current_input(db, parent, provider)
