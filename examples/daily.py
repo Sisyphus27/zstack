@@ -45,7 +45,7 @@ from zstack import auto, context, monitor
 from zstack.intake import _identifier, _unique
 from zstack.journal import _utc
 from zstack.local_t3 import _open, callback_input, active_user_input, matches_session as _match
-from zstack.observe import coverage, primary_threads
+from zstack.observe import coverage
 from zstack.plan import encode, fields, key, text
 from zstack.runtime import apply
 from zstack.storage import transaction
@@ -339,7 +339,9 @@ def rebind(args, *, maintenance=None, stage_profile=None):
                        or b.get("guard") or b.get("required_context") for b in (*prior_bindings,previous))):
             raise ValueError("expected a matching, unguarded binding and a rebindable parent")
         with _open(args.t3_db) as conn:
-            if parent not in primary_threads(conn,root,maintenance) or not _match(conn,root,parent):
+            # An explicitly named root has the same provenance checks as initial
+            # --parent. Prefix exclusions belong to automatic discovery only.
+            if parent==maintenance or not _match(conn,root,parent):
                 raise ValueError("expected a top-level controller in this project")
 
         # Rebind is a handoff even when a plan revision already advanced the epoch.

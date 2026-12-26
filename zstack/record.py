@@ -21,11 +21,12 @@ def _events(conn, state, kinds):
 
 def _memory(conn, state):
     pending, decisions, findings, executions, candidates = {}, {}, {}, {}, {}
-    latest = project_decision = None
+    latest = project_decision = phase_decision = None
     late = {}
     for row, detail in _events(conn, state, ("memo", "execution", "candidate", "late_counter", "amended")):
         if row["kind"] == "amended":
             if row["revision"] == state["revision"]:
+                phase_decision = None
                 affected = {None, *detail["affected"]}
                 for task in affected:
                     candidates.pop(task, None)
@@ -67,13 +68,16 @@ def _memory(conn, state):
             decisions[item["task"]] = item
         if kind == "decision" and item["task"] is None:
             project_decision = item
+            if "delegation" not in item:
+                phase_decision = item if "phase" in item else None
         latest = item
     return dict(late_counters=list(late.values()),
                 candidates=sorted(candidates.values(),key=lambda r:r["seq"],reverse=True),
                 counters=[v for v in pending.values() if v["kind"]=="counter"],
                 decisions_needed=[v for v in pending.values() if v["kind"]=="question"],
                 findings=list(findings.values()), decisions=list(decisions.values()),
-                latest=latest, project_decision=project_decision, executions=list(executions.values()))
+                latest=latest, project_decision=project_decision, phase_decision=phase_decision,
+                executions=list(executions.values()))
 
 
 def _blocked(state, counters):
@@ -223,7 +227,12 @@ def overview(conn, state, *, live_callback=False):
     result = view(state)
     memory = _memory(conn, state)
     project_decision = memory.pop("project_decision")
+    phase_decision = memory.pop("phase_decision")
     baseline = _baseline(conn, state)
+    phase = None
+    if phase_decision and (not baseline or phase_decision["seq"] > baseline["seq"]):
+        phase = dict(phase_decision["phase"], text=phase_decision["text"],
+                     source=phase_decision["source"], seq=phase_decision["seq"])
     result.update(memory, cursor=_cursor(conn, state), evidence=baseline["evidence"] if baseline else {},
                   evidence_source=baseline["source"] if baseline else None,
                   evidence_version=baseline["seq"] if baseline else None,
@@ -295,8 +304,8 @@ def overview(conn, state, *, live_callback=False):
                               ORDER BY seq LIMIT 1""",(state["project"],)).fetchone()
         # Bundles record their seed focus immediately after init.
         superseded=first["kind"]!="focus" or json.loads(first["detail"])["topic"]!=result["focus"]
-    if observed or superseded:
-        result["working"] = working_view(result,index(state),project_decision if superseded else None)
+    if observed or superseded or phase:
+        result["working"] = working_view(result,index(state),project_decision if superseded else None,phase=phase)
     check_context(conn,result)
     return result
 
@@ -307,7 +316,7 @@ def _branch(result,specs,row):
                 return_when=specs[row["id"]]["expected"],state=row["state"])
 
 
-def working_view(result,specs,project_decision=None):
+def working_view(result,specs,project_decision=None,*,phase=None):
     """A bounded projection. No observer action can grant work or amend evidence."""
     from .feedback import select_delegations
     selected=select_delegations(result)
@@ -322,21 +331,25 @@ def working_view(result,specs,project_decision=None):
         if item["task"] or result["delegation_sources"][item["key"]]["attempt"]:
             managed+=1
         else:
-            phase=item["status"]
-            group="active" if phase in ("running","waiting") else "completed" if phase=="completed" else "failed"
+            status=item["status"]
+            group="active" if status in ("running","waiting") else "completed" if status=="completed" else "failed"
             unmanaged[group]+=1
-    return dict(goal=result["goal"],question=result["question"],prior_focus=result["focus"],
-                scope=result["scope"],observation=(result.get("observation") or {}).get("status","not_configured"),
-                plan_superseded=project_decision is not None,latest_project_decision=project_decision,
-                branches=[_branch(result,specs,row) for row in focus[:4]],
-                delegates=[{k:v for k,v in item.items() if k in
-                           ("ref","task","status","correction","disposition")} for item in selected],
-                unresolved=len(result["delegation_events"]),
-                managed_unresolved=managed,unmanaged_observed=unmanaged,
-                risk_refs=[item["seq"] for item in result["counters"]+result["late_counters"]],
-                decisions=[item["seq"] for item in result["decisions"]],
-                boundary=result.get("request",{}).get("stop"),
-                caution="仅为接续线索。旧讨论与委派均不授权，先核原件和最新纠偏。")
+    working = dict(
+        goal=result["goal"],question=result["question"],prior_focus=result["focus"],
+        scope=result["scope"],observation=(result.get("observation") or {}).get("status","not_configured"),
+        plan_superseded=project_decision is not None,latest_project_decision=project_decision,
+        branches=[_branch(result,specs,row) for row in focus[:4]],
+        delegates=[{k:v for k,v in item.items() if k in
+                   ("ref","task","status","correction","disposition")} for item in selected],
+        unresolved=len(result["delegation_events"]),
+        managed_unresolved=managed,unmanaged_observed=unmanaged,
+        risk_refs=[item["seq"] for item in result["counters"]+result["late_counters"]],
+        decisions=[item["seq"] for item in result["decisions"]],
+        boundary=result.get("request",{}).get("stop"),
+        caution="仅为接续线索。旧讨论与委派均不授权，先核原件和最新纠偏。")
+    if phase:
+        working["phase"] = phase
+    return working
 
 
 def _online(plan):
@@ -471,12 +484,22 @@ def _record(conn, state, entry, note):
     if isinstance(entry,dict) and entry.get("kind")=="delegation":
         return _disposition(conn,state,entry,note)
     fields(entry, ("kind","text","source","impact","next"),
-           ("task","target","premise","candidate","delegation","delegation_version"))
+           ("task","target","premise","candidate","delegation","delegation_version","phase"))
     kind = entry["kind"]
     if kind not in ("finding","counter","question","decision","resolve"):
         raise ValueError("unsupported decision type")
     for field in ("source","text","impact","next"):
         text(entry[field], field)
+    if "phase" in entry:
+        if kind != "decision" or {"task","candidate","delegation","delegation_version"} & entry.keys():
+            raise ValueError("phase requires a stand-alone project decision")
+        source = entry["source"]
+        if not source.startswith("user:") or not source[5:].strip():
+            raise ValueError("expected host-verified user reference")
+        phase = entry["phase"]
+        fields(phase, ("question","tension"))
+        for field in ("question","tension"):
+            text(phase[field], field, 512)
     if "task" in entry and key(entry["task"]) not in state["slots"]:
         raise ValueError("unknown record task")
     if (kind=="counter") != ("premise" in entry) or (kind=="resolve") != ("target" in entry):

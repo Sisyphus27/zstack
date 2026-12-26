@@ -222,8 +222,63 @@ def inquiry_status(inquiry):
     """Coverage is a controller claim. Only host receipts can verify evidence."""
     n = len(inquiry.get("items", ()))
     reviewed = inquiry.get("reviewed", {})
-    return dict(count=n, pending=[i for i in range(1,n+1) if str(i) not in reviewed],
-                held=bool(inquiry.get("held")), verified=False)
+    status = dict(count=n, pending=[i for i in range(1,n+1) if str(i) not in reviewed],
+                  held=bool(inquiry.get("held")), verified=False)
+    if "scope_count" in inquiry:
+        status["unlisted"]=max(0,inquiry["scope_count"]-n)
+    if "verbatim" in inquiry:
+        status["verbatim"]=sorted(map(int,inquiry["verbatim"]))
+    if "attempt" in inquiry:
+        status["stop_answer"]=dict(missing=inquiry["attempt"]["missing"], public_same=None)
+    return status
+
+
+def literal_fingerprint(ticket, phrase):
+    return hashlib.sha256((ticket+"\n"+phrase).encode()).hexdigest()
+
+
+def _answer_attempt(inquiry, run, message):
+    """Compare only explicit, per-turn literal commitments. Never interpret model text."""
+    if not isinstance(message,str) or len(message)>16384 or not message.strip():
+        return dict(missing=None)
+    try:
+        digest=hashlib.sha256(message.encode()).hexdigest()
+    except UnicodeError:
+        return dict(missing=None)
+    ticket=inquiry["ticket"]
+    normalized=" ".join(message.split())
+    # Scan once per distinct width. Bound the work while holding the ledger lock.
+    groups={}
+    for index,(width,expected) in inquiry.get("verbatim",{}).items():
+        groups.setdefault(width,{}).setdefault(expected,[]).append(int(index))
+    missing=None
+    if len(normalized)*len(groups)<=65536:
+        missing=[]
+        for width,expected in groups.items():
+            for start in range(len(normalized)-width+1):
+                expected.pop(literal_fingerprint(ticket,normalized[start:start+width]),None)
+                if not expected:
+                    break
+            missing.extend(i for indices in expected.values() for i in indices)
+        missing.sort()
+    return dict(missing=missing, run=literal_fingerprint(ticket,run),
+                digest=literal_fingerprint(ticket,digest))
+
+
+def _public_match(conn,state,inquiry,obs):
+    """A Stop message may precede a continuation. Compare to the final public source."""
+    attempt=inquiry.get("attempt",{})
+    parent=obs.get("parent") or {}
+    run=parent.get("run")
+    if (not run or parent.get("status")!="completed" or obs.get("status")!="ok"
+            or attempt.get("run")!=literal_fingerprint(inquiry["ticket"],run)):
+        return None
+    binding=json.loads(_row(conn,state["project"],state["epoch"])["binding"])
+    row=conn.execute("""SELECT s.digest FROM z_turns t JOIN z_turn_sources s ON s.id=t.id
+                        WHERE t.project=? AND t.revision=? AND t.epoch=? AND t.parent=? AND t.run=?""",
+                     (state["project"],state["revision"],state["epoch"],binding["parent"],run)).fetchone()
+    if row and row[0]:
+        return attempt["digest"]==literal_fingerprint(inquiry["ticket"],row[0])
 
 
 def _numbers(ids):
@@ -238,14 +293,18 @@ def _inquiry_hint(inquiry):
     command = f"{py} -B .zstack/v10.pyz inquiry {inquiry['ticket']}"
     if not check["count"]:
         return ("仅多项科研分析或推导且允许本地自检时，结合用户原话和所指前文拆分本轮交付，先在项目根运行 " + command +
-                '，标准输入 JSON {"items":["要点一","要点二"]}。收尾先对照原话，缺项可追加。'
+                '，标准输入 JSON {"items":["要点一","要点二"]}。重要分歧先告诉用户什么观察会改变下一步。'
                 "改目标只列新范围，单问、进度、暂停不登记。自检不授权操作，不在公开答复附核对码。")
+    if check.get("unlisted"):
+        return ("按原话复核时比已登记多 "+str(check["unlisted"])+" 项，可能漏列。核对拆分粒度。用 "+
+                command+' 和 {"add":["漏项"]} 补登，或更正 scope。只核原授权。')
     if check["pending"]:
-        return ("科研自检尚缺" + _numbers(check["pending"]) + "。交付前从最新用户原话和所指前文"
-                "独立还原范围，再和登记项、实际答案与依据逐项比对。用 " + command +
-                '，标准输入 {"scope":"从原话还原的范围","review":[[1,"结论","依据"]]}，'
+        return ("科研自检尚缺" + _numbers(check["pending"]) + "。先从最新用户原话和所指前文独立逐项还原，再核对拟交给用户的答复。用 " + command +
+                '，标准输入 {"scope":["原话中的交付"],"review":[[1,"给用户的结论及前提","依据"]]}。'
+                '只在决定原样保留关键短句时给该行加第四项 {"verbatim":"须原样保留的完整短句"}。'
                 '漏列用 {"add":["要点"]}，暂停、受阻或待决定用 {"hold":"原因"}。不批准任何操作。')
-    return "本轮已逐项自检，未独立验真。按最新要求交付，保留反例和未证项。"
+    return ("本轮已逐项自检，未独立验真。仅看最终答复，删去哪个前提会让读者得出不同结论？保留该前提和影响选择的反证。"
+            + ("已约定原样保留"+_numbers(check["verbatim"])+"的短句。" if check.get("verbatim") else ""))
 
 
 def _remember(conn,state,identity,event,name,parent_run,*,origin=None,steer=None):
@@ -342,7 +401,10 @@ def apply_request(conn,state,result,*,live_callback=False):
         stop+=(" 获准未完 "+ "、".join(active[:4])+"。" if active else " 本轮无可启动的新动作。")
     result["request"]=dict(mode=mode,deliverable=previous)
     if request and request.get("inquiry"):
-        result["request"]["inquiry"] = inquiry_status(request["inquiry"])
+        check=result["request"]["inquiry"]=inquiry_status(request["inquiry"])
+        if "stop_answer" in check:
+            check["stop_answer"]["public_same"]=_public_match(
+                conn,state,request["inquiry"],result.get("observation") or {})
     if request and mode=="execute":
         result["request"]["ref"]=request["ref"]
         receipts=deliveries(conn,state,request)
@@ -419,9 +481,11 @@ def _finish(conn,state,identity,event,live):
         return {}
     inquiry = request.get("inquiry", {})
     coverage = inquiry_status(inquiry)
-    pending = [] if coverage["held"] else coverage["pending"]
+    enrolled = coverage["count"] and not coverage["held"]
+    pending = coverage["pending"] if enrolled else []
+    unlisted = coverage.get("unlisted") if enrolled else 0
     host = request["mode"]=="execute" and request.get("anchor") and request.get("ref")
-    if not (host or pending):
+    if not (host or enrolled):
         return {}
     result=overview(conn,state,live_callback=True)
     obs=result.get("observation") or {}
@@ -442,13 +506,23 @@ def _finish(conn,state,identity,event,live):
     opened=result["request"].get("outstanding",())
     work=result.get("work",{})
     host_gap = host and any(t in ready and (t not in work or t in result["available"]) for t in opened)
-    if not (host_gap or pending):
+    if not (host_gap or enrolled):
         return {}
     # Re-read the T3 input as late as possible, under the ledger write lock.
     current=live()
     if (not current or current[0]!=parent.get("run")
             or host_gap and request["anchor"]!=_anchor(request["ref"],*current)
-            or pending and inquiry["anchor"]!=_anchor(inquiry["ticket"],*current)):
+            or enrolled and inquiry["anchor"]!=_anchor(inquiry["ticket"],*current)):
+        return {}
+    missing=[]
+    if enrolled:
+        # Keep the first attempt, even when the provider repeats the Stop event.
+        if "attempt" not in inquiry:
+            inquiry["attempt"]=_answer_attempt(inquiry,current[0],event.get("last_assistant_message"))
+            conn.execute("""UPDATE z_requests SET body=? WHERE project=? AND epoch=? AND revision=?""",
+                         (encode(request),state["project"],state["epoch"],state["revision"]))
+        missing=inquiry["attempt"]["missing"]
+    if not (host_gap or pending or unlisted or missing):
         return {}
     conn.execute("CREATE TABLE IF NOT EXISTS z_stop_once(token TEXT PRIMARY KEY)")
     if not conn.execute("INSERT OR IGNORE INTO z_stop_once VALUES(?)",(token,)).rowcount:
@@ -457,6 +531,11 @@ def _finish(conn,state,identity,event,live):
     if pending:
         reason += ("科研自检尚缺" + _numbers(pending) + "。重读最新用户原话和所指前文，逐项核对答复、"
                    "依据和遗漏。用本轮 inquiry 复核，已答部分勿重做。")
+    if unlisted:
+        reason += "从用户原话还原的交付比登记多 "+str(unlisted)+" 项，检查漏列或拆分差异。"
+    if missing:
+        reason += (_numbers(missing)+"约定原样保留的短句未在结束消息中找到。核对关键前提是否遗漏，"
+                   "已等义说明或依据已变就不必照抄。")
     return dict(decision="block", reason=reason + "只补原已授权且可安全继续的部分。"
                 "暂停、改目标、在途、受阻或需新授权就停。此提醒不授权任何操作。")
 
@@ -538,7 +617,14 @@ def respond(args, event, *, origin=None, steer=None, live=None):
                                AND provider=? AND session=?""",identity).fetchone()
         working=result["working"]
         lines=["项目接续信息，仅供核对，不改变授权。", "目标　"+_short(result["goal"])]
-        if working["plan_superseded"]:
+        phase=working.get("phase")
+        if phase:
+            from .view import phase_lines
+            lines.append("上次确认的阶段，仅供核对，本轮原话优先。依据　"+encode(_short(phase["source"])))
+            lines.extend(phase_lines(phase,limit=120))
+            if working["plan_superseded"]:
+                lines.append("初版计划待刷新")
+        elif working["plan_superseded"]:
             lines.extend(("初版计划待刷新", "当前关注　"+_short(result["focus"]),
                           "全项目决策　"+_short(working["latest_project_decision"]["text"])))
         else:
@@ -560,6 +646,8 @@ def respond(args, event, *, origin=None, steer=None, live=None):
                     lines.append("待核证据　"+_short(branch["return_when"]))
         if result.get("request",{}).get("mode")=="resume":
             lines.append("读取本项目 v10.pyz resume 的 working，核对用户修正、尚待复核的结果与返回主问题的条件。")
+            if not phase:
+                lines.append("没有已登记的现行阶段，先核对用户确认的项目原件。临时追问和模型提议不改写主线。")
             for label,field in (("在途","running"),("待核","check"),("待接管","reconciling")):
                 if result.get(field):
                     lines.append(label+"　"+"、".join(result[field][:4]))

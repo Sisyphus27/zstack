@@ -1,6 +1,7 @@
 """Calculate a fresh decision view on every read, including after a cold restart."""
 from graphlib import TopologicalSorter
 
+from .feedback import _short
 from .plan import encode
 from .semantics import comparison
 
@@ -129,14 +130,25 @@ def brief(state, name):
     return b
 
 
+def phase_lines(phase, *, limit=2048):
+    """Display registered phase values as quoted data on bounded, single lines."""
+    return [label+"　"+encode(_short(phase[field], limit)) for label,field in (
+        ("阶段目标","text"), ("当前问题","question"), ("未解分歧","tension"))]
+
+
 def render(status):
     """A decision-first resume. The full trace stays in history and status."""
     working=status.get("working") or {}
     request=status.get("request") or {}
     superseded=working.get("plan_superseded")
-    lines = ["研究目标　"+status["goal"], ("初版问题，待刷新　" if superseded else "当前问题　")+status["question"]]
+    phase=working.get("phase")
+    lines = ["研究目标　"+status["goal"]]
+    if phase:
+        lines.extend(phase_lines(phase))
+    if superseded or not phase:
+        lines.append(("初版问题，待刷新　" if superseded else "当前问题　")+status["question"])
     if status.get("focus") and (superseded or not request):
-        lines.append("正在深入　"+status["focus"])
+        lines.append(("原关注，待核　" if phase else "正在深入　")+status["focus"])
     if status.get("last_decision"):
         lines.append("上次决策　"+status["last_decision"])
     handoff = status.get("handoff")
@@ -170,7 +182,8 @@ def render(status):
             title = "结论待复核" if item.get("needs_review") else label
             scope = item.get("task") or "全项目"
             premise = "前提 "+item["premise"]+"　" if item.get("premise") else ""
-            lines.append(f"{title}　{scope}（版本 {item['revision']}）{item['text']}　"
+            body = encode(item["text"]) if "phase" in item else item["text"]
+            lines.append(f"{title}　{scope}（版本 {item['revision']}）{body}　"
                          f"{premise}影响 {item['impact']}　来源 {item['source']}")
     for candidate in status.get("candidates", []):
         lines.append(f"讨论候选待核　{candidate['finding']}")

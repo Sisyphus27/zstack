@@ -70,11 +70,12 @@ disable-model-invocation: true
 
 RESEARCH = "references/research.md"
 _RESEARCH_10_5 = "1bae79c3db1fccde0f74afedccfa7d3c01e399354ee77e0f02447a6d8a34d1eb"
+_RESEARCH_10_6 = "01fef454cf9fe1b7c943d5ceb0ea5803f010e4582fd40dc9d920432b4d956c4e"
 SOURCE = Path(__file__).resolve().parents[1] / "skills/z-mode"
 
 
 def _guide_plan(entry, prefix):
-    """First install, same bytes or the exact 10.5.0 guide for this home."""
+    """Only replace an exact released guide rendered for this home."""
     path = entry.parent / RESEARCH
     data = (SOURCE / RESEARCH).read_bytes().replace(b"<PSTACK_DIR>", prefix.encode())
     if path.resolve() != path:
@@ -83,7 +84,7 @@ def _guide_plan(entry, prefix):
     if old not in (None, data):
         prior = old.replace(prefix.encode(), b"<PSTACK_DIR>")
         if (prior.replace(b"<PSTACK_DIR>", prefix.encode()) != old or
-                sha256(prior).hexdigest() != _RESEARCH_10_5):
+                sha256(prior).hexdigest() not in (_RESEARCH_10_5, _RESEARCH_10_6)):
             raise ValueError("unexpected research guide: " + str(path))
     return path, data, old
 

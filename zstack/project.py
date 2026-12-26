@@ -257,10 +257,19 @@ def _inquiry_digest(ticket, *values):
     return hashlib.sha256(encode([ticket,*values]).encode()).hexdigest()
 
 
+def _inquiry_list(ticket, labels):
+    if not isinstance(labels,list) or not 1<=len(labels)<=_INQUIRY_ITEMS:
+        raise ValueError("invalid inquiry list")
+    digests=[_inquiry_digest(ticket," ".join(_inquiry_text(label,160).split())) for label in labels]
+    if len(set(digests))!=len(digests):
+        raise ValueError("duplicate inquiry item")
+    return digests
+
+
 def inquiry(package, ticket, payload):
     """Update a live turn's self-assessment without recording a decision."""
     from .auto import _local, _read
-    from .context import _inquiry_request, inquiry_status
+    from .context import _inquiry_request, inquiry_status, literal_fingerprint
     from .storage import transaction
 
     if not isinstance(payload,dict):
@@ -299,12 +308,7 @@ def inquiry(package, ticket, payload):
         elif held:
             raise ValueError("inquiry is held")
         elif action in ("items","add"):
-            labels=payload[action]
-            if not isinstance(labels,list) or not 1<=len(labels)<=_INQUIRY_ITEMS:
-                raise ValueError("invalid inquiry list")
-            digests=[_inquiry_digest(ticket," ".join(_inquiry_text(label,160).split())) for label in labels]
-            if len(set(digests))!=len(digests):
-                raise ValueError("duplicate inquiry item")
+            digests=_inquiry_list(ticket,payload[action])
             if action=="items":
                 if items and items!=digests:
                     raise ValueError("inquiry is already registered")
@@ -317,18 +321,33 @@ def inquiry(package, ticket, payload):
                 raise ValueError("too many inquiry items")
             assessment["items"]=items
         else:
-            scope=_inquiry_text(payload["scope"])
+            # This second enumeration comes from the request, not the item IDs.
+            # Different wording is expected. Only a cardinality gap is actionable.
+            if isinstance(payload["scope"],list):
+                scope=_inquiry_list(ticket,payload["scope"])
+                assessment["scope_count"]=len(scope)
+            else:
+                scope=_inquiry_text(payload["scope"])  # 10.6 clients
             reviews=payload["review"]
             if not isinstance(reviews,list) or not 1<=len(reviews)<=len(items):
                 raise ValueError("invalid inquiry review")
             updates={}
+            literals=dict(assessment.get("verbatim",{}))
             for review in reviews:
-                if not isinstance(review,list) or len(review)!=3:
+                if not isinstance(review,list) or len(review) not in (3,4):
                     raise ValueError("invalid review entry")
-                index,conclusion,basis=review
+                index,conclusion,basis=review[:3]
                 if type(index) is not int or not 1<=index<=len(items) or str(index) in updates:
                     raise ValueError("invalid review index")
                 updates[str(index)]=_inquiry_digest(ticket,_inquiry_text(conclusion),_inquiry_text(basis))
+                if len(review)==4:
+                    fields(review[3],("verbatim",))
+                    phrase=" ".join(_inquiry_text(review[3]["verbatim"],160).split())
+                    if len(phrase)<8:
+                        raise ValueError("expected a complete clause")
+                    literals[str(index)]=[len(phrase),literal_fingerprint(ticket,phrase)]
+            if literals:
+                assessment["verbatim"]=literals
             assessment["scope"]=_inquiry_digest(ticket,scope)
             assessment["reviewed"]={**reviewed,**updates}
 

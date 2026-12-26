@@ -96,10 +96,10 @@ class SyncTests(unittest.TestCase):
         for path, data in installed[0].items():
             self.assertEqual(data, installed[1][path], path)
 
-    def prior_guides(self):
+    def prior_guides(self, version="10.5.0"):
         home = self.profile("existing guides")
         self.run_install(home, "--sync")
-        old = original_file(self, "10.5.0", "skills/z-mode/references/research.md")
+        old = original_file(self, version, "skills/z-mode/references/research.md")
         old = old.replace(b"<PSTACK_DIR>", (home / ".pstack").as_posix().encode())
         guides = [home / client / "skills/z-mode/references/research.md"
                   for client in (".codex", ".gemini/config")]
@@ -117,6 +117,17 @@ class SyncTests(unittest.TestCase):
         self.assertEqual({p: p.read_bytes() for p in guides}, expected)
         self.assertEqual(json.loads(self.run_install(home, "--sync").splitlines()[-1]),
                          dict(updated, switched=0))
+
+    def test_sync_recognizes_unmodified_10_6_guides_only(self):
+        home, guides, old, expected = self.prior_guides("10.6.0")
+        guides[0].write_bytes(old+b"local")
+        with self.assertRaises(ValueError):
+            switch.switch(home)
+        self.assertEqual(guides[1].read_bytes(), old)
+        guides[0].write_bytes(old)
+        self.assertEqual(len(switch.switch(home)), 2)
+        self.assertEqual({p:p.read_bytes() for p in guides}, expected)
+        self.assertEqual(switch.switch(home), [])
 
     def test_guide_upgrade_preserves_concurrent_edits_and_rolls_back(self):
         home, guides, old, expected = self.prior_guides()

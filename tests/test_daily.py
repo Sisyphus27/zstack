@@ -467,6 +467,29 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(self.installed_codex(prompt="请执行",turn_id="late"),{})
         self.assertNotIn("observation",self.call("status"))
 
+    def test_explicit_rebind_uses_the_same_root_checks_as_first_explicit_binding(self):
+        self.thread()
+        self.cli("configure",extra=("--providers","codex","--with-stop","--apply"))
+        self.cli("watch")
+        hooks=self.root/".codex/hooks.json"
+        reviewed=hooks.read_bytes()
+        other="mcp:launch:other"
+        self.thread(other,native="other-session")
+        extra=("--to","second","--reason","explicit parent change")
+        before=self.db.read_bytes()
+        for name, attrs in (("child",dict(parent="main")),("fork",dict(fork='["prior"]')),
+                            ("elsewhere",dict(project="foreign")),("old",dict(archived=TURN))):
+            thread="mcp:launch:"+name
+            self.thread(thread,native=name,**attrs)
+            self.cli("rebind",parent=thread,extra=(*extra,"--apply"),code=1)
+        self.assertFalse(self.cli("rebind",parent=other,extra=extra)["applied"])
+        self.assertEqual(self.db.read_bytes(),before)
+        changed=self.cli("rebind",parent=other,extra=(*extra,"--apply"))
+        self.assertEqual((changed["bound_parent"],changed["epoch"],changed["changed_hooks"]),(other,2,[]))
+        self.assertEqual(hooks.read_bytes(),reviewed)
+        self.assertEqual(self.installed_codex(),{})
+        self.assertIn("hookSpecificOutput",self.installed_codex(session="other-session"))
+
     def test_rebind_keeps_reviewed_codex_command_and_rejects_old_session(self):
         self.thread()
         self.cli("configure",first=True,extra=("--apply",))

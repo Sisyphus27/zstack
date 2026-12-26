@@ -12,6 +12,7 @@ from .plan import encode, key
 from .project import _checked, seed
 from .record import overview
 from .storage import transaction
+from .view import phase_lines
 
 
 _ERRORS = (ValueError, OSError, sqlite3.Error, BadZipFile, KeyError, TypeError, RuntimeError)
@@ -77,8 +78,10 @@ def feedback(directory, parent, *, epoch=None):
         # Do not interpolate a notice: it can contain excerpts or a proposed task.
         request=status.get("request") or {}
         live=request and request.get("active",True)
-        lines = [label+"　"+_short(status[name])[:54] for label,name in (
-            ("目标","goal"), ("问题","question"), ("本轮" if live else "旧建议待核","next"))]
+        phase = (status.get("working") or {}).get("phase")
+        lines = phase_lines(phase, limit=36) if phase else [
+            "目标　"+_short(status["goal"])[:54], "问题　"+_short(status["question"])[:54]]
+        lines.append(("本轮" if live else "旧建议待核")+"　"+_short(status["next"])[:54])
         risks = []
         if status["uncertain"]:
             risks.append("回执待核，勿重跑")
