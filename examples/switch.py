@@ -73,7 +73,7 @@ _RESEARCH_10_5 = "1bae79c3db1fccde0f74afedccfa7d3c01e399354ee77e0f02447a6d8a34d1
 SOURCE = Path(__file__).resolve().parents[1] / "skills/z-mode"
 
 
-def research_guide(entry, prefix):
+def _guide_plan(entry, prefix):
     """First install, same bytes or the exact 10.5.0 guide for this home."""
     path = entry.parent / RESEARCH
     data = (SOURCE / RESEARCH).read_bytes().replace(b"<PSTACK_DIR>", prefix.encode())
@@ -85,6 +85,11 @@ def research_guide(entry, prefix):
         if (prior.replace(b"<PSTACK_DIR>", prefix.encode()) != old or
                 sha256(prior).hexdigest() != _RESEARCH_10_5):
             raise ValueError("unexpected research guide: " + str(path))
+    return path, data, old
+
+
+def research_guide(entry, prefix):
+    path, data, _ = _guide_plan(entry, prefix)
     return path, data
 
 
@@ -119,41 +124,37 @@ def switch(home, dry=False):
         if not path.exists():
             continue
         raw=check_launcher(path,prefix,target)
-        guide,content=research_guide(path,prefix)
-        if not guide.exists():
-            guides[guide]=content
+        guide,content,prior=_guide_plan(path,prefix)
+        if prior!=content:
+            guides[guide]=(prior,content)
         if raw is None or raw==target:
             continue
-        todo[path]=raw
-    # Count affected launchers even if only a missing reference needs repair.
+        todo[path]=(raw,target)
+    # A missing or outdated guide counts even when the launcher is current.
     affected=list(todo)
     affected.extend(p.parent.parent/"SKILL.md" for p in guides if p.parent.parent/"SKILL.md" not in todo)
     if dry:
         return affected
+    changes={**guides,**todo}
     changed=[]
-    added=[]
     try:
-        for path,content in guides.items():
-            path.parent.mkdir(exist_ok=True)
-            if path.resolve()!=path:
-                raise ValueError("linked guide")
-            with path.open("xb") as f:
-                added.append(path)
-                f.write(content)
-        for path,old in todo.items():
-            if _checked(path)!=old:
+        for path,(old,content) in changes.items():
+            if path.resolve()!=path or _checked(path)!=old:
                 raise ValueError("skill changed during preflight")
-            _write(path,target)
+            if old is None:
+                path.parent.mkdir(exist_ok=True)
+                with path.open("xb") as f:
+                    f.write(content)
+            else:
+                _write(path,content)
             changed.append(path)
-        if not all(_checked(p)==target for p in changed):
+        if not all(_checked(p)==changes[p][1] for p in changed):
             raise ValueError("switch not confirmed")
     except BaseException:
         for path in reversed(changed):
-            if _checked(path)==target:
-                _write(path,todo[path])
-        for path in reversed(added):
-            if _checked(path)==guides[path]:
-                path.unlink()
+            old,content=changes[path]
+            if _checked(path)==content:
+                _write(path,old)
         raise
     return affected
 
