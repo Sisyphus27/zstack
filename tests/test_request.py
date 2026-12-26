@@ -97,6 +97,52 @@ class Requests(unittest.TestCase):
         self.d.hook(prompt="继续",turn_id="resume-after-completion-status")
         self.assertEqual(self.d.call("status")["available"],["baseline"])
 
+    def test_directives_are_not_names_or_intermediate_steps(self):
+        for prompt in ("请验证 Stop 回调。", "那你先验证一下，T3 上的 Codex 能不能正常使用这个 Stop 回调。",
+                       "请验证数据表是否完整。", "请测试程序能否正常读取配置。",
+                       "请测试 pause 事件。", "请修改 stop.py", "please fix Stop hook",
+                       "我想搞清楚引入新预测信号究竟值不值得，帮我把这项分析做完。",
+                       "先分析误差，再把分仓决策做完，并核对结果。",
+                       "先核对观测单位，然后完成分组验证", "先判断原因，再修复并验证，别部署",
+                       "那你就直接开始改吧，改完之后做一次完整的端到端测试。我还想知道之前的能力借鉴过来了吗"):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(classify(prompt),"execute")
+        for prompt in ("stop", "please stop now", "pause the run", "先暂停", "先停一下",
+                       "stop processing the data", "请现在 stop working", "这项工作先停",
+                       "请执行。Stop!", "请修复，先停止", "请 stop 这个任务"):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(classify(prompt),"pause")
+        for prompt in ("Stop hook 怎么工作？", "解释 pause 的语义", "stop.py 的用途是什么",
+                       "停止按钮有什么用？", "研究一下什么条件会使执行停止。",
+                       "请说明 Stop 回调", "Stop 回调触发了吗？", "how does stop work?"):
+            with self.subTest(prompt=prompt):
+                self.assertNotIn(classify(prompt), ("pause","execute"))
+        for prompt in ("先分析误差，再决定是否部署", "先分析，再把模型改好可以吗？",
+                       "他说，帮我把这项分析做完", "我想知道，如果可行，再执行",
+                       "先分析，如果合适再执行", "先分析，再做方案，等我批准",
+                       "我举个例子，先分析，再执行", "我想知道你说过，帮我把这项分析做完",
+                       "我想举一个例子，帮我执行程序", "我想转述原话，帮我修改文件",
+                       "请执行。先别执行", "只分析误差，帮我把这项分析做完",
+                       "请部署，能不能？", "请先验证，可以吗？", "请验证是否部署？", "请部署 app.py 吗？",
+                       "先分析以前说过的建议，再验证", "先分析，再看要不要做"):
+            with self.subTest(prompt=prompt):
+                self.assertNotEqual(classify(prompt),"execute")
+        self.assertEqual(classify("目标改成只核对可行性，先不要做后续实验。"),"investigate")
+        self.assertEqual(classify("请你先分析误差，再做完核对。"),"execute")
+        self.assertEqual(classify("请验证停止回调。"),"execute")
+
+    def test_investigation_does_not_stop_at_the_first_finding(self):
+        reply=self.d.hook(prompt="帮我分析未来需求输入应该是什么",turn_id="analysis")
+        guidance=reply["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("只读",guidance)
+        self.assertNotIn("建议即停",guidance)
+        self.assertIn("本轮",guidance)
+        self.assertIn("references/research.md",guidance)
+        self.assertFalse(self.d.call("status")["available"])
+        for n,q in enumerate(("进度怎么样","请暂停")):
+            message=self.d.hook(prompt=q,turn_id="short"+str(n))
+            self.assertNotIn("references/research.md",message["hookSpecificOutput"]["additionalContext"])
+
     def test_plan_update_keeps_callback_work_gate_until_new_enrollment(self):
         d=self.d
         self.assertTrue(d.hook(prompt="先暂停",turn_id="paused"))

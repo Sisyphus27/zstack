@@ -1,4 +1,4 @@
-"""Upgrade known z-mode launchers only, leaving other rules and tools intact."""
+"""Upgrade known z-mode launchers and install the accompanying on-demand guide."""
 import argparse
 from pathlib import Path
 import sys
@@ -53,6 +53,33 @@ disable-model-invocation: true
 """
 
 
+V10_4_1 = """---
+name: z-mode
+description: 主控接续
+disable-model-invocation: true
+---
+
+可信 v10 绑定项目换主控，根目录跑一次 `python3 -B .zstack/v10.pyz resume`（Windows 用 `py -3 -B`）。已跑复用，失败停该项。账本与 AGENTS.md 或原件冲突，依核实的现行定义与本轮要求。接续缺口核停点/原件。
+
+答复不附交接协议。单问/小改直办，科研讨论只读核证。
+进度不扩权。问因附证，方案附取舍/验收，审查报复现。接续核授权/在途。
+其余不论绑定先读[映射](harness-t3.md)、[覆写](overlay.md)。
+仅复杂工程或点名剧本再读 `<PSTACK_DIR>/skills/poteto-mode/SKILL.md` 及匹配剧本，先列待办。
+"""
+
+RESEARCH = "references/research.md"
+SOURCE = Path(__file__).resolve().parents[1] / "skills/z-mode"
+
+
+def research_guide(entry, prefix):
+    """First install or an exact match. Never replace a custom local reference."""
+    path = entry.parent / RESEARCH
+    data = (SOURCE / RESEARCH).read_bytes().replace(b"<PSTACK_DIR>", prefix.encode())
+    if path.resolve() != path or _checked(path) not in (None, data):
+        raise ValueError("unexpected research guide: " + str(path))
+    return path, data
+
+
 def check_launcher(path, prefix, target):
     """Preflight the same launcher templates for full and launcher-only installs."""
     if path.resolve() != path:
@@ -66,7 +93,7 @@ def check_launcher(path, prefix, target):
             text = text.replace(local.replace("/", "\\"), local)
         known = (OLD.replace("<PSTACK_DIR>", prefix), V10A5.replace("<PSTACK_DIR>", prefix),
                  V10_1A6.replace("<PSTACK_DIR>", prefix), V10_3_1.replace("<PSTACK_DIR>", prefix),
-                 target.decode("utf-8"))
+                 V10_4_1.replace("<PSTACK_DIR>", prefix), target.decode("utf-8"))
         if text not in {template.rstrip("\n") for template in known}:
             raise ValueError("unexpected version or custom edits: " + str(path))
     return raw
@@ -74,22 +101,37 @@ def check_launcher(path, prefix, target):
 
 def switch(home, dry=False):
     home=Path(home).expanduser().resolve()
-    new=(Path(__file__).resolve().parents[1]/"skills/z-mode/SKILL.md").read_text(encoding="utf-8")
+    new=(SOURCE/"SKILL.md").read_text(encoding="utf-8")
     prefix=(home/".pstack").as_posix()
     target=new.replace("<PSTACK_DIR>",prefix).encode()
     todo={}
+    guides={}
     for directory in (".codex/skills", ".gemini/config/skills", ".gemini/skills"):
         path=home/directory/"z-mode/SKILL.md"
         if not path.exists():
             continue
         raw=check_launcher(path,prefix,target)
+        guide,content=research_guide(path,prefix)
+        if not guide.exists():
+            guides[guide]=content
         if raw is None or raw==target:
             continue
         todo[path]=raw
+    # Count affected launchers even if only a missing reference needs repair.
+    affected=list(todo)
+    affected.extend(p.parent.parent/"SKILL.md" for p in guides if p.parent.parent/"SKILL.md" not in todo)
     if dry:
-        return list(todo)
+        return affected
     changed=[]
+    added=[]
     try:
+        for path,content in guides.items():
+            path.parent.mkdir(exist_ok=True)
+            if path.resolve()!=path:
+                raise ValueError("linked guide")
+            with path.open("xb") as f:
+                added.append(path)
+                f.write(content)
         for path,old in todo.items():
             if _checked(path)!=old:
                 raise ValueError("skill changed during preflight")
@@ -101,8 +143,11 @@ def switch(home, dry=False):
         for path in reversed(changed):
             if _checked(path)==target:
                 _write(path,todo[path])
+        for path in reversed(added):
+            if _checked(path)==guides[path]:
+                path.unlink()
         raise
-    return changed
+    return affected
 
 
 if __name__=="__main__":

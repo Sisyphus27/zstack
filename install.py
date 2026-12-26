@@ -16,6 +16,7 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parent
 VENDOR = ROOT / "vendor/pstack"
 SKILL = ROOT / "skills/z-mode"
+SKILL_FILES = ("references/research.md", "SKILL.md", "harness-t3.md", "overlay.md", "aris.md", "aris_check.py")
 RUNTIME_FILES = {"__init__.py", "__main__.py", "bridge.py", "intake.py", "local_t3.py", "executor.py",
                  "plan.py", "runtime.py", "storage.py", "view.py", "station.py",
                  "semantics.py", "journal.py", "project.py", "record.py", "auto.py", "monitor.py", "feedback.py", "observe.py", "context.py"}
@@ -233,6 +234,8 @@ def check_routes(sources, originals):
     """Require a local destination for each route before deploying or accepting an upgrade."""
     docs = {name: data.decode() for name, data in sources.items() if name.endswith(".md")}
     entry, host, overlay = (docs[name] for name in ("SKILL.md", "harness-t3.md", "overlay.md"))
+    if "(references/research.md)" not in entry or not docs.get("references/research.md"):
+        raise ValueError("主控入口缺少科研方法")
     root = "skills/poteto-mode"
     mode = originals[f"{root}/SKILL.md"].decode()
     worker = originals[f"{root}/worker.md"].decode()
@@ -371,7 +374,7 @@ def install_runtime(home, dry_run):
 
 def sync(home, dry_run):
     """Upgrade an existing pair of launchers and verify installed bytes offline."""
-    from examples.switch import switch
+    from examples.switch import RESEARCH, research_guide, switch
     from zstack import __version__
 
     entries = [home / d / "z-mode/SKILL.md" for d in
@@ -381,7 +384,7 @@ def sync(home, dry_run):
     source = ROOT / "zstack"
     if {p.name for p in source.glob("*.py")} != RUNTIME_FILES:
         raise ValueError("运行时源码文件与发布清单不一致")
-    print("仅同步独立运行时和 z-mode/SKILL.md。常驻规则、映射、覆写、快捷方式需完整安装，项目包另行更新。")
+    print("仅同步独立运行时和 z-mode/SKILL.md 及其科研参考。常驻规则、映射、覆写、快捷方式需完整安装，项目包另行更新。")
     pending = switch(home, dry=True)
     install_runtime(home, dry_run)
     if dry_run:
@@ -393,6 +396,10 @@ def sync(home, dry_run):
     expected = template.replace("<PSTACK_DIR>", (home / ".pstack").as_posix()).encode()
     if not all(p.read_bytes() == expected for p in entries):
         raise ValueError("主控入口复核失败")
+    for p in entries:
+        guide, content = research_guide(p, (home / ".pstack").as_posix())
+        if guide.read_bytes() != content:
+            raise ValueError("科研参考复核失败")
     runtime = home / ".zstack/runtime/zstack"
     hashes = {}
     for name in sorted(RUNTIME_FILES):
@@ -402,6 +409,7 @@ def sync(home, dry_run):
         hashes[name] = hashlib.sha256(data).hexdigest()
     # A portable fingerprint excludes user-specific paths.
     hashes["SKILL.md"] = hashlib.sha256(template.encode()).hexdigest()
+    hashes[RESEARCH] = hashlib.sha256((SKILL / RESEARCH).read_bytes()).hexdigest()
     digest = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
     print(json.dumps(dict(version=__version__, launchers=["codex", "gemini"],
                           switched=len(changed), modules=len(RUNTIME_FILES), sha256=digest)))
@@ -674,7 +682,7 @@ def main():
     mode.add_argument("--runtime", action="store_true",
                       help="仅安装独立 Python 运行时，不修改客户端配置或数据库")
     mode.add_argument("--sync", action="store_true",
-                      help="仅升级并核对独立运行时和已安装的标准 z-mode/SKILL.md，不更新其余规则或项目包")
+                      help="升级并核对独立运行时、标准主控入口及科研参考，不更新其余规则或项目包")
     mode.add_argument("--check", action="store_true", help="只读比较上游 main")
     mode.add_argument("--accept", metavar="COMMIT", help="仅将上游完整提交同步到 vendor/pstack")
     args = parser.parse_args()
@@ -687,8 +695,7 @@ def main():
         install_runtime(args.home.expanduser().resolve(), args.dry_run)
         return
     pin, files = local_files()
-    sources = {name: (SKILL / name).read_bytes()
-               for name in ("SKILL.md", "harness-t3.md", "overlay.md", "aris.md", "aris_check.py")}
+    sources = {name: (SKILL / name).read_bytes() for name in SKILL_FILES}
     if args.check or args.accept:
         upstream(pin, files, sources, args.accept, args.dry_run)
     else:

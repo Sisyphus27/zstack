@@ -131,6 +131,64 @@ def _work(conn,state,entry,note):
     note("work",name,dict(entry,stop=spec["expected"]))
 
 
+def deliveries(conn, state, request):
+    """Return only the current input's host-registered evidence obligations."""
+    if not request or not request.get("ref"):
+        return {}
+    rows = conn.execute("""SELECT task,kind,detail FROM events WHERE project=? AND revision=? AND epoch=?
+                           AND seq>? AND kind IN ('delivery','amended','baseline') ORDER BY seq""",
+                        (state["project"],state["revision"],state["epoch"],request["after"]))
+    result = {}
+    for name, kind, raw in rows:
+        if kind=="baseline":
+            result.clear()
+            continue
+        item = json.loads(raw)
+        if kind=="amended":
+            for affected in item["affected"]:
+                result.pop(affected,None)
+        elif item["request"]==request["ref"]:
+            result[name] = item["status"]
+    return result
+
+
+def _delivery(conn, state, entry, note):
+    """Host only, like work. No grant, dispatch, change of hypothesis or tool execution."""
+    from .context import _request
+    from .plan import compare
+    fields(entry, ("kind","request","task","status","source"), ("facts",))
+    request = _request(conn,state)
+    if (not request or not request.get("anchor") or request["mode"]!="execute"
+            or entry["request"]!=request.get("ref")):
+        raise ValueError("no matching live user request")
+    name = key(entry["task"])
+    spec = index(state).get(name)
+    if not spec or spec["kind"]!="probe":
+        raise ValueError("expected an evidence task")
+    source = key(entry["source"])
+    status = entry["status"]
+    prior = deliveries(conn,state,request).get(name)
+    if status=="open":
+        if prior or not source.startswith("user:") or not source[5:]:
+            raise ValueError("expected a new host-verified user reference")
+    elif status in ("verified","blocked","withdrawn"):
+        if prior!="open" or source.lower().startswith("t3:"):
+            raise ValueError("expected an open delivery and independent receipt")
+    else:
+        raise ValueError("unknown delivery status")
+    if status=="verified":
+        facts = entry.get("facts")
+        checks = spec["checks"]
+        if (not source.startswith("checker:") or not source[8:]
+                or not isinstance(facts,dict) or facts.keys()!=checks.keys()
+                or len(encode(facts).encode())>65536 or compare(checks,facts)[0]):
+            raise ValueError("complete independently verified facts required")
+        # A valid negative result also completes a research question.
+    elif "facts" in entry:
+        raise ValueError("only verified evidence may include facts")
+    note("delivery",name,entry)
+
+
 def _scope(conn,state,task):
     from .context import _request, permitted
     return permitted(work_state(conn,state),_request(conn,state),task)
@@ -255,6 +313,8 @@ def working_view(result,specs,project_decision=None):
     selected=select_delegations(result)
     active=[row for row in result["tasks"] if row["state"] in
             ("running","review","held","missing","reconciling")]
+    due=(result.get("request") or {}).get("outstanding",())
+    active.extend(r for r in result["tasks"] if r["id"] in due and r not in active)
     focus=active or [r for r in result["tasks"] if r["id"]==result["default_task"]]
     managed=0
     unmanaged=dict(active=0,failed=0,completed=0)
@@ -404,6 +464,8 @@ def _disposition(conn, state, entry, note):
 
 
 def _record(conn, state, entry, note):
+    if isinstance(entry,dict) and entry.get("kind")=="delivery":
+        return _delivery(conn,state,entry,note)
     if isinstance(entry,dict) and entry.get("kind")=="work":
         return _work(conn,state,entry,note)
     if isinstance(entry,dict) and entry.get("kind")=="delegation":

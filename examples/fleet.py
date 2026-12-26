@@ -400,7 +400,8 @@ def main():
     switch = sub.add_parser("rebind")
     migrate = sub.add_parser("migrate-hooks")
     migrate.add_argument("--apply",action="store_true")
-    from examples.daily import handoff_options
+    from examples.daily import handoff_options, stop_options
+    stop_options(migrate)
     handoff_options(switch)
     switch.add_argument("--parent",required=True)
     for command in (enroll,check,switch,migrate):

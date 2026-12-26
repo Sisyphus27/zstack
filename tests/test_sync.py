@@ -93,6 +93,20 @@ class SyncTests(unittest.TestCase):
         for path, data in installed[0].items():
             self.assertEqual(data, installed[1][path], path)
 
+    def test_missing_reference_is_previewed_and_custom_reference_is_not_overwritten(self):
+        home = self.profile("research")
+        self.run_install(home, "--sync")
+        reference = home / ".codex/skills/z-mode/references/research.md"
+        installed = reference.read_bytes()
+        reference.unlink()
+        self.assertIn("计划切换 1 个入口",self.run_install(home, "--sync", "--dry-run"))
+        self.assertFalse(reference.exists())
+        self.run_install(home, "--sync")
+        self.assertEqual(reference.read_bytes(), installed)
+        reference.write_bytes(b"local")
+        self.run_install(home, "--sync", ok=False)
+        self.assertEqual(reference.read_bytes(), b"local")
+
     def test_refuse_missing_or_custom_launchers_before_writing(self):
         self.run_install(self.root, "--sync", ok=False)
         self.assertFalse((self.root / ".zstack").exists())

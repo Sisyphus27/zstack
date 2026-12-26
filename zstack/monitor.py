@@ -50,6 +50,10 @@ def current(conn, state, *, now=None):
     obs["contexts"] = [dict(provider=r[0],emitted_at=r[1]) for r in conn.execute(
         "SELECT provider,max(emitted_at) FROM z_context WHERE project=? AND epoch=? GROUP BY provider",
         (state["project"],state["epoch"]))]
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='z_hook_receipts'").fetchone():
+        obs["hooks"] = [dict(row) for row in conn.execute(
+            """SELECT provider,event,outcome,at,calls FROM z_hook_receipts
+               WHERE project=? AND epoch=? ORDER BY provider,event""",(state["project"],state["epoch"]))]
     return obs
 
 
@@ -257,7 +261,8 @@ def health(status):
                 observation=obs.get("status","not_configured"),as_of=obs.get("as_of"),
                 issues=obs.get("issues",[]),children=counts,guard_execution=obs.get("guard_execution",False),
                 required_provider=obs.get("required_provider"),context_current=obs.get("context_current"),
-                callback_outputs=obs.get("contexts",[]),priority=status["feedback"]["priority"])
+                callback_outputs=obs.get("contexts",[]),hook_receipts=obs.get("hooks",[]),
+                priority=status["feedback"]["priority"])
 
 
 def bind_handoff(conn, state, previous, parent):

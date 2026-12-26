@@ -247,6 +247,12 @@ class InstallTests(unittest.TestCase):
             self.assertIn("答复不附交接协议", light)
             self.assertIn("(harness-t3.md)", guards)
             self.assertIn("(overlay.md)", guards)
+            self.assertIn("(references/research.md)", guards)
+            guide = (folder / "references/research.md").read_text(encoding="utf-8")
+            for name in ("model-the-domain", "explain-the-number", "attack-the-premise"):
+                path = mode.parent / ("principle-" + name) / "SKILL.md"
+                self.assertIn(path.as_posix(), guide)
+                self.assertTrue(path.is_file())
             self.assertNotIn("poteto-mode", light + guards)
             self.assertIn(f"{mode.as_posix()}/SKILL.md", engineering)
             self.assertIn("匹配剧本，先列待办", engineering)
@@ -279,6 +285,7 @@ class InstallTests(unittest.TestCase):
     def test_rule_budget(self):
         total = sum(path.stat().st_size for path in (ROOT / "skills/z-mode").glob("*.md"))
         self.assertLessEqual(total, 5_613)
+        self.assertLessEqual((ROOT / "skills/z-mode/references/research.md").stat().st_size, 1_800)
 
     def test_deployed_aris_guide_documents_preflight_arguments(self):
         self.install()
@@ -766,8 +773,7 @@ class InstallTests(unittest.TestCase):
 
     def test_routes_allow_prose_containing_previously_reserved_words(self):
         _, originals = install.local_files()
-        sources = {name: (install.SKILL / name).read_bytes()
-                   for name in ("SKILL.md", "harness-t3.md", "overlay.md", "aris.md", "aris_check.py")}
+        sources = {name: (install.SKILL / name).read_bytes() for name in install.SKILL_FILES}
         sources["overlay.md"] += "\n不凭先前诊断复用执行者。\n".encode()
         host = sources["harness-t3.md"]
         host = host.replace(b"Goal", b"Use STOP in prose.\nGoal", 1)

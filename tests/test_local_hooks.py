@@ -58,6 +58,45 @@ class HookTests(unittest.TestCase):
         self.assertFalse(self.configure(remove=True, apply=True)["applied"])
         self.assertEqual(list(self.home.iterdir()), [])
 
+    def test_stop_is_separate_opt_in_preserved_on_rebind_and_removed_by_exact_match(self):
+        self.codex.parent.mkdir()
+        original = {"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo unrelated"}]}]}}
+        self.codex.write_text(json.dumps(original),encoding="utf-8")
+        self.configure(apply=True)
+        before = self.codex.read_bytes()
+        self.assertEqual(json.loads(before)["hooks"]["Stop"], original["hooks"]["Stop"])
+        self.assertFalse(self.configure(stop=True)["applied"])
+        self.assertEqual(self.codex.read_bytes(),before)
+        self.assertTrue(self.configure(stop=True,apply=True)["applied"])
+        groups = json.loads(self.codex.read_bytes())["hooks"]
+        self.assertEqual(groups["Stop"][0],original["hooks"]["Stop"][0])
+        self.assertEqual(groups["Stop"][1]["hooks"][0]["command"],self.commands["codex"]+" --stop")
+        self.assertFalse(self.configure(apply=True)["applied"])
+        self.assertFalse(self.configure(stop=True,apply=True)["applied"])
+        new = self.commands["codex"]+" --new"
+        with local_hooks.stage(self.root,{"codex":new},apply=True,
+                               previous=lambda p: (self.commands[p],)) as result:
+            self.assertTrue(result["applied"])
+        after=json.loads(self.codex.read_bytes())["hooks"]
+        self.assertEqual(after["Stop"][1]["hooks"][0]["command"],new+" --stop")
+        local_hooks.configure(self.root,{"codex":new},apply=True,stop=False)
+        self.assertEqual(json.loads(self.codex.read_bytes())["hooks"]["Stop"],original["hooks"]["Stop"])
+        local_hooks.configure(self.root,{"codex":new},apply=True,stop=True)
+        local_hooks.configure(self.root,{"codex":new},apply=True,remove=True)
+        self.assertEqual(json.loads(self.codex.read_bytes()),original)
+
+    def test_removing_stop_never_installs_or_rewrites_other_events(self):
+        self.assertEqual(self.configure(stop=False,apply=True),
+                         dict(action="remove-stop",applied=False,changed=[]))
+        self.assertFalse(self.codex.exists() or self.anti.exists())
+        local_hooks.configure(self.root,{"codex":self.commands["codex"]},stop=True,apply=True)
+        partial=json.loads(self.codex.read_bytes())
+        del partial["hooks"]["PostToolUse"]
+        self.codex.write_text(json.dumps(partial),encoding="utf-8")
+        self.assertTrue(self.configure(stop=False,apply=True)["applied"])
+        self.assertEqual(list(json.loads(self.codex.read_bytes())["hooks"]),["UserPromptSubmit"])
+        self.assertFalse(self.anti.exists())
+
     def test_unrelated_keys_handlers_and_newlines_survive(self):
         old = {"hooks":{"PostToolUse":[{"matcher":"test", "hooks":[{"type":"command","command":"local"}]}],
                         "Stop":[]}, "other":"原有配置"}

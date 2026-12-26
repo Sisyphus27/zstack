@@ -288,15 +288,15 @@ def _turn_inputs(db, parent, run, raw, item_columns):
     return inputs
 
 
-def callback_input(db, parent, provider, raw):
-    """Match the latest input of the current native run and identify a verified steer."""
+def _current_input(db, parent, provider):
+    """Latest input of the current native run. Text never leaves the adapter."""
     from .observe import _columns
     if (not {"thread_id","run_id","ordinal","status","provider","provider_thread_id","payload_json"}
             <= _columns(db,"runs")
             or not {"thread_id","active_provider_thread_id"} <= _columns(db,"threads")
             or not {"thread_id","run_id","role","streaming","message_id","payload_json"}
             <= _columns(db,"messages")):
-        return "unknown", None
+        return None
     rows=db.execute("""
         SELECT r.run_id,r.status,r.provider,r.provider_thread_id=t.active_provider_thread_id,
                CASE WHEN length(CAST(r.payload_json AS BLOB))<=131072 THEN r.payload_json END, r.ordinal
@@ -304,15 +304,52 @@ def callback_input(db, parent, provider, raw):
         WHERE r.thread_id=? ORDER BY r.ordinal DESC LIMIT 2""",(parent,)).fetchall()
     if (not rows or type(rows[0][5]) is not int or rows[0][5] < 0
             or len(rows) > 1 and (rows[0][5] == rows[1][5] or rows[0][0] == rows[1][0])):
-        return "unknown", None
+        return None
     run, phase, driver, active, payload, _ = rows[0]
     if driver != provider or not active or phase not in _ACTIVE:
-        return "unknown", None
+        return None
     inputs = _turn_inputs(db, parent, run, payload, _columns(db, "turn_items"))
     ordinal, origin, text = inputs[-1]
+    return run, phase, ordinal, origin, text
+
+
+def callback_input(db, parent, provider, raw):
+    """Match the latest input of the current native run and identify a verified steer."""
+    current = _current_input(db, parent, provider)
+    if not current:
+        return "unknown", None
+    _, _, ordinal, origin, text = current
     if origin == "user" and (not isinstance(raw, str) or raw.strip() != text.strip()):
         return "unknown", None
     return origin, ordinal
+
+
+def active_user_input(db, parent, *, ending):
+    """For callbacks without a user prompt. At Stop also check outstanding work."""
+    from .observe import _columns
+    current = _current_input(db, parent, "codex")
+    if not current or not _INPUT_COLUMNS <= _columns(db, "turn_items"):
+        return None
+    run, phase, ordinal, origin, text = current
+    if phase != "running" or origin != "user":
+        return None
+    if not ending:
+        return run, ordinal, text.strip()
+    if not {"thread_id","resolved_at"} <= _columns(db, "runtime_requests"):
+        return None
+    if db.execute("""SELECT 1 FROM orchestration_v2_projection_runtime_requests
+                     WHERE thread_id=? AND resolved_at IS NULL LIMIT 1""", (parent,)).fetchone():
+        return None
+    if db.execute("""SELECT 1 FROM orchestration_v2_projection_runs
+                     WHERE thread_id=? AND run_id<>? AND completed_at IS NULL LIMIT 1""",
+                  (parent,run)).fetchone():
+        return None
+    if db.execute("""SELECT 1 FROM orchestration_v2_projection_turn_items
+                     WHERE thread_id=? AND run_id=? AND type NOT IN ('assistant_message','reasoning','hook')
+                     AND status IN ('queued','preparing','starting','pending','running','waiting')
+                     LIMIT 1""",(parent,run)).fetchone():
+        return None
+    return run, ordinal, text.strip()
 
 
 def callback_origin(db, parent, provider, raw):

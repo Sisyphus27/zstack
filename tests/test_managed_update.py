@@ -31,8 +31,7 @@ class ManagedUpdateTests(unittest.TestCase):
         self.backup = self.base / "backup"
         with redirect_stdout(StringIO()):
             _, originals = install.local_files()
-            sources = {n: (install.SKILL / n).read_bytes() for n in
-                       ("SKILL.md", "harness-t3.md", "overlay.md", "aris.md", "aris_check.py")}
+            sources = {n: (install.SKILL / n).read_bytes() for n in install.SKILL_FILES}
             install.install(self.home, originals, sources, False, provider_repair=False)
             install.sync(self.home, False)
         seed = self.base / "seed.zip"
@@ -156,6 +155,9 @@ class ManagedUpdateTests(unittest.TestCase):
     def test_10_4_0_managed_upgrade_accepts_only_exact_predecessor(self):
         self.check_managed_upgrade("10.4.0")
 
+    def test_10_4_1_managed_upgrade_accepts_only_exact_predecessor(self):
+        self.check_managed_upgrade("10.4.1")
+
     def check_managed_upgrade(self, version):
         code=original_runtime(self,version)
         mapping=original_file(self,version,"skills/z-mode/harness-t3.md")
@@ -163,6 +165,8 @@ class ManagedUpdateTests(unittest.TestCase):
         prefix=(self.home/".pstack").as_posix().encode()
         for client in (".codex/skills",".gemini/config/skills"):
             path=self.home/client/"z-mode"
+            (path/"references/research.md").unlink()
+            (path/"references").rmdir()
             (path/"harness-t3.md").write_bytes(mapping.replace(b"<PSTACK_DIR>",prefix))
             (path/"SKILL.md").write_bytes(launcher.replace(b"<PSTACK_DIR>",prefix))
         runtime=self.module.parent
@@ -184,7 +188,8 @@ class ManagedUpdateTests(unittest.TestCase):
             self.update()
         installed.write_bytes(mapping.replace(b"<PSTACK_DIR>",prefix))
         result=self.update()
-        self.assertEqual((result["version"],result["pending"]),("10.4.1",0))
+        self.assertEqual((result["version"],result["pending"]),(managed_update.__version__,0))
+        self.assertIn(b"principle-model-the-domain", (installed.parent/"references/research.md").read_bytes())
         self.assertIn(b"agent-transcripts/",installed.read_bytes())
         self.assertEqual(self.db.read_bytes(),ledger)
 

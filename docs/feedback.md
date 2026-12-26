@@ -1,6 +1,6 @@
 # 第三阶段　自动观测与主线反馈
 
-`10.4.1` 沿用既有部署方式。T3 继续运行原客户端。观测器只读本机 T3 投影，在项目账本的独立表保存逐轮线索。只有明确启用时才开始，默认不安装常驻进程，不给任何线程发消息。
+`10.5.0` 沿用既有部署方式。T3 继续运行原客户端。观测器只读本机 T3 投影，在项目账本的独立表保存逐轮线索。只有明确启用时才开始，默认不安装常驻进程，不给任何线程发消息。
 
 ## 哪些环节能验证
 
@@ -99,6 +99,33 @@ python -B -m examples.fleet migrate-hooks --directory "$ROOT"
 
 在隔离项目做换任回归时，分别记录 Codex `hooks/list` 对本项目 `userPromptSubmit` 和 `postToolUse` 返回的 `currentHash` 与 `trustStatus`。比较迁移后、计划换版后和换主线程后的结果。指纹相同只能证明定义稳定。核实自动反馈还须检查信任状态、回调输出和下方接收试验。
 - 撤销时先停观察进程。使用原参数执行 configure --remove，预览后加 --apply。仅删除精确匹配的处理器。再用 `python -B -m examples.migrate_project "$ROOT" --rollback "$NEW_PRIVATE_DIR"` 预览，确认游标和文件仍匹配后加 --apply。不会删除账本或观测记录。
+
+### 科研交付与结束检查
+
+开放研究使用[科研方法](../skills/z-mode/references/research.md)。入口借鉴 [RStack 的科研流程](https://github.com/taixuann/rstack/blob/7e282c9170e6a5e457961c53c925879a68468674/skills/research-mode/SKILL.md#L12-L48)。本地 PStack 提供建模、数字解释和反复失败时检查前提的原件。单问、查进度或暂停无需展开研究。讨论只读。只完成分析中的一步时，回到本轮要支持的决定。新证据足以改变判断就先向用户说明，并在原授权内继续。
+
+Codex 默认保留两条日常回调。独立项目在上面的 `daily configure` 或 `daily migrate-hooks` 加 `--with-stop`。已登记项目在空闲时使用 `fleet migrate-hooks --directory "$ROOT" --with-stop`，确认当前观察程序已升级。均先预览，获准后加 `--apply`，通过官方 `/hooks` 单独核对本项目 Stop。使用 `--without-stop` 撤除它，普通迁移和换任保留原选择。命令为同一 `daily.py hook` 加 `--stop`，仅接收 Stop。Antigravity 不变。
+
+宿主核实本轮用户原话后，已有的本轮 `work` 登记只要是可推进的证据任务，就能参与结束检查，无需重复登记。没有受管派发的本地研究可由宿主按下面方式登记 `delivery`。它不签发派单、工具权限或外部操作，也不把旧任务自动绑定到新请求。无登记时放行。原件核验由项目核验器完成。同一用户的完全访问进程依然可以伪造本地记录，需独立的信任边界时应隔离核验器和账本写权限。
+
+1. 读取 `python -B -m zstack status --db "$ROOT/.zstack/decision.sqlite" --project "$PROJECT"`，取当前 `cursor`、`controller`、`epoch` 和 `request.ref`。仅已核实的当前 Codex 用户执行请求可以登记。执行引用本身不证明用户批准了哪个任务。
+2. 从宿主执行 `python -B -m zstack call record --db "$ROOT/.zstack/decision.sqlite" --project "$PROJECT" --input -`，输入含 `controller`、`epoch`、`expected_version`（完整 cursor）及 `entry` 的 JSON。每次写入前核对最新游标和原请求引用。每项交付各一条，使用计划中的 probe 标识。下列片段仅是 entry 的形状。
+
+```json
+{"kind":"delivery","request":"本轮引用","task":"baseline","status":"open","source":"user:instruction-7"}
+```
+
+3. 从原表独立复算、核对输入和比较条件后，由宿主提交同一 request 和 task 的回执。核验器应识别空表、内容错误和过期输入，不能只看文件存在。回调不会执行项目脚本或自行评判论文结论。举例使用 [示例计划](../examples/research.json) 中的字段。
+
+```json
+{"kind":"delivery","request":"本轮引用","task":"baseline","status":"verified","source":"checker:receipt-8","facts":{"same_input":true}}
+```
+
+4. 完整性检查核对计划字段与值类型。得到可信的负结果同样可以完成研究，不能据此推断达成了假设或解除其他验收。缺件仍为 open，确有阻塞用 blocked，撤回用 withdrawn，后两者附来源且不传 facts。计划调整淘汰受影响的项，换基准、任期、当前目标或用户输入后不跨界续答。
+
+工具执行后按 `request.outstanding` 和 `working.branches` 中的 `return_when` 提醒缺证。准备结束时重读绑定、当前会话和本轮最新输入，检查在途任务、未决问题和反证。缺证且仍可继续时，按 [Codex Stop 约定](https://learn.chatgpt.com/docs/hooks#stop) 请求同轮补核一次。重复、重入、暂停、来源不明、自动消息、需要人决策、观测不完整或无可推进项都放行。回调不解析助手自报的成功，也不替用户发送新消息。
+
+`daily check` 的 `hook_receipts` 显示当前任期各事件进入适配器的累计次数、最后一次时间和结果。提前过滤的事件与重入不计。只有 T3 的同轮续答、实物和独立复算共同支持补交结论。离线回归见 [结束检查测试](../tests/test_stop.py)。
 
 ### 零工具盲测
 

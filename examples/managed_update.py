@@ -20,7 +20,7 @@ if __name__ == "__main__":
 
 import install
 from examples import migrate_project as project
-from examples.switch import check_launcher, switch
+from examples.switch import RESEARCH, check_launcher, research_guide, switch
 from zstack import __version__
 
 
@@ -85,11 +85,17 @@ def _render(home):
         digest = json.loads(out.getvalue().splitlines()[-1])["sha256"]
         desired = {home / p.relative_to(stage): p.read_bytes() for p in (stage / prefix).rglob("*") if p.is_file()}
     for rel in launchers:
+        guide, content = research_guide(home / rel, (home / ".pstack").as_posix())
+        desired[guide] = content
         desired[home / rel] = template.replace("<PSTACK_DIR>", (home / ".pstack").as_posix()).encode()
     return desired, digest
 
 
 def _bytes(p):
+    if p.as_posix().endswith("/z-mode/" + RESEARCH) and not os.path.lexists(p):
+        if p.resolve() != p:
+            raise ManualReview()
+        return None
     if p.resolve(strict=True) != p or install.is_link(p):
         raise ManualReview()
     return project._required(p)
@@ -154,6 +160,8 @@ def update(action, directory, home, backup=None):
     folder = project._private(backup, root)
     folder.mkdir(mode=0o700)
     for p in changes:
+        if before[p] is None:
+            continue
         saved = folder / "host" / p.relative_to(home)
         saved.parent.mkdir(parents=True, exist_ok=True)
         with saved.open("xb") as f:
@@ -168,7 +176,14 @@ def update(action, directory, home, backup=None):
         for p in changes:
             if _bytes(p) != before[p]:
                 raise ValueError("concurrent file change")
-            project._write(p, target[p])
+            if before[p] is None:
+                p.parent.mkdir(exist_ok=True)
+                if p.resolve()!=p:
+                    raise ManualReview()
+                with p.open("xb") as f:
+                    f.write(target[p])
+            else:
+                project._write(p, target[p])
             done.append(p)
         migrated = project.migrate(root, apply=True, backup=folder / "project")["applied"]
         after = _preflight(home, root)[0]

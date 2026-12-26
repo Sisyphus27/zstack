@@ -153,6 +153,18 @@ class FleetTests(unittest.TestCase):
             self.assertEqual(fleet.read(path),dict(cfg,hooks=fleet.hooks(d.root)))
             self.assertEqual(fleet.read(base/"active.json"),receipt)
             self.assertIn("hookSpecificOutput",d.installed_codex())
+            original=json.loads(hook.read_bytes())["hooks"]
+            d.cli("configure",extra=("--with-stop","--apply"),code=1)
+            self.assertTrue(d.invoke([*command,"--with-stop","--apply"])["applied"])
+            updated=json.loads(hook.read_bytes())["hooks"]
+            self.assertEqual(updated["Stop"][:-1],original["Stop"])
+            for key in ("UserPromptSubmit","PostToolUse"):
+                self.assertEqual(updated[key],original[key])
+            self.assertEqual(fleet.read(path),dict(cfg,hooks=fleet.hooks(d.root)))
+            self.assertFalse(d.invoke([*command,"--apply"])["applied"])
+            self.assertTrue(d.invoke([*command,"--without-stop","--apply"])["applied"])
+            self.assertEqual(json.loads(hook.read_bytes())["hooks"],original)
+            self.assertEqual(fleet.read(path),dict(cfg,hooks=fleet.hooks(d.root)))
 
     def test_rebind_after_plan_update_refreshes_enrolled_profile(self):
         for pre_enrolled in (False, True):
@@ -251,8 +263,7 @@ class FleetTests(unittest.TestCase):
             conn.close()
             with redirect_stdout(StringIO()):
                 _, originals = install.local_files()
-                files = {n:(install.SKILL/n).read_bytes() for n in
-                         ("SKILL.md","harness-t3.md","overlay.md","aris.md","aris_check.py")}
+                files = {n:(install.SKILL/n).read_bytes() for n in install.SKILL_FILES}
                 install.install(home,originals,files,False,provider_repair=False)
                 install.sync(home,False)
             seed = d/"test.zip"

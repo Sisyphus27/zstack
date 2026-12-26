@@ -44,7 +44,7 @@ if __name__ == "__main__" and __package__ in (None, ""):
 from zstack import auto, context, monitor
 from zstack.intake import _identifier, _unique
 from zstack.journal import _root, _utc
-from zstack.local_t3 import _open, callback_input
+from zstack.local_t3 import _open, callback_input, active_user_input
 from zstack.observe import _binding, coverage, primary_threads
 from zstack.plan import encode, fields, key, text
 from zstack.runtime import apply
@@ -148,7 +148,7 @@ def callback(args,event):
     sid = _identifier(event.get("session_id" if args.provider=="codex" else "conversationId"))
     args.session = sid
     name=context._input(args,event)
-    if not name:
+    if not name or name=="Stop" and event.get("stop_hook_active") is not False:
         return {}
     match = resolve(args,args.provider,sid)
     if not match:
@@ -171,7 +171,7 @@ def callback(args,event):
                     or row and latest["heartbeat"]<=row["heartbeat"]):
                 raise
     origin=steer=None
-    if name!="PostToolUse":
+    if name not in ("PostToolUse","Stop"):
         raw=event.get("prompt" if args.provider=="codex" else "lastUserInput")
         with _open(binding["t3"]) as t3:
             if not _match(t3,args.directory,binding["parent"],provider=args.provider,session=sid):
@@ -185,7 +185,13 @@ def callback(args,event):
     for field in ("project","controller","parent"):
         setattr(args,field,binding[field])
     args.db=db
-    return context.respond(args,event,origin=origin,steer=steer)
+
+    def live():
+        with _open(binding["t3"]) as t3:
+            if _match(t3,args.directory,args.parent,provider=args.provider,session=sid):
+                return active_user_input(t3,args.parent,ending=name=="Stop")
+
+    return context.respond(args,event,origin=origin,steer=steer,live=live)
 
 
 def _command(args,provider,*,pinned=False):
@@ -265,6 +271,12 @@ def handoff_options(parser):
     parser.add_argument("--apply",action="store_true")
 
 
+def stop_options(parser):
+    choice=parser.add_mutually_exclusive_group()
+    choice.add_argument("--with-stop",dest="stop_enabled",action="store_true",default=None)
+    choice.add_argument("--without-stop",dest="stop_enabled",action="store_false",default=None)
+
+
 def _handoff(args):
     if args.handoff:
         if args.to is not None or args.reason is not None:
@@ -299,6 +311,7 @@ def migrate_hooks(args, *, stage_profile=None):
     with lock(root/".zstack",name="rebind.lock") if args.apply else nullcontext():
         _, binding=resolve(args)
         with stage(root,{"codex":_command(args,"codex")},apply=args.apply,
+                   stop=getattr(args,"stop_enabled",None),
                    previous=lambda p: tuple(_prior_commands(root,binding,p))) as result:
             if result["applied"] and stage_profile:
                 with stage_profile(root,args.parent,args.epoch,args.revision):
@@ -376,12 +389,15 @@ def command(args):
         return rebind(args) if args.action=="rebind" else migrate_hooks(args)
     if args.action=="configure":
         from examples.local_hooks import configure
+        from examples import fleet
+        if fleet.profile(args.directory) is not None:
+            raise ValueError("use fleet migrate-hooks for an enrolled project")
         if not args.remove:
             result=resolve(args)
             if args.parent and not result:
                 raise ValueError("unverified parent")
         return configure(args.directory,{p:_command(args,p) for p in args.providers},
-                         apply=args.apply,remove=args.remove)
+                         apply=args.apply,remove=args.remove,stop=getattr(args,"stop_enabled",None))
     if args.action=="check":
         result=resolve(args)
         if not result:
@@ -439,9 +455,15 @@ def main():
     cli.add_argument("--provider",choices=PROVIDERS)
     cli.add_argument("--providers",choices=PROVIDERS,nargs="+",default=PROVIDERS)
     handoff_options(cli)
+    stop_options(cli)
+    cli.add_argument("--stop",action="store_true",help="receive only the optional Codex Stop event")
     cli.add_argument("--remove",action="store_true")
     cli.add_argument("--once",action="store_true")
     args=cli.parse_args()
+    if args.stop and (args.action!="hook" or not args.follow_binding or args.provider!="codex"):
+        cli.error("--stop requires a bound Codex hook")
+    if args.stop_enabled is not None and (args.action not in ("configure","migrate-hooks") or args.remove):
+        cli.error("Stop selection requires configure or migrate-hooks")
     if args.follow_binding:
         if (args.action != "hook" or args.provider != "codex"
                 or args.epoch is not None or args.revision is not None):
