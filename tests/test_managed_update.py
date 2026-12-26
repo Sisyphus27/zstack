@@ -16,7 +16,7 @@ from examples import managed_update, migrate_project
 from examples.bundle import bundle
 from examples.rehearse import PLAN
 from examples.switch import V10_1A6
-from test_migrate_project import original_10_3_1, original_runtime
+from test_migrate_project import original_file, original_runtime
 from zstack.project import activate
 
 
@@ -151,9 +151,15 @@ class ManagedUpdateTests(unittest.TestCase):
         self.assertEqual(self.update("check")["pending"], 0)
 
     def test_10_3_1_managed_upgrade_accepts_only_exact_predecessor(self):
-        code=original_runtime(self)
-        mapping=original_10_3_1(self,"skills/z-mode/harness-t3.md")
-        launcher=original_10_3_1(self,"skills/z-mode/SKILL.md")
+        self.check_managed_upgrade("10.3.1")
+
+    def test_10_4_0_managed_upgrade_accepts_only_exact_predecessor(self):
+        self.check_managed_upgrade("10.4.0")
+
+    def check_managed_upgrade(self, version):
+        code=original_runtime(self,version)
+        mapping=original_file(self,version,"skills/z-mode/harness-t3.md")
+        launcher=original_file(self,version,"skills/z-mode/SKILL.md")
         prefix=(self.home/".pstack").as_posix().encode()
         for client in (".codex/skills",".gemini/config/skills"):
             path=self.home/client/"z-mode"
@@ -178,7 +184,7 @@ class ManagedUpdateTests(unittest.TestCase):
             self.update()
         installed.write_bytes(mapping.replace(b"<PSTACK_DIR>",prefix))
         result=self.update()
-        self.assertEqual((result["version"],result["pending"]),("10.4.0",0))
+        self.assertEqual((result["version"],result["pending"]),("10.4.1",0))
         self.assertIn(b"agent-transcripts/",installed.read_bytes())
         self.assertEqual(self.db.read_bytes(),ledger)
 

@@ -230,7 +230,7 @@ class Requests(unittest.TestCase):
             self.work(request=first["request"]["ref"])
         self.assertFalse(d.call("status")["available"])
 
-    def invocation(self, raw, origin, *, turn=None):
+    def invocation(self, raw, origin, *, turn=None, steer=None):
         # Two real inputs can arrive before the next observation poll.
         state=self.d.call("status")
         provider="codex" if turn else "antigravity"
@@ -238,8 +238,20 @@ class Requests(unittest.TestCase):
         event=dict(prompt=raw,turn_id=turn) if turn else dict(lastUserInput=raw)
         name="UserPromptSubmit" if turn else "PreInvocation"
         with transaction(self.d.db) as conn:
-            _remember(conn,state,ident,event,name,"cached-run",origin=origin)
+            _remember(conn,state,ident,event,name,"cached-run",origin=origin,steer=steer)
         return self.d.call("status")
+
+    def test_verified_steer_replaces_only_earlier_input_of_current_turn(self):
+        def request(text, ordinal=None, turn="same"):
+            return self.invocation(text,"user",turn=turn,steer=ordinal)["request"]
+        self.assertIn("ref",request("请执行"))
+        self.assertEqual(request("先暂停",5)["mode"],"pause")
+        self.assertEqual(request("请执行")["mode"],"pause")
+        self.assertNotIn("ref",request("请执行",4))
+        ref=request("请执行第二项",6)["ref"]
+        self.assertEqual(request("请执行第二项",6)["ref"],ref)
+        self.assertEqual(request("先暂停",turn="later")["mode"],"pause")
+        self.assertEqual(request("请执行",7)["mode"],"pause")
 
     def test_exclusions_and_read_only_survive_interruptions_and_resume(self):
         self.d.hook(prompt="只读核查，如果是旧版就先不管",turn_id="review")

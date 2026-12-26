@@ -8,7 +8,7 @@ import unittest
 
 import test_daily as fixture
 from test_daily import P
-from zstack.local_t3 import callback_origin
+from zstack.local_t3 import callback_input, callback_origin
 from zstack.project import read
 
 
@@ -34,15 +34,32 @@ class RecoveryTests(unittest.TestCase):
                   active="active-main", phase="running", **overrides):
         when = f"2026-01-01T00:01:{n:02d}Z"
         run, message = f"r{n}", f"u{n}"
-        body = dict(threadId=thread, runId=run, id=message, role="user", streaming=False,
-                    creationSource="web", createdBy="user", text=text)
-        body.update(overrides)
         with self.d.conn as db:
             db.execute(f"INSERT INTO {P}runs VALUES(?,?,?,?,?,?,?,?,?)",
                        (thread, run, n, phase, when, None if phase=="running" else when,
                         provider, active, json.dumps(dict(userMessageId=message))))
+        self.message(n, message, text, thread=thread, **overrides)
+
+    def message(self, n, message, text, *, thread="main", **overrides):
+        when = f"2026-01-01T00:01:{n:02d}Z"
+        run = f"r{n}"
+        body = dict(threadId=thread, runId=run, id=message, role="user", streaming=False,
+                    creationSource="web", createdBy="user", text=text)
+        body.update(overrides)
+        with self.d.conn as db:
             db.execute(f"INSERT INTO {P}messages VALUES(?,?,?,'user',0,?,?)",
                        (thread, run, message, when, json.dumps(body)))
+
+    def link_input(self, n, message, position, *, source="mobile", intent="steer",
+                   status="completed", **overrides):
+        run = f"r{n}"
+        body = dict(threadId="main", runId=run, type="user_message", status=status,
+                    ordinal=position, messageId=message, createdBy="user",
+                    creationSource=source, inputIntent=intent)
+        body.update(overrides)
+        with self.d.conn as db:
+            db.execute(f"INSERT INTO {P}turn_items VALUES ('main',?,?,'user_message',?,?)",
+                       (run, position, status, json.dumps(body)))
 
     def finish(self, n, answer=None):
         run, message = f"r{n}", f"a{n}"
@@ -116,6 +133,125 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotIn("ref",d.call("status")["request"])
         self.assertNotIn(b"PRIVATE-intent",d.db.read_bytes())
 
+    def test_native_mobile_opening_input_without_turn_items(self):
+        d = self.d
+        text = "先暂停 PRIVATE-mobile"
+        self.run_input(1, text, creationSource="mobile")
+        with d.conn as db:
+            db.execute(f"DROP TABLE {P}turn_items")
+        self.assertEqual(callback_origin(d.conn, "main", "antigravity", text), "user")
+        self.assertEqual(callback_input(d.conn, "main", "antigravity", text), ("user", None))
+        self.finish(1)
+        working = self.cli("resume")["working"]
+        self.assertEqual(working["source_status"], "ok")
+        self.assertEqual([row["quote"] for row in working["inputs"]], [text])
+
+    def test_latest_native_steer_controls_callback_and_resume_order(self):
+        d = self.d
+        first = "请执行 PRIVATE-initial"
+        pause = "先暂停 PRIVATE-pause"
+        latest = "只读审查 PRIVATE-review"
+        self.run_input(1, "较早的任务说明", phase="completed")
+        self.run_input(2, "还有一项约束", phase="completed")
+        self.run_input(3, first)
+        self.link_input(3, "u3", 32000001, source="web", intent="turn_start")
+        d.hook("antigravity", lastUserInput=first)
+        self.assertIn("ref", d.call("status")["request"])
+
+        self.message(3, "z-pause", pause, creationSource="mobile")
+        self.link_input(3, "z-pause", 32000005)
+        d.hook("antigravity", lastUserInput=pause)
+        self.assertEqual(d.call("status")["request"]["mode"], "pause")
+        self.message(3, "a-review", latest)
+        self.link_input(3, "a-review", 32000006, source="web")
+        self.message(3, "unlinked", "请执行 PRIVATE-unlinked")
+        self.assertEqual(callback_input(d.conn, "main", "antigravity", latest), ("user", 32000006))
+        d.hook("antigravity", lastUserInput=latest)
+        self.assertEqual(d.call("status")["request"]["mode"], "review")
+        for stale in (first, pause, "请执行 PRIVATE-unlinked"):
+            with self.subTest(stale=stale):
+                self.assertEqual(callback_origin(d.conn, "main", "antigravity", stale), "unknown")
+                self.assertEqual(callback_input(d.conn, "main", "antigravity", stale), ("unknown", None))
+        d.hook("antigravity", lastUserInput=first)
+        self.assertNotIn("ref", d.call("status")["request"])
+
+        self.finish(3)
+        self.run_input(4, "继续", phase="completed", creationSource="mobile")
+        working = self.cli("resume")["working"]
+        self.assertEqual(working["source_status"], "ok")
+        self.assertEqual([(row["turn"], row["quote"], row["verified"]) for row in working["inputs"]],
+                         [(3, latest, False), (3, pause, False), (3, first, False),
+                          (2, "还有一项约束", False)])
+        self.assertIn("不构成当前授权", working["input_notice"])
+        ledger = d.db.read_bytes()
+        for token in (b"PRIVATE-initial", b"PRIVATE-pause", b"PRIVATE-review", b"PRIVATE-unlinked"):
+            self.assertNotIn(token, ledger)
+
+    def test_mobile_correction_during_server_wake_is_distinct_from_the_wake(self):
+        d = self.d
+        self.run_input(1, "请执行 PRIVATE-server", creationSource="server", createdBy="system")
+        self.link_input(1, "u1", 1, source="server", intent="turn_start", createdBy="system")
+        self.assertEqual(callback_origin(d.conn, "main", "antigravity", "请执行 PRIVATE-server"), "automatic")
+        self.message(1, "v1", "先暂停", creationSource="mobile")
+        self.link_input(1, "v1", 5)
+        self.assertEqual(callback_input(d.conn, "main", "antigravity", "先暂停"), ("user", 5))
+        self.assertEqual(callback_input(d.conn, "main", "antigravity", "请执行 PRIVATE-server"), ("unknown", None))
+        self.finish(1)
+        working = self.cli("resume")["working"]
+        self.assertEqual([row["quote"] for row in working["inputs"]], ["先暂停"])
+
+    def test_unverified_steer_cannot_restore_old_or_new_execution_input(self):
+        d = self.d
+        earlier = "请执行较早任务"
+        later = "请执行不同任务"
+        cases = [
+            (dict(creationSource="mcp"), dict(source="mcp")),
+            (dict(senderThreadId="other"), {}),
+            (dict(truncated=True), {}),
+            (dict(streaming=True), {}),
+            (dict(creationSource="web"), {}),
+            ({}, dict(intent="turn_start")),
+            ({}, dict(status="running")),
+            ({}, dict(runId="other")),
+            ({}, dict(threadId="other")),
+            ({}, dict(messageId="unlinked")),
+            ({}, dict(ordinal=99)),
+        ]
+        for n, (message_changes, link_changes) in enumerate(cases, 1):
+            with self.subTest(message=message_changes, link=link_changes):
+                self.run_input(n, earlier)
+                message = f"steer-{n}"
+                self.message(n, message, later, **{"creationSource": "mobile", **message_changes})
+                self.link_input(n, message, 5, **link_changes)
+                for raw in (earlier, later):
+                    self.assertEqual(callback_origin(d.conn, "main", "antigravity", raw), "unknown")
+                self.finish(n)
+        working = self.cli("resume")["working"]
+        self.assertEqual(working["source_status"], "incomplete")
+        self.assertEqual([row["quote"] for row in working["inputs"]], [earlier] * 4)
+
+    def test_ambiguous_native_steer_is_neither_current_nor_quoted(self):
+        d = self.d
+        earlier, later = "请执行较早任务", "先暂停"
+        for n, (duplicate_id, duplicate_position) in enumerate(((True, False), (False, True)), 1):
+            with self.subTest(duplicate_id=duplicate_id, duplicate_position=duplicate_position):
+                self.run_input(n, earlier)
+                one, two = f"steer-{n}", f"other-{n}"
+                self.message(n, one, later, creationSource="mobile")
+                self.link_input(n, one, 5)
+                self.assertEqual(callback_input(d.conn, "main", "antigravity", later), ("user", 5))
+                if duplicate_id:
+                    self.link_input(n, one, 6)
+                else:
+                    self.message(n, two, later, creationSource="mobile")
+                    self.link_input(n, two, 5)
+                for raw in (earlier, later):
+                    self.assertEqual(callback_input(d.conn, "main", "antigravity", raw), ("unknown", None))
+                self.finish(n)
+        working = self.cli("resume")["working"]
+        self.assertEqual(working["source_status"], "incomplete")
+        self.assertEqual([row["quote"] for row in working["inputs"]], [earlier, earlier])
+
     def test_forged_role_unlinked_payload_and_ambiguous_run_cannot_supply_user_text(self):
         text = "请执行 PRIVATE-fake"
         cases = [("automatic",dict(creationSource="mcp")),("automatic",dict(senderThreadId="child")),
@@ -145,6 +281,8 @@ class RecoveryTests(unittest.TestCase):
         with d.conn as db:
             db.execute(f"UPDATE {P}runs SET payload_json=? WHERE run_id='r2'",
                        (json.dumps(dict(userMessageId="u1")),))
+        self.message(2, "steer", text, creationSource="mobile")
+        self.link_input(2, "steer", 5)
         d.hook("antigravity",lastUserInput=text)
         self.assertEqual(d.call("status")["request"]["mode"],"unknown")
         self.finish(2)

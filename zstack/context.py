@@ -157,7 +157,7 @@ def _request(conn,state):
     return data
 
 
-def _remember(conn,state,identity,event,name,parent_run,*,origin=None):
+def _remember(conn,state,identity,event,name,parent_run,*,origin=None,steer=None):
     prior=_request(conn,state)
     turn=event.get("turn_id") if name!="PreInvocation" else None
     token=hashlib.sha256(encode([identity[0],*identity[2:],turn]).encode()).hexdigest() if (
@@ -168,14 +168,21 @@ def _remember(conn,state,identity,event,name,parent_run,*,origin=None):
                             (not token or not prior.get("turn") or token==prior["turn"]))
     # The adapter supplies origin from the bound T3 projection, never from
     # free text. A wake may repeat a previous user turn ID and prompt.
-    if origin not in (None,"user"):
+    if origin=="unknown" and token and prior and prior.get("turn")==token:
+        # A stale prompt can race the latest projection. Retire the grant but
+        # retain the position so a verified, later correction can still land.
+        steer=prior.get("steer")
+    elif origin not in (None,"user"):
         token=None
-    if token:
+    elif token:
         conn.execute("CREATE TABLE IF NOT EXISTS z_seen_requests(token TEXT PRIMARY KEY)")
         if not conn.execute("INSERT OR IGNORE INTO z_seen_requests VALUES(?)",(token,)).rowcount:
-            # Current duplicates may receive fresh evidence. Retired callbacks
-            # cannot replace a newer boundary even if the session is unchanged.
-            return bool(prior and token==prior.get("turn"))
+            if not prior or token!=prior.get("turn"):
+                return False
+            # A provider turn may contain several verified T3 user inputs.
+            # Only the adapter can supply a newer ordinal, never the hook body.
+            if steer is None or steer<=prior.get("steer",0):
+                return steer==prior.get("steer")
     raw=event.get("prompt" if name=="UserPromptSubmit" else "lastUserInput")
     # Older runtimes also read this ledger during a staged update. Store
     # non-user events as the restrictive mode they already understand.
@@ -195,6 +202,8 @@ def _remember(conn,state,identity,event,name,parent_run,*,origin=None):
     if mode in ("pause","execute","unknown"):
         after=conn.execute("SELECT max(seq) FROM events WHERE project=?",(state["project"],)).fetchone()[0]
     body=dict(mode=mode,deliverable=previous,owner=owner,turn=token,after=after,conditional=conditional)
+    if token and steer is not None:
+        body["steer"]=steer
     if origin=="automatic":
         body["origin"]="automatic"
     if mode=="execute":
@@ -282,7 +291,7 @@ def fingerprint(result):
         {k:v for k,v in result.get("request",{}).items() if k!="ref"},result.get("work")]).encode()).hexdigest()
 
 
-def respond(args, event, *, origin=None):
+def respond(args, event, *, origin=None, steer=None):
     name=_input(args,event)
     if not name or not args.session:
         return {}
@@ -299,7 +308,7 @@ def respond(args, event, *, origin=None):
         if binding.get("required_context") and binding["required_context"]!=[args.provider,args.session]:
             return {}
         parent_run=(json.loads(row["body"]).get("parent") or {}).get("run")
-        if not _remember(conn,state,identity,event,name,parent_run,origin=origin):
+        if not _remember(conn,state,identity,event,name,parent_run,origin=origin,steer=steer):
             return {}
         result=overview(conn,state,live_callback=True)
         feedback=result["feedback"]

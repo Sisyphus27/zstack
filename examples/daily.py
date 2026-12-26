@@ -1,7 +1,8 @@
 """Project-scoped T3 observer and native provider feedback. No global settings.
 
 Run the trusted copy outside the research checkout. 'configure --apply'
-creates project hook files. 'rebind --apply' replaces installed feedback handlers. No provider trust edits or permission decisions.
+creates project hook files. Rebinding keeps the reviewed Codex command stable.
+No provider trust edits or permission decisions.
 """
 import argparse
 import json
@@ -43,7 +44,7 @@ if __name__ == "__main__" and __package__ in (None, ""):
 from zstack import auto, context, monitor
 from zstack.intake import _identifier, _unique
 from zstack.journal import _root, _utc
-from zstack.local_t3 import _open, callback_origin
+from zstack.local_t3 import _open, callback_input
 from zstack.observe import _binding, coverage, primary_threads
 from zstack.plan import encode, fields, key, text
 from zstack.runtime import apply
@@ -99,6 +100,25 @@ def resolve(args, provider=None, session=None):
     root, db, project = auto._local(args.directory)
     with transaction(db, read=True, timeout=.3) as conn:
         state, bound = auto._read(conn, project)
+    if getattr(args, "action", None) == "migrate-hooks" and not bound:
+        raise ValueError("expected an existing observation binding")
+    if getattr(args, "follow_binding", False):
+        # Only an existing, verified watch binding can move a project hook.
+        # Never pick a thread from a provider event or a "most recent" lookup.
+        if provider != "codex" or not bound:
+            return None
+        from examples import fleet
+        cfg = fleet.profile(root)
+        if cfg is None and (fleet.folder(root)/"active.json").exists():
+            return None
+        if cfg is not None and (Path(cfg["t3"]) != args.t3_db
+                or (cfg.get("parent") and cfg["parent"] != bound["parent"])
+                or (cfg["epoch"], cfg["revision"]) != (bound["epoch"], bound["revision"])):
+            return None
+        if (Path(bound["directory"]) != root
+                or any(bound[k] != state[k] for k in ("project", "controller", "epoch", "revision"))):
+            return None
+        args.parent, args.epoch, args.revision = bound["parent"], bound["epoch"], bound["revision"]
     if (state["epoch"] != args.epoch or state["revision"] != args.revision
             or bound.get("guard") or bound.get("required_context")):
         raise ValueError("epoch, revision or execution policy changed")
@@ -150,14 +170,14 @@ def callback(args,event):
                     or not 0<=time.time()-latest["heartbeat"]<20
                     or row and latest["heartbeat"]<=row["heartbeat"]):
                 raise
-    origin=None
+    origin=steer=None
     if name!="PostToolUse":
         raw=event.get("prompt" if args.provider=="codex" else "lastUserInput")
         with _open(binding["t3"]) as t3:
             if not _match(t3,args.directory,binding["parent"],provider=args.provider,session=sid):
                 return {}
             try:
-                origin=callback_origin(t3,binding["parent"],args.provider,raw)
+                origin,steer=callback_input(t3,binding["parent"],args.provider,raw)
             except (ValueError,TypeError,RecursionError,sqlite3.Error):
                 # A verified session with an unreadable input still supersedes
                 # the previous execution request. Do not silently keep it live.
@@ -165,15 +185,18 @@ def callback(args,event):
     for field in ("project","controller","parent"):
         setattr(args,field,binding[field])
     args.db=db
-    return context.respond(args,event,origin=origin)
+    return context.respond(args,event,origin=origin,steer=steer)
 
 
-def _command(args,provider):
-    scope = ["--parent",args.parent] if args.parent else ["--first-since",args.first_since]
+def _command(args,provider,*,pinned=False):
     argv=[sys.executable,"-I","-S","-B",str(Path(__file__).resolve()),"hook",
-          "--directory",str(args.directory),"--t3-db",str(args.t3_db),
-          "--epoch",str(args.epoch),"--revision",str(args.revision),
-          "--provider",provider,*scope]
+          "--directory",str(args.directory),"--t3-db",str(args.t3_db)]
+    if provider == "codex" and not pinned:
+        argv.extend(["--provider",provider,"--follow-binding"])
+    else:
+        scope = ["--parent",args.parent] if args.parent else ["--first-since",args.first_since]
+        argv.extend(["--epoch",str(args.epoch),"--revision",str(args.revision),
+                     "--provider",provider,*scope])
     if not all(x and x.isprintable() for x in argv):
         raise ValueError("unsupported character in hook path")
     if os.name=="nt":
@@ -257,14 +280,30 @@ def _handoff(args):
 def _prior_commands(root, previous, provider):
     scope=SimpleNamespace(directory=root,t3_db=Path(previous["t3"]),epoch=previous["epoch"],
                           revision=previous["revision"],parent=previous["parent"])
-    yield _command(scope,provider)
+    yield _command(scope,provider,pinned=True)
     # Hooks installed before the first parent was known use the same cutoff,
     # but can spell the fraction with fewer trailing zeroes.
     seconds, fraction=_utc(previous["since"]).split(".")
     scope.parent=None
     for width in range(len(fraction.rstrip("0")),7):
         scope.first_since=seconds+("."+fraction[:width] if width else "")+"Z"
-        yield _command(scope,provider)
+        yield _command(scope,provider,pinned=True)
+
+
+def migrate_hooks(args, *, stage_profile=None):
+    """Replace only exact installed Codex handlers without rotating the owner."""
+    from examples.fleet import lock
+    from examples.local_hooks import stage
+
+    root=args.directory
+    with lock(root/".zstack",name="rebind.lock") if args.apply else nullcontext():
+        _, binding=resolve(args)
+        with stage(root,{"codex":_command(args,"codex")},apply=args.apply,
+                   previous=lambda p: tuple(_prior_commands(root,binding,p))) as result:
+            if result["applied"] and stage_profile:
+                with stage_profile(root,args.parent,args.epoch,args.revision):
+                    pass
+            return dict(result,action="migrate-hooks")
 
 
 def rebind(args, *, maintenance=None, stage_profile=None):
@@ -330,11 +369,11 @@ def rebind(args, *, maintenance=None, stage_profile=None):
 
 
 def command(args):
-    if args.action=="rebind":
+    if args.action in ("rebind","migrate-hooks"):
         from examples import fleet
         if fleet.profile(args.directory) is not None:
-            raise ValueError("use fleet rebind for an enrolled project")
-        return rebind(args)
+            raise ValueError(f"use fleet {args.action} for an enrolled project")
+        return rebind(args) if args.action=="rebind" else migrate_hooks(args)
     if args.action=="configure":
         from examples.local_hooks import configure
         if not args.remove:
@@ -388,22 +427,31 @@ def command(args):
 
 def main():
     cli=argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("action",choices=("configure","watch","probe","check","hook","rebind"))
+    cli.add_argument("action",choices=("configure","watch","probe","check","hook","rebind","migrate-hooks"))
     cli.add_argument("--directory",required=True,type=Path)
     cli.add_argument("--t3-db",type=Path,default=Path.home()/".t3/userdata/statev2.sqlite")
     scope=cli.add_mutually_exclusive_group(required=True)
     scope.add_argument("--parent")
     scope.add_argument("--first-since")
-    cli.add_argument("--epoch",required=True,type=int)
-    cli.add_argument("--revision",required=True,type=int)
+    scope.add_argument("--follow-binding",action="store_true")
+    cli.add_argument("--epoch",type=int)
+    cli.add_argument("--revision",type=int)
     cli.add_argument("--provider",choices=PROVIDERS)
     cli.add_argument("--providers",choices=PROVIDERS,nargs="+",default=PROVIDERS)
     handoff_options(cli)
     cli.add_argument("--remove",action="store_true")
     cli.add_argument("--once",action="store_true")
     args=cli.parse_args()
+    if args.follow_binding:
+        if (args.action != "hook" or args.provider != "codex"
+                or args.epoch is not None or args.revision is not None):
+            cli.error("--follow-binding is only for a project Codex hook without version flags")
+    elif args.epoch is None or args.revision is None:
+        cli.error("--epoch and --revision are required for a pinned scope")
     if args.action=="rebind" and (not args.parent or args.remove or args.once):
         cli.error("rebind requires --parent")
+    if args.action=="migrate-hooks" and (args.remove or args.once):
+        cli.error("migrate-hooks only upgrades installed Codex hooks")
     if args.action!="rebind" and any((args.to,args.reason,args.handoff)):
         cli.error("handoff options require rebind")
     if args.action=="hook":

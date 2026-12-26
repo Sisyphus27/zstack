@@ -1,6 +1,6 @@
 # 项目接续
 
-当前版本 `10.4.0`。项目包在首次激活时把初始计划和证据写入项目的 `.zstack/decision.sqlite`。请让[受信宿主](runtime.md)与项目入口使用同一份账本。接续不依赖常驻服务，也不自动启用工单或执行器。ZIP 仍含初始快照，不用作后续版本的证据。
+当前版本 `10.4.1`。项目包在首次激活时把初始计划和证据写入项目的 `.zstack/decision.sqlite`。请让[受信宿主](runtime.md)与项目入口使用同一份账本。接续不依赖常驻服务，也不自动启用工单或执行器。ZIP 仍含初始快照，不用作后续版本的证据。
 
 ## 准备项目包
 
@@ -71,7 +71,7 @@ python -B .zstack/v10.pyz check review
 
 有[观测绑定](feedback.md)时先看 `working`。核对 `question` 和本轮边界 `boundary`，再看最多四个分支的 `impact`（关联假设）和 `return_when`（应带回的证据）。老项目尚无证据快照且没有在途分支时，首版计划中的原选任务可标为 `historical`，仅供追溯。`plan_superseded=true` 提示初版静态计划待刷新，此时先读 `prior_focus` 与 `latest_project_decision`。`delegates` 最多列出三项相关委派。`managed_unresolved` 统计有工单绑定的待核项，`unmanaged_observed` 按活跃、失败或未明、结束统计普通子代理观测。`unresolved` 保留历史总数。以 `risk_refs`、`decisions` 指向的反证和决策核对原件。
 
-仅在本机项目根目录运行当前 `.zstack/v10.pyz resume`（含 `--full`）时，项目包才按绑定回查 T3 主线程。它从成功轮次提取最多四条用户引述，跳过自动唤醒和常见的简短接续请求。超过 480 字符的引述保留首尾并标明省略。`working.inputs` 标记 `verified=false`，可用于找回用户修正，不能作为新授权。用户引述不写入项目账本，也不经 `brief`、`--archive` 或提供方回调返回。输出可能含私有内容，请勿公开。
+仅在本机项目根目录运行当前 `.zstack/v10.pyz resume`（含 `--full`）时，项目包才按绑定回查 T3 主线程。它从成功轮次提取最多四条网页或手机端用户引述，按轮次和轮内序号从新到旧排列。同一轮可以包含首条和多次追加，跳过自动唤醒和常见的简短接续请求。超过 480 字符的引述保留首尾并标明省略。`working.inputs` 标记 `verified=false`，可用于找回用户修正，不能作为新授权。用户引述不写入项目账本，也不经 `brief`、`--archive` 或提供方回调返回。输出可能含私有内容，请勿公开。
 
 同时检查 `working.source_status`。若为 `incomplete`，部分来源无法核实。若为 `unavailable`，无法回查。即使为 `ok`，可见内容也只覆盖有限样本。回查时，缺少原文指纹或与现有原文不符的答复摘录会被隐藏。
 

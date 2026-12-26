@@ -322,6 +322,23 @@ def status(root):
                 bound_parent=bound,observation=check.get("observation"),**scope)
 
 
+def _check_hook_runtime(base):
+    # The launcher delegates to the active archive. During a rollout an older
+    # observer may still be selected and cannot parse a newer hook command.
+    active=read(base/"active.json")
+    archive=base/(active["commit"]+".pyz")
+    require(archive.parent==base and not archive.is_symlink(),"invalid observer path")
+    payload=archive.read_bytes()
+    require(sha(payload)==active["digest"],"observer changed")
+    try:
+        with zipfile.ZipFile(io.BytesIO(payload)) as package:
+            installed=package.read("examples/daily.py")
+    except (KeyError,zipfile.BadZipFile) as exc:
+        raise ValueError("invalid observer package") from exc
+    require(installed.splitlines()==(ROOT/"examples/daily.py").read_bytes().splitlines(),
+            "update the active observer before changing hooks")
+
+
 def rebind(root, args):
     from examples import daily
     from zstack.project import _checked, _write
@@ -331,13 +348,18 @@ def rebind(root, args):
         cfg=profile(root)
         require(cfg and Path(cfg["repo"])==ROOT,"use the enrolled source checkout")
         require(hooks(root)==cfg["hooks"] and idle(cfg),"busy or changed hooks")
+        migration=getattr(args,"action",None)=="migrate-hooks"
+        if migration or (base/"active.json").exists():
+            _check_hook_runtime(base)
         path=base/"profile.json"
         original=_checked(path)
 
         @contextmanager
         def stage_profile(directory,parent,epoch,revision):
             require(_checked(path)==original and idle(cfg),"profile changed or project busy")
-            target=dict(cfg,parent=parent,epoch=epoch,revision=revision,since=None,hooks=hooks(directory))
+            target=dict(cfg,hooks=hooks(directory))
+            if not migration:
+                target.update(parent=parent,epoch=epoch,revision=revision,since=None)
             updated=json.dumps(target,sort_keys=True).encode()
             save(path,target)
             try:
@@ -352,6 +374,9 @@ def rebind(root, args):
         local.directory=root
         local.t3_db=Path(cfg["t3"])
         local.epoch,local.revision=cfg["epoch"],cfg["revision"]
+        if migration:
+            local.parent,local.first_since=cfg.get("parent"),cfg.get("since")
+            return daily.migrate_hooks(local,stage_profile=stage_profile)
         return daily.rebind(local,maintenance=cfg.get("maintenance"),stage_profile=stage_profile)
 
 
@@ -373,10 +398,12 @@ def main():
     group.add_argument("--first-since")
     check = sub.add_parser("status")
     switch = sub.add_parser("rebind")
+    migrate = sub.add_parser("migrate-hooks")
+    migrate.add_argument("--apply",action="store_true")
     from examples.daily import handoff_options
     handoff_options(switch)
     switch.add_argument("--parent",required=True)
-    for command in (enroll,check,switch):
+    for command in (enroll,check,switch,migrate):
         command.add_argument("--directory",type=Path,required=True)
     a = parser.parse_args()
     if a.action=="publish":
@@ -392,7 +419,7 @@ def main():
     root = a.directory.resolve(strict=True)
     if a.action=="status":
         return status(root)
-    if a.action=="rebind":
+    if a.action in ("rebind","migrate-hooks"):
         a.directory=root
         return rebind(root,a)
     cfg = dict(repo=str(ROOT),root=str(root),public=a.public,origin=a.origin,hooks=hooks(root),

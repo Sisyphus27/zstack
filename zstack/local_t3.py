@@ -177,53 +177,146 @@ def discover(path, parent, attempt):
 
 # Only the active, bound T3 root can supply conversation references. Message
 # roles alone do not distinguish the project owner from a server wake or MCP.
-def _input_record(db, parent, run, message):
-    if not isinstance(message, str) or not message:
+_HUMAN_SOURCES = ("web", "mobile")
+_UNKNOWN_INPUT = (None, "unknown", None)
+_INPUT_COLUMNS = {"thread_id", "run_id", "ordinal", "type", "status", "payload_json"}
+
+
+def _input_payload(raw):
+    try:
+        data = json.loads(raw, object_pairs_hook=_unique)
+        if isinstance(data, dict) and not _truncated(data):
+            return data
+    except (ValueError, TypeError, RecursionError):
+        pass
+    return {}
+
+
+def _input_origin(data, parent):
+    if (data.get("creationSource") in ("server", "mcp") or data.get("createdBy") == "agent"
+            or data.get("senderThreadId") is not None or data.get("linkedSender") is not None):
+        return "automatic"
+    if (data.get("creationSource") in _HUMAN_SOURCES and data.get("createdBy") == "user"
+            and data.get("sourceThreadId") in (None, parent) and data.get("visibility") in (None, "local")):
+        return "user"
+    return "unknown"
+
+
+def _input_record(db, parent, run, message, *, source=None):
+    try:
+        _identifier(message)
+    except ValueError:
         return "unknown", None
     records = db.execute("""
-        SELECT CASE WHEN length(CAST(payload_json AS BLOB))<=131072 THEN payload_json END
+        SELECT CASE WHEN role='user' AND streaming=0
+                     AND length(CAST(payload_json AS BLOB))<=131072 THEN payload_json END
         FROM orchestration_v2_projection_messages
-        WHERE thread_id=? AND run_id=? AND message_id=? AND role='user' AND streaming=0 LIMIT 2
-    """, (parent,run,message)).fetchall()
-    if len(records)!=1 or not records[0][0]:
+        WHERE thread_id=? AND run_id=? AND message_id=? LIMIT 2
+    """, (parent, run, message)).fetchall()
+    if len(records) != 1:
         return "unknown", None
-    m = json.loads(records[0][0],object_pairs_hook=_unique)
-    if (not isinstance(m,dict) or (m.get("threadId"),m.get("runId"),m.get("id"),m.get("role"))
-            != (parent,run,message,"user") or m.get("streaming") is not False or _truncated(m)):
+    data = _input_payload(records[0][0])
+    if ((data.get("threadId"), data.get("runId"), data.get("id"), data.get("role"))
+            != (parent, run, message, "user") or data.get("streaming") is not False
+            or data.get("messageId", message) != message
+            or source is not None and data.get("creationSource") != source):
         return "unknown", None
-    if (m.get("creationSource") in ("server","mcp") or m.get("createdBy")=="agent"
-            or m.get("senderThreadId") or m.get("linkedSender")):
-        return "automatic", None
-    if (m.get("creationSource")=="web" and m.get("createdBy")=="user"
-            and isinstance(m.get("text"),str) and m["text"].strip()):
-        return "user", m["text"]
-    return "unknown", None
+    origin = _input_origin(data, parent)
+    if origin != "user":
+        return origin, None
+    text = data.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return "unknown", None
+    try:
+        text.encode("utf-8")
+    except UnicodeError:
+        return "unknown", None
+    return "user", text
 
 
-def callback_origin(db, parent, provider, raw):
-    """Check the current native run, not the observer's last cached parent."""
+def _turn_inputs(db, parent, run, raw, item_columns):
+    """Inputs in projection order as (steer ordinal, origin, text)."""
+    data = _input_payload(raw)
+    message = data.get("userMessageId")
+    if data.get("threadId", parent) != parent or data.get("runId", run) != run:
+        return [_UNKNOWN_INPUT]
+    origin, text = _input_record(db, parent, run, message)
+    inputs = [(None, origin, text)]
+    if origin == "unknown" or not item_columns:
+        return inputs
+    if not _INPUT_COLUMNS <= item_columns:
+        return [*inputs, _UNKNOWN_INPUT]
+    rows = db.execute("""
+        SELECT ordinal, CASE WHEN status='completed' AND length(CAST(payload_json AS BLOB))<=65536
+                             THEN payload_json END
+        FROM orchestration_v2_projection_turn_items
+        WHERE thread_id=? AND run_id=? AND type='user_message' ORDER BY ordinal LIMIT 65
+    """, (parent, run)).fetchall()
+    seen = {message: 0}
+    previous = 0
+    if len(rows) > 64:
+        return [*inputs, _UNKNOWN_INPUT]
+    for index, (ordinal, raw_item) in enumerate(rows):
+        if type(ordinal) is not int or ordinal <= previous:
+            return [inputs[0], _UNKNOWN_INPUT]
+        previous = ordinal
+        item = _input_payload(raw_item)
+        ref, source = item.get("messageId"), item.get("creationSource")
+        if (not isinstance(ref, str) or type(item.get("ordinal")) is not int
+                or (item.get("threadId"), item.get("runId"), item.get("type"), item.get("status"), item["ordinal"])
+                != (parent, run, "user_message", "completed", ordinal)):
+            inputs.append(_UNKNOWN_INPUT)
+            continue
+        intent = item.get("inputIntent")
+        item_origin = _input_origin(item, parent)
+        if index == 0 and ref == message and intent == "turn_start":
+            if item_origin != origin or _input_record(db, parent, run, ref, source=source)[0] != origin:
+                return [_UNKNOWN_INPUT]
+            continue
+        if ref in seen:
+            if ref == message:
+                return [_UNKNOWN_INPUT]
+            inputs[seen[ref]] = _UNKNOWN_INPUT
+        else:
+            seen[ref] = len(inputs)
+            if intent == "steer" and item_origin == "user":
+                origin, text = _input_record(db, parent, run, ref, source=source)
+                if origin == "user":
+                    inputs.append((ordinal, origin, text))
+                    continue
+        inputs.append(_UNKNOWN_INPUT)
+    return inputs
+
+
+def callback_input(db, parent, provider, raw):
+    """Match the latest input of the current native run and identify a verified steer."""
     from .observe import _columns
     if (not {"thread_id","run_id","ordinal","status","provider","provider_thread_id","payload_json"}
             <= _columns(db,"runs")
             or not {"thread_id","active_provider_thread_id"} <= _columns(db,"threads")
             or not {"thread_id","run_id","role","streaming","message_id","payload_json"}
             <= _columns(db,"messages")):
-        return "unknown"
+        return "unknown", None
     rows=db.execute("""
         SELECT r.run_id,r.status,r.provider,r.provider_thread_id=t.active_provider_thread_id,
-               CASE WHEN json_valid(r.payload_json)
-                    THEN json_extract(r.payload_json,'$.userMessageId') END, r.ordinal
+               CASE WHEN length(CAST(r.payload_json AS BLOB))<=131072 THEN r.payload_json END, r.ordinal
         FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_threads t USING(thread_id)
         WHERE r.thread_id=? ORDER BY r.ordinal DESC LIMIT 2""",(parent,)).fetchall()
-    if not rows or type(rows[0][5]) is not int or len(rows)>1 and rows[0][5]==rows[1][5]:
-        return "unknown"
-    run,phase,driver,active,message,_=rows[0]
-    if driver!=provider or not active or phase not in _ACTIVE:
-        return "unknown"
-    origin, text=_input_record(db,parent,run,message)
-    if origin=="user" and (not isinstance(raw,str) or raw.strip()!=text.strip()):
-        return "unknown"
-    return origin
+    if (not rows or type(rows[0][5]) is not int or rows[0][5] < 0
+            or len(rows) > 1 and (rows[0][5] == rows[1][5] or rows[0][0] == rows[1][0])):
+        return "unknown", None
+    run, phase, driver, active, payload, _ = rows[0]
+    if driver != provider or not active or phase not in _ACTIVE:
+        return "unknown", None
+    inputs = _turn_inputs(db, parent, run, payload, _columns(db, "turn_items"))
+    ordinal, origin, text = inputs[-1]
+    if origin == "user" and (not isinstance(raw, str) or raw.strip() != text.strip()):
+        return "unknown", None
+    return origin, ordinal
+
+
+def callback_origin(db, parent, provider, raw):
+    return callback_input(db, parent, provider, raw)[0]
 
 
 def conversation(binding, recent, digests=None):
@@ -245,24 +338,38 @@ def conversation(binding, recent, digests=None):
                 (parent,)).fetchone():
             raise ValueError("archived parent")
         db.create_function("utc",1,_utc)
+        item_columns = _columns(db, "turn_items")
+        # Human steering can also arrive during a server-initiated turn.
+        # This is only a candidate filter. _turn_inputs verifies both records.
+        has_steer = """EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_turn_items i
+            WHERE i.thread_id=r.thread_id AND i.run_id=r.run_id AND i.type='user_message'
+              AND CASE WHEN length(CAST(i.payload_json AS BLOB))<=65536 AND json_valid(i.payload_json) THEN
+                  json_extract(i.payload_json,'$.inputIntent')='steer'
+                  AND json_extract(i.payload_json,'$.creationSource') IN ('web','mobile')
+                  AND json_extract(i.payload_json,'$.createdBy')='user' END
+        )""" if _INPUT_COLUMNS <= item_columns else "0"
         # Use the author and native turn match before limiting the number of
         # references. Automatic notifications must not evict the original request.
         # CASE guards JSON extraction. Missing or malformed sources survive
         # as gaps so that a damaged row cannot hide unrelated corrections.
-        rows=db.execute("""
-            SELECT r.run_id,r.ordinal,r.status,r.requested_at,r.completed_at,m.message_id
+        rows=db.execute(f"""
+            SELECT r.run_id,r.ordinal,r.status,r.requested_at,r.completed_at,
+                   CASE WHEN length(CAST(r.payload_json AS BLOB))<=131072 THEN r.payload_json END,
+                   (SELECT count(*) FROM (SELECT 1 FROM orchestration_v2_projection_runs other
+                     WHERE other.thread_id=r.thread_id AND other.ordinal=r.ordinal LIMIT 2))
             FROM orchestration_v2_projection_runs r
             LEFT JOIN orchestration_v2_projection_messages m ON r.thread_id=m.thread_id AND r.run_id=m.run_id
               AND m.role='user' AND m.streaming=0
-              AND m.message_id=CASE WHEN json_valid(r.payload_json)
+              AND m.message_id=CASE WHEN length(CAST(r.payload_json AS BLOB))<=131072 AND json_valid(r.payload_json)
                                     THEN json_extract(r.payload_json,'$.userMessageId') END
             WHERE r.thread_id=? AND r.status='completed' AND utc(r.requested_at)>?
-              AND CASE WHEN json_valid(m.payload_json) THEN
-                   json_extract(m.payload_json,'$.creationSource')='web'
+              AND (CASE WHEN length(CAST(m.payload_json AS BLOB))<=131072 AND json_valid(m.payload_json) THEN
+                   json_extract(m.payload_json,'$.creationSource') IN ('web','mobile')
                    AND json_extract(m.payload_json,'$.createdBy')='user'
                    AND json_extract(m.payload_json,'$.senderThreadId') IS NULL
                    AND json_extract(m.payload_json,'$.linkedSender') IS NULL
-                  ELSE 1 END
+                  ELSE 1 END OR {has_steer})
             ORDER BY r.ordinal DESC LIMIT 25""", (parent,cutoff[:-1])).fetchall()
         lines=[]
         incomplete=False
@@ -271,23 +378,29 @@ def conversation(binding, recent, digests=None):
                 break
             try:
                 state=_state(parent,rec[:5],born,cutoff)
-                origin, raw=_input_record(db,parent,rec[0],rec[5])
-                if not state or sum(r[1]==rec[1] for r in rows)!=1 or origin!="user":
+                if not state or rec[6] != 1 or sum(r[1]==rec[1] for r in rows)!=1:
                     incomplete=True
+                    continue
+                inputs = _turn_inputs(db, parent, rec[0], rec[5], item_columns)
+            except (ValueError,TypeError,RecursionError,sqlite3.Error):
+                incomplete=True
+                continue
+            if any(origin == "unknown" for _, origin, _ in inputs):
+                incomplete = True
+            for _, origin, raw in reversed(inputs):
+                if origin != "user":
                     continue
                 if re.fullmatch(r"(?:请|那就)?(?:继续|接着来|continue|resume|现在进度如何|进度如何|现在什么情况|汇报一下|status)[呀吧。.!！ ？?]*",raw.strip(),re.I):
                     continue
                 # The assistant prose filter can invert a user's prohibition
                 # by removing the line introducing a quoted command. Preserve
                 # wording and keep an explicit gap between any two fragments.
-                raw.encode("utf-8")
                 cut=len(raw)>480
                 quote=raw[:256]+"\n〔中间省略，须查原文〕\n"+raw[-208:] if cut else raw
-            except (ValueError,TypeError,RecursionError,sqlite3.Error):
-                incomplete=True
-                continue
-            lines.append(dict(turn=rec[1],at=state["completed_at"],quote=quote,
-                              shortened=cut,verified=False))
+                lines.append(dict(turn=rec[1],at=state["completed_at"],quote=quote,
+                                  shortened=cut,verified=False))
+                if len(lines) == 4:
+                    break
         visible=[]
         for item in recent:
             if item.get("thread")!=parent or item.get("epoch")!=binding["epoch"]:

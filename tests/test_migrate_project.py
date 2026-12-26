@@ -13,24 +13,24 @@ from examples import migrate_project as upgrade
 from zstack.project import instructions, read
 from zstack.runtime import apply
 
-_RELEASE_10_3_1="a96157f"
+_RELEASES={"10.3.1":"a96157f", "10.4.0":"68ba7a6"}
 
 
-def original_10_3_1(test, name):
+def original_file(test, version, name):
     repo=Path(__file__).resolve().parents[1]
     try:
-        run=subprocess.run(["git","-C",str(repo),"show",f"{_RELEASE_10_3_1}:{name}"],
+        run=subprocess.run(["git","-C",str(repo),"show",f"{_RELEASES[version]}:{name}"],
                            capture_output=True,timeout=10)
     except FileNotFoundError:
         test.skipTest("Git release object unavailable")
     if run.returncode:
-        test.skipTest("10.3.1 release object unavailable")
+        test.skipTest(f"{version} release object unavailable")
     return run.stdout
 
 
-def original_runtime(test):
+def original_runtime(test, version):
     return dict({"__main__.py":b"from zstack.project import main\nraise SystemExit(main())\n"},
-                **{"zstack/"+name:original_10_3_1(test,"zstack/"+name) for name in upgrade.RUNTIME_FILES})
+                **{"zstack/"+name:original_file(test,version,"zstack/"+name) for name in upgrade.RUNTIME_FILES})
 
 
 class MigrationTests(unittest.TestCase):
@@ -119,7 +119,14 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
 
     def test_exact_10_3_1_upgrade_preserves_seed_and_ledger(self):
-        code=original_runtime(self)
+        self.check_upgrade("10.3.1")
+
+    def test_exact_10_4_0_upgrade_preserves_seed_and_ledger(self):
+        self.check_upgrade("10.4.0")
+
+    def check_upgrade(self, version):
+        code=original_runtime(self,version)
+        self.assertEqual(upgrade._RELEASES[upgrade._hash(code)],version)
         with zipfile.ZipFile(self.archive,"w") as z:
             for name,data in dict(code,**{"project.json":self.seed}).items():
                 z.writestr(name,data)
@@ -130,7 +137,7 @@ class MigrationTests(unittest.TestCase):
         self.assertTrue(self.migrate()["applied"])
         with zipfile.ZipFile(self.archive) as z:
             self.assertEqual(z.read("project.json"),self.seed)
-        self.assertEqual(read(self.archive,journal=False)["version"],"10.4.0")
+        self.assertEqual(read(self.archive,journal=False)["version"],"10.4.1")
         self.assertEqual(self.db.read_bytes(),before)
 
     def test_cli_current_package_preview_does_not_call_t3(self):

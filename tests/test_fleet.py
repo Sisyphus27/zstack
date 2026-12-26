@@ -110,8 +110,49 @@ class FleetTests(unittest.TestCase):
             self.assertEqual((new["parent"],new["epoch"],new["hooks"]),("next",2,fleet.hooks(d.root)))
             self.assertEqual(new["maintenance"],cfg["maintenance"])
             self.assertNotEqual(new["hooks"],cfg["hooks"])
+            self.assertEqual(new["hooks"][".codex/hooks.json"],cfg["hooks"][".codex/hooks.json"])
             self.assertEqual(d.hook(),{})
-            self.assertIn("hookSpecificOutput",d.hook(parent="next",epoch=2,session="new"))
+            self.assertEqual(d.installed_codex(),{})
+            self.assertIn("hookSpecificOutput",d.installed_codex(session="new"))
+
+    def test_migrate_enrolled_codex_requires_current_observer_and_preserves_registration(self):
+        d=fixture.DailyTests()
+        self.addCleanup(d.doCleanups)
+        d.setUp()
+        d.thread()
+        d.cli("configure",extra=("--apply",))
+        d.cli("watch")
+        hook=d.legacy_codex()
+        original=hook.read_bytes()
+        with d.conn as conn:
+            for field in ("status","completion_delivery_state"):
+                conn.execute(f"ALTER TABLE {fixture.P}subagents ADD COLUMN {field}")
+        with patch.object(fleet,"HOME",d.base/".zstack"):
+            base=fleet.folder(d.root)
+            base.mkdir(parents=True)
+            path=base/"profile.json"
+            cfg=dict(repo=str(fleet.ROOT),root=str(d.root),t3=str(d.t3),epoch=1,revision=1,
+                     parent="main",since=None,hooks=fleet.hooks(d.root))
+            fleet.save(path,cfg)
+            command=[sys.executable,"-I","-S","-B",str(fleet.ROOT/"examples/fleet.py"),
+                     "migrate-hooks","--directory",str(d.root)]
+            d.cli("migrate-hooks",extra=("--apply",),code=1)
+            observer=base/"release.pyz"
+            observer.write_bytes(b"old observer")
+            fleet.save(base/"active.json",dict(commit="release",digest=fleet.sha(observer.read_bytes())))
+            d.invoke([*command,"--apply"],code=1)
+            self.assertEqual(hook.read_bytes(),original)
+            self.assertEqual(fleet.read(path),cfg)
+            observer.write_bytes(fleet.pack(fleet.ROOT))
+            receipt=dict(commit="release",digest=fleet.sha(observer.read_bytes()))
+            fleet.save(base/"active.json",receipt)
+            self.assertEqual(d.invoke(command)["changed"],[".codex/hooks.json"])
+            self.assertEqual(hook.read_bytes(),original)
+            self.assertTrue(d.invoke([*command,"--apply"])["applied"])
+            self.assertFalse(d.invoke([*command,"--apply"])["applied"])
+            self.assertEqual(fleet.read(path),dict(cfg,hooks=fleet.hooks(d.root)))
+            self.assertEqual(fleet.read(base/"active.json"),receipt)
+            self.assertIn("hookSpecificOutput",d.installed_codex())
 
     def test_rebind_after_plan_update_refreshes_enrolled_profile(self):
         for pre_enrolled in (False, True):
@@ -153,7 +194,8 @@ class FleetTests(unittest.TestCase):
                            "rebind","--directory",str(d.root),"--parent","main","--to","host",
                            "--reason","resume observation","--apply"])
             self.assertTrue(done["applied"])
-            self.assertEqual(set(done["changed_hooks"]),set(fleet.HOOKS))
+            self.assertEqual(done["changed_hooks"],[".agents/hooks.json"])
+            self.assertEqual(fleet.hooks(d.root)[".codex/hooks.json"],old["hooks"][".codex/hooks.json"])
             self.assertEqual(fleet.read(base/"active.json"),receipt)
             profile=fleet.read(path)
             self.assertEqual((profile["epoch"],profile["revision"],profile["parent"]),(3,2,"main"))
@@ -161,14 +203,14 @@ class FleetTests(unittest.TestCase):
             with transaction(d.db,read=True) as conn:
                 binding=json.loads(conn.execute("SELECT binding FROM z_watch WHERE epoch=3").fetchone()[0])
             self.assertEqual((binding["epoch"],binding["revision"],binding["parent"]),(3,2,"main"))
-            for name in fleet.HOOKS:
+            for name in done["changed_hooks"]:
                 hooks=(d.root/name).read_text(encoding="utf-8")
                 for option in ("--epoch 3","--revision 2","--parent main"):
                     self.assertIn(option,hooks)
             watched=d.cli("watch",epoch=3,revision=2)
             self.assertEqual(watched["status"],"ok")
             self.assertFalse(watched.get("isolated"))
-            self.assertIn("hookSpecificOutput",d.hook(epoch=3,revision=2))
+            self.assertIn("hookSpecificOutput",d.installed_codex())
             state=d.call("status")
             self.assertEqual((state["epoch"],state["revision"],state["observation"]["bound_parent"]),
                              (3,2,"main"))

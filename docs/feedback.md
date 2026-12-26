@@ -1,6 +1,6 @@
 # 第三阶段　自动观测与主线反馈
 
-`10.4.0` 沿用既有部署方式。T3 继续运行原客户端。观测器只读本机 T3 投影，在项目账本的独立表保存逐轮线索。只有明确启用时才开始，默认不安装常驻进程，不给任何线程发消息。
+`10.4.1` 沿用既有部署方式。T3 继续运行原客户端。观测器只读本机 T3 投影，在项目账本的独立表保存逐轮线索。只有明确启用时才开始，默认不安装常驻进程，不给任何线程发消息。
 
 ## 哪些环节能验证
 
@@ -63,6 +63,7 @@ python3 -B -m zstack context --template --project "$PROJECT" --db "$DB" \
 - 让测试主控不调用 status 完成一轮，确认监视器获取一条待核摘录。重复读取不新增。引入一条合成反证，核对下一次普通工具完成或新一轮请求时的回调。用下方盲测验证实际模型接收，禁止用现役科研数据试验。
 - 切换控制方、停止监视器、让绑定的委派弃置后补跑，确认旧信号不能触发新的受控动作。核对继续讨论和不受影响的独立工作。
 - `python3 -B -m unittest discover -s tests -v` 使用隔离数据，覆盖独立进程观测、模拟回调、真实 MCP 标准输入输出和执行器。原生 T3 双提供方的端到端接收仍需单独实测。
+- 在 Windows 上，若离线发布测试报告 `invalid release signature`，核对测试进程使用的 `ssh-keygen`。本机系统版输出 CRLF，发布格式要求 LF。可仅在测试进程中优先使用 Git for Windows 自带的 OpenSSH，保留原有验签。
 
 提供方接口参考 [Codex Hooks](https://developers.openai.com/codex/hooks/) 与 [Antigravity Hooks](https://antigravity.google/docs/hooks/)。
 
@@ -82,6 +83,21 @@ python -B -m examples.daily configure --directory "$ROOT" --parent "$PARENT" --e
 - configure 默认预览，附加 `--apply` 写本项目配置。可用 `--providers antigravity` 或 `--providers codex` 限定范围。Git 项目中两份私有配置必须未跟踪且已本地忽略。工具不会授信。Codex 需要项目及具体回调受信。配置成功不能证明回调执行。主控切换时按强原生会话标识重查映射。未确认归属时不输出。
 - 用相同参数将 configure 换成 watch，不附加 --apply。前台进程每 15 秒查看已绑定主线程及直接子代理，用 `--once` 只观察一次。可由当前用户会话的进程管理器运行固定解释器和绝对脚本路径。不要以管理员身份启动。周期性观察和提供方反馈互相独立。进程离线时已匹配的回调可做一次补读。首次启用只收后续轮次。旧任期、不同修订或已有受保护的执行路径需要重新确认。
 - 再运行 check，核实 observation、as_of、captured、children 和 callback_outputs。waiting_for_first_parent 仅表示等待首个主线程。回调按反馈变化去重。未核实摘录不作为系统指令，主线变更仍须核证。多台电脑访问同一个远端 T3 线程时以执行机为准，两个独立本机项目不会自动交换账本。
+
+### 升级旧的 Codex 回调
+
+新版 Codex 命令固定解释器、脚本、项目和 T3 数据库，用 `--follow-binding` 读取已生效的观测绑定。先用 `watch --once` 建立绑定。缺少绑定、受保护的执行路径、登记信息与账本不符，或原生会话不能唯一对应当前主线程时，回调都不输出。回调本身不能选择新主线程。
+
+旧命令仍按指定任期生效。要保留当前主线程和任期，等观察程序与源码更新到同一版后，从下面两条预览命令中按登记方式选一条。沿用原解释器和项目参数。原来用 `--first-since` 的独立项目可以沿用原时间。
+
+```sh
+python -B -m examples.daily migrate-hooks --directory "$ROOT" --parent "$PARENT" --epoch "$EPOCH" --revision "$REV"
+python -B -m examples.fleet migrate-hooks --directory "$ROOT"
+```
+
+确认预览后加 `--apply`。迁移只替换能准确匹配的已有 Codex 回调，不补装缺失项，不改其他回调或账本。登记项目还要求项目空闲，校验已激活的观察程序并同步配置指纹。正常换任也会升级匹配的旧命令。首次变更后须在 Codex 中[复核回调并授信](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks)。之后只换主线程、任期或计划版本，Codex 命令保持不变。解释器、脚本路径或回调配置另有变化时须重新核对。
+
+在隔离项目做换任回归时，分别记录 Codex `hooks/list` 对本项目 `userPromptSubmit` 和 `postToolUse` 返回的 `currentHash` 与 `trustStatus`。比较迁移后、计划换版后和换主线程后的结果。指纹相同只能证明定义稳定。核实自动反馈还须检查信任状态、回调输出和下方接收试验。
 - 撤销时先停观察进程。使用原参数执行 configure --remove，预览后加 --apply。仅删除精确匹配的处理器。再用 `python -B -m examples.migrate_project "$ROOT" --rollback "$NEW_PRIVATE_DIR"` 预览，确认游标和文件仍匹配后加 --apply。不会删除账本或观测记录。
 
 ### 零工具盲测
@@ -97,7 +113,9 @@ python -B -m examples.trial_feedback "$SECOND_TEST_ROOT" --rotate
 
 ## 本轮请求与委派
 
-日常绑定无需逐轮点名技能。`examples.daily` 的输入回调会核对 T3 的活动会话、最新轮次和对应消息。确认的服务端唤醒、MCP 转发和代理消息归为 `automatic`。旧投影缺少必要字段、来源不明或用户文本不符时归为 `unknown`。工具回调不重新解释意图。
+日常绑定无需逐轮点名技能。`examples.daily` 的输入回调会核对 T3 的活动会话、最新轮次和对应消息。网页和手机端用户消息使用同一规则。首条按轮次的 `userMessageId` 关联，后续追加按已完成的 `user_message` 记录、`steer` 标记及轮内序号关联。回调文本须匹配最新输入。同一 Codex 轮次内只有更新的已核实序号可以改变请求，重复回调不会重新生成执行引用。旧投影没有轮内记录表时只能核实首条。
+
+确认的服务端唤醒、MCP 转发和代理消息归为 `automatic`。用户在唤醒后追加的消息单独核实。来源不明、最新追加缺损、用户文本不符或单轮用户记录超过 64 条时归为 `unknown`。工具回调不重新解释意图。
 
 自动唤醒和不明输入保留先前的交付类别与限制线索，收紧本轮可启动的动作。后续一句「继续」也不会恢复已失效的执行许可。输入分类可能误判，涉及混合要求或条件时须核对原话。请求表只保存分类、必要的引用和版本，不保存用户提示词。
 

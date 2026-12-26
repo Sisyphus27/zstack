@@ -120,7 +120,7 @@ class DailyTests(unittest.TestCase):
         event.update(cwd=str(self.root))
         event.update(changes)
         # Exercise the actual command, including quoting and the isolated Python import path.
-        return self.invoke(daily._command(scope,provider),json.dumps(event).encode())
+        return self.invoke(daily._command(scope,provider,pinned=True),json.dumps(event).encode())
 
     def test_hook_matches_strong_native_id_only_and_suppresses_duplicates(self):
         self.thread()
@@ -379,10 +379,101 @@ class DailyTests(unittest.TestCase):
         self.assertNotIn("fresh",json.dumps(partial))
         self.assertNotIn("maintenance",json.dumps(partial))
 
-    def test_rebind_updates_both_hooks_and_rejects_old_epoch(self):
+    def installed_codex(self, session=NATIVE, **changes):
+        config=json.loads((self.root/".codex/hooks.json").read_bytes())
+        event=dict(hook_event_name="UserPromptSubmit",session_id=session,
+                   prompt="PRIVATE prompt",cwd=str(self.root))
+        event.update(changes)
+        command=config["hooks"][event["hook_event_name"]][0]["hooks"][0]["command"]
+        return self.invoke(command,json.dumps(event).encode())
+
+    def legacy_codex(self, *, first=False):
+        config=self.root/".codex/hooks.json"
+        data=json.loads(config.read_bytes())
+        scope=SimpleNamespace(directory=self.root,t3_db=self.t3,parent=None if first else "main",
+                              epoch=1,revision=1,first_since=SINCE)
+        for event in ("PostToolUse","UserPromptSubmit"):
+            data["hooks"][event][0]["hooks"][0]["command"]=daily._command(scope,"codex",pinned=True)
+        data["hooks"]["Stop"]=[{"hooks":[{"type":"command","command":"echo custom"}]}]
+        config.write_bytes(json.dumps(data).encode())
+        return config
+
+    def test_migrate_pinned_codex_preserves_scope_and_unrelated_handlers(self):
         self.thread()
         self.cli("configure",first=True,extra=("--apply",))
         self.cli("watch",first=True)
+        config=self.legacy_codex(first=True)
+        before=config.read_bytes()
+        ledger=self.db.read_bytes()
+        other=(self.root/".agents/hooks.json").read_bytes()
+        self.assertEqual(self.cli("migrate-hooks",first=True)["changed"],[".codex/hooks.json"])
+        self.assertEqual(config.read_bytes(),before)
+        self.assertTrue(self.cli("migrate-hooks",first=True,extra=("--apply",))["applied"])
+        after=config.read_bytes()
+        self.assertEqual(json.loads(after)["hooks"]["Stop"],json.loads(before)["hooks"]["Stop"])
+        self.assertNotIn(b"--epoch",after)
+        self.assertFalse(self.cli("migrate-hooks",first=True,extra=("--apply",))["applied"])
+        self.assertEqual(config.read_bytes(),after)
+        self.assertEqual((self.root/".agents/hooks.json").read_bytes(),other)
+        self.assertEqual(self.db.read_bytes(),ledger)
+        self.assertIn("hookSpecificOutput",self.installed_codex())
+
+    def test_codex_steer_in_same_turn_replaces_intent_without_replaying_grants(self):
+        self.thread()
+        self.cli("configure",extra=("--apply",))
+        self.cli("watch")
+        self.current_input("请执行第一项")
+        def link(ordinal, key, prompt=None):
+            source="mobile" if prompt else "web"
+            data=dict(threadId="main",runId="r",creationSource=source,createdBy="user")
+            item=dict(data,type="user_message",status="completed",ordinal=ordinal,
+                      messageId=key,inputIntent="steer" if prompt else "turn_start")
+            with self.conn as db:
+                if prompt:
+                    msg=dict(data,id=key,role="user",streaming=False,text=prompt)
+                    db.execute(f"INSERT INTO {P}messages VALUES('main','r',?,'user',0,?,?)",
+                               (key,TURN,json.dumps(msg)))
+                db.execute(f"INSERT INTO {P}turn_items VALUES('main','r',?,'user_message','completed',?)",
+                           (ordinal,json.dumps(item)))
+
+        def request(prompt):
+            self.installed_codex(turn_id="shared",prompt=prompt)
+            return self.call("status")["request"]
+
+        link(1,"u")
+        first=request("请执行第一项")["ref"]
+        link(5,"v","先暂停")
+        # An out-of-order callback can arrive after T3 has stored the correction.
+        self.assertNotIn("ref",request("请执行第一项"))
+        paused=request("先暂停")
+        self.assertEqual(paused["mode"],"pause")
+        self.assertNotIn("ref",paused)
+        self.installed_codex(hook_event_name="PostToolUse",turn_id="shared",prompt="请执行第一项")
+        self.assertEqual(self.call("status")["request"]["mode"],"pause")
+        link(6,"w","请执行第二项")
+        second=request("请执行第二项")["ref"]
+        self.assertNotEqual(first,second)
+        self.assertEqual(request("请执行第二项")["ref"],second)
+        self.assertNotIn("ref",request("请执行第一项"))
+
+    def test_follower_cannot_pick_a_thread_or_revive_retired_registration(self):
+        self.thread()
+        self.cli("configure",extra=("--apply",))
+        self.assertEqual(self.installed_codex(),{})
+        self.assertNotIn("observation",self.call("status"))
+        self.cli("watch")
+        self.assertIn("hookSpecificOutput",self.installed_codex())
+        self.call("handoff",to="new",reason="wait for a reviewed binding")
+        self.assertEqual(self.installed_codex(prompt="请执行",turn_id="late"),{})
+        self.assertNotIn("observation",self.call("status"))
+
+    def test_rebind_keeps_reviewed_codex_command_and_rejects_old_session(self):
+        self.thread()
+        self.cli("configure",first=True,extra=("--apply",))
+        self.cli("watch",first=True)
+        hook=self.root/".codex/hooks.json"
+        reviewed=hook.read_bytes()
+        self.assertIn("hookSpecificOutput",self.installed_codex())
         self.thread("next",native="next-native")
         self.thread("child",parent="main")
         extra=("--to","second","--reason","new primary")
@@ -394,14 +485,17 @@ class DailyTests(unittest.TestCase):
         done=self.cli("rebind",parent="next",extra=(*extra,"--apply"))
         self.assertTrue(done["applied"])
         self.assertEqual((done["bound_parent"],done["epoch"]),("next",2))
-        self.assertEqual(set(done["changed_hooks"]),{".codex/hooks.json",".agents/hooks.json"})
+        self.assertEqual(hook.read_bytes(),reviewed)
+        self.assertEqual(done["changed_hooks"],[".agents/hooks.json"])
+        self.assertEqual(self.installed_codex(),{})
         self.assertEqual(self.hook(),{})
         for name in done["changed_hooks"]:
             hooks=(self.root/name).read_text(encoding="utf-8")
             self.assertIn("--epoch 2",hooks)
             self.assertIn("--parent next",hooks)
         self.assertEqual(self.cli("check",first=True,code=1)["status"],"unavailable")
-        self.assertIn("hookSpecificOutput",self.hook(parent="next",epoch=2,session="next-native"))
+        self.assertIn("hookSpecificOutput",self.installed_codex(session="next-native"))
+        self.assertEqual(self.cli("configure",parent="next",epoch=2,extra=("--apply",))["changed"],[])
         result=self.call("status")
         self.assertEqual((result["controller"],result["epoch"],result["observation"]["bound_parent"]),
                          ("second",2,"next"))
@@ -428,7 +522,7 @@ class DailyTests(unittest.TestCase):
                  extra=("--to","next","--reason","guarded","--apply"),code=1)
         self.assertEqual(self.db.read_bytes(),before)
 
-    def test_rebind_after_plan_update_refreshes_both_hooks(self):
+    def test_rebind_after_plan_update_keeps_codex_definition(self):
         self.thread()
         self.cli("configure",first=True,extra=("--apply",))
         self.cli("watch",first=True)
@@ -442,8 +536,8 @@ class DailyTests(unittest.TestCase):
         done=self.cli("rebind",epoch=2,revision=2,extra=extra)
         self.assertTrue(done["applied"])
         self.assertEqual((done["bound_parent"],done["epoch"]),("main",3))
-        self.assertEqual(set(done["changed_hooks"]),set(fleet.HOOKS))
-        for name in fleet.HOOKS:
+        self.assertEqual(done["changed_hooks"],[".agents/hooks.json"])
+        for name in done["changed_hooks"]:
             hooks=(self.root/name).read_text(encoding="utf-8")
             for option in ("--epoch 3","--revision 2","--parent main"):
                 self.assertIn(option,hooks)
@@ -452,7 +546,7 @@ class DailyTests(unittest.TestCase):
         self.assertEqual((binding["epoch"],binding["revision"],binding["parent"]),(3,2,"main"))
         self.assertEqual(self.cli("watch",epoch=3,revision=2)["status"],"ok")
         self.assertEqual(self.hook(),{})
-        self.assertIn("hookSpecificOutput",self.hook(epoch=3,revision=2))
+        self.assertIn("hookSpecificOutput",self.installed_codex())
         state=self.call("status")
         self.assertEqual((state["epoch"],state["revision"],state["observation"]["status"]),(3,2,"ok"))
 
