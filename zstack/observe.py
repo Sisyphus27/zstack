@@ -7,6 +7,7 @@ import json
 import hashlib
 from pathlib import Path, PureWindowsPath
 import re
+import unicodedata
 
 from .intake import _ACTIVE, _TERMINAL, _identifier, _truncated, _unique
 from .journal import _FENCE, _root, _utc
@@ -155,7 +156,11 @@ def _excerpt(text, *, inline=True):
         if example or line.startswith(("    ", "\t")) or _CODE.search(plain):
             continue
         if not plain.isprintable():
-            raise ValueError("invalid T3 final answer")
+            # Normalize only space separators in the excerpt. The source digest
+            # still covers the original text, including its exact spacing.
+            plain = "".join(" " if unicodedata.category(c) == "Zs" else c for c in plain)
+            if not plain.isprintable():
+                raise ValueError("invalid T3 final answer")
         lines.append(plain)
     prose = "\n".join(lines)
     return prose[:_TEXT], len(prose) > _TEXT

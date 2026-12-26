@@ -1,5 +1,6 @@
 """Only synthetic projection data. No live T3 process, project or home directory."""
 from contextlib import contextmanager
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -344,6 +345,28 @@ class ObserveTests(unittest.TestCase):
         self.assertEqual(len(queries), 2)
         self.assertFalse(any("payload_json" in sql or "closed" in sql for sql in queries))
         self.assertNotIn("sensitive", str(result))
+
+    def test_space_separators_are_display_only_and_raw_message_stays_identifiable(self):
+        raw = "研究\u3000问题\nA\u00a0B\u2009C\u202fD\n> 隐去\u3000引文"
+        run = self.turn(1)
+        self.message(run, raw)
+        self.db.commit()
+        sources = {}
+        result = observe(self.path, self.root, "parent", since=SINCE, sources=sources)
+        self.assertEqual(result["status"], "ok")
+        excerpt, = result["excerpts"]
+        self.assertEqual(excerpt["text"], "研究 问题\nA B C D")
+        self.assertFalse(excerpt["verified"])
+        self.assertEqual(sources[run][0], hashlib.sha256(raw.encode()).hexdigest())
+        self.assertEqual(sources[run][2], excerpt["text"])
+
+    def test_space_separators_never_mask_controls_or_hidden_formatting(self):
+        for i, char in enumerate(("\0", "\t", "\u200b", "\u202e", "\ufeff"), 1):
+            self.message(self.turn(i), "甲\u3000" + char + "乙")
+        self.message(self.turn(6), "另一轮仍可用。")
+        result = self.observe()
+        self.assertEqual(result["status"], "degraded")
+        self.assertEqual([x["text"] for x in result["excerpts"]], ["另一轮仍可用。"])
 
     def test_multiline_protocol_html_and_oversized_payload_never_enter_an_excerpt(self):
         self.message(self.turn(1), '合成样例核对完成。\nZSTACK/3 {\n  "key":"sensitive"\n}\n'
