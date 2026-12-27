@@ -167,6 +167,12 @@ class ManagedUpdateTests(unittest.TestCase):
     def test_10_7_0_managed_upgrade_preserves_local_policy_and_checks_guide(self):
         self.check_managed_upgrade("10.7.0")
 
+    def test_managed_upgrade_from_10_8_0(self):
+        self.check_managed_upgrade("10.8.0")
+
+    def test_managed_upgrade_from_10_8_1(self):
+        self.check_managed_upgrade("10.8.1")
+
     def check_managed_upgrade(self, version):
         code=original_runtime(self,version)
         mapping=original_file(self,version,"skills/z-mode/harness-t3.md")
@@ -174,7 +180,7 @@ class ManagedUpdateTests(unittest.TestCase):
         prefix=(self.home/".pstack").as_posix().encode()
         for client in (".codex/skills",".gemini/config/skills"):
             path=self.home/client/"z-mode"
-            if version in ("10.5.0","10.6.0","10.7.0"):
+            if version in ("10.5.0","10.6.0","10.7.0","10.8.0","10.8.1"):
                 guide=original_file(self,version,"skills/z-mode/references/research.md")
                 (path/"references/research.md").write_bytes(guide.replace(b"<PSTACK_DIR>",prefix))
             else:
@@ -202,9 +208,54 @@ class ManagedUpdateTests(unittest.TestCase):
         installed.write_bytes(mapping.replace(b"<PSTACK_DIR>",prefix))
         result=self.update()
         self.assertEqual((result["version"],result["pending"]),(managed_update.__version__,0))
+        self.assertEqual(self.update("check")["pending"],0)
+        for client in (".codex/skills",".gemini/config/skills"):
+            for name in ("SKILL.md","references/research.md"):
+                target=(install.SKILL/name).read_bytes().replace(b"<PSTACK_DIR>",prefix)
+                self.assertEqual((self.home/client/"z-mode"/name).read_bytes(),target)
         self.assertIn(b"principle-model-the-domain", (installed.parent/"references/research.md").read_bytes())
         self.assertIn(b"agent-transcripts/",installed.read_bytes())
         self.assertEqual(self.db.read_bytes(),ledger)
+
+    def future_vendor(self, *, added=False):
+        with redirect_stdout(StringIO()):
+            pin, files = install.local_files()
+        name = "skills/new/SKILL.md" if added else "skills/figure-it-out/SKILL.md"
+        files[name] = files.get(name, b"") + b"\n# synthetic change\n"
+        pin["blobs"][name] = install.blob_id(files[name])
+        files["source.json"] = (json.dumps(pin, sort_keys=True, indent=2) + "\n").encode()
+        return patch.object(install, "local_files", return_value=(pin, files)), name, files
+
+    def test_pinned_vendor_updates_in_transaction(self):
+        vendor, name, files = self.future_vendor()
+        before = self.snapshot()
+        with vendor:
+            self.assertEqual(self.update("check")["host_pending"], 4)
+            self.assertEqual(self.snapshot(), before)
+            self.assertTrue(self.update()["applied"])
+            for key in (name, "source.json"):
+                path = self.home / ".pstack" / key
+                self.assertEqual(path.read_bytes(), files[key])
+                self.assertEqual((self.backup / "host/.pstack" / key).read_bytes(), before[path])
+            self.assertEqual(self.update()["pending"], 0)
+
+    def test_vendor_rejects_inventory_or_local_changes(self):
+        def refuses(vendor):
+            before = self.snapshot()
+            with vendor, self.assertRaises(managed_update.ManualReview):
+                self.update()
+            self.assertEqual(self.snapshot(), before)
+            self.assertFalse(self.backup.exists())
+        refuses(self.future_vendor(added=True)[0])
+        base = self.home / ".pstack"
+        vendor, name, _ = self.future_vendor()
+        (base / name).write_bytes(b"local")
+        refuses(vendor)
+        # Locally re-signing an edit in the manifest cannot authorize a replacement.
+        pin = json.loads((base / "source.json").read_bytes())
+        pin["blobs"][name] = install.blob_id(b"local")
+        (base / "source.json").write_bytes(json.dumps(pin).encode())
+        refuses(self.future_vendor()[0])
 
     def test_postflight_failure_rolls_back_both_layers(self):
         self.prior_rules()
@@ -217,7 +268,7 @@ class ManagedUpdateTests(unittest.TestCase):
                 raise ValueError("synthetic postflight failure")
             return preflight(home, root)
 
-        with patch.object(managed_update, "_preflight", fail_after_project):
+        with self.future_vendor()[0], patch.object(managed_update, "_preflight", fail_after_project):
             with self.assertRaisesRegex(ValueError, "synthetic postflight"):
                 self.update()
         self.assertEqual(self.snapshot(), before)

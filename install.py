@@ -79,8 +79,8 @@ def write_files(files, dry_run):
     print("预览" if dry_run else "写入", changed, "个文件")
 
 
-def api(path):
-    endpoint = "repos/cursor/plugins/git/" + path
+def api(path, repo="cursor/plugins"):
+    endpoint = f"repos/{repo}/git/" + path
     if shutil.which("gh"):
         cmd = ["gh", "api", "--hostname", "github.com", endpoint]
         result = subprocess.run(cmd, capture_output=True, timeout=30)
@@ -90,11 +90,35 @@ def api(path):
         return json.load(r)
 
 
-def tree(ref):
-    result = api("trees/" + ref)
+def tree(ref, repo="cursor/plugins"):
+    result = api("trees/" + ref, repo)
     if result["truncated"]:
         raise ValueError("GitHub 目录清单不完整")
-    return {entry["path"]: entry["sha"] for entry in result["tree"]}
+    return {entry["path"]: entry["sha"] for entry in result["tree"]
+            if "?recursive=" not in ref or entry.get("type") != "tree"}
+
+
+def _inventory(name, before, after, selected=()):
+    """Compare paths, including unknown capabilities. Never install from this report."""
+    changed = sorted(p for p in (before.keys() | after.keys()) - set(selected)
+                     if before.get(p) != after.get(p))
+    print(f"{name} {len(changed)} 处变化，仅供复核")
+    for path in changed:
+        kind = "新增" if path not in before else "移除" if path not in after else "修改"
+        print(kind, repr(path))
+
+
+def check_research_reference():
+    # Last reviewed RStack 0.65.0, 729478fc. No RStack code is installed or executed.
+    repo = "taixuann/rstack"
+    reviewed = "3335491002f5ae1e433a8280de447a27c9a60a9c"
+    commit = api("ref/heads/main", repo)["object"]["sha"]
+    latest = api("commits/" + commit, repo)["tree"]["sha"]
+    print("RStack 参考上游", commit, "目录", latest)
+    if latest == reviewed:
+        print("与已审阅的 0.65.0 目录一致")
+        return
+    _inventory("RStack", tree(reviewed + "?recursive=1", repo), tree(latest + "?recursive=1", repo))
 
 
 def download(name, sha):
@@ -118,6 +142,8 @@ def upstream(pin, originals, sources, accept, dry_run):
     remote = tree(folder + "?recursive=1")
     print("上游提交", commit, "pstack", folder)
     blobs = pin["blobs"]
+    if not accept and folder != pin["tree"]:
+        _inventory("pstack 已选范围外", tree(pin["tree"] + "?recursive=1"), remote, blobs)
     missing = blobs.keys() - remote.keys()
     if missing:
         raise ValueError(f"已选文件被移除或改名，保留原版 {sorted(missing)}")
@@ -137,10 +163,13 @@ def upstream(pin, originals, sources, accept, dry_run):
             if added:
                 print("请复核新增平台引用", name, ", ".join(sorted(added)))
     check_routes(sources, {**originals, **updates})
-    if not accept:
+    if not accept or folder == pin["tree"] and not changed:
         print(f"已选范围有 {len(changed)} 处变化")
+        if folder == pin["tree"] and not changed:
+            print("pstack 全目录一致，保留现有清单")
         return
 
+    print("发布前须核对旧版原件、受管升级及本地定制保护。先运行 --check 查看清单外变化。")
     meta = ".cursor-plugin/plugin.json"
     version = json.loads(download(meta, remote[meta]))["version"]
     candidate = dict(pin, commit=commit, tree=folder, version=version, blobs={n: remote[n] for n in blobs})
@@ -684,6 +713,7 @@ def main():
     mode.add_argument("--sync", action="store_true",
                       help="升级并核对独立运行时、标准主控入口及科研参考，不更新其余规则或项目包")
     mode.add_argument("--check", action="store_true", help="只读比较上游 main")
+    mode.add_argument("--check-research", action="store_true", help="只读比较 pstack 和 RStack 上游，含清单外变化")
     mode.add_argument("--accept", metavar="COMMIT", help="仅将上游完整提交同步到 vendor/pstack")
     args = parser.parse_args()
     if args.accept is not None and not re.fullmatch("[0-9a-f]{40}", args.accept):
@@ -696,8 +726,10 @@ def main():
         return
     pin, files = local_files()
     sources = {name: (SKILL / name).read_bytes() for name in SKILL_FILES}
-    if args.check or args.accept:
+    if args.check or args.check_research or args.accept:
         upstream(pin, files, sources, args.accept, args.dry_run)
+        if args.check_research:
+            check_research_reference()
     else:
         check_routes(sources, files)
         install(args.home.expanduser().resolve(), files, sources, args.dry_run,
@@ -705,6 +737,10 @@ def main():
 
 
 if __name__ == "__main__":
+    # Isolated Python omits the script directory. Import only from this
+    # distribution, never from the caller's working directory.
+    if sys.flags.isolated:
+        sys.path.insert(0, str(ROOT))
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
     try:

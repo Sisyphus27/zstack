@@ -25,6 +25,8 @@ from zstack.project import START, END, _checked, _write, instructions, read
 # SHA-256 of the canonical member-name -> content SHA-256 map, excluding only
 # project.json. ZIP timestamps and compression do not identify a release.
 _RELEASES = {
+    "03859ad74ce2a68c29d00fe62205c119cd57f338f90ab6fa6feca0864fdda2f1": "10.8.1",  # eb6c1da
+    "2f36991b5740187d8ec56e84b5f852447b6f7851dd5e550526dc59c15664f2eb": "10.8.0",  # d04659e
     "5992227b88275395fb38053d63a8a69274c9b8e8e7e4d2a73e4a0a2818da5489": "10.7.0",  # 0080c90
     "ab8aeb7b2e984977b32cf43122d0fc2091a91442c93f9b53c6888a72e1c059d7": "10.6.0",  # 8f08d18
     "1c63a491980601bf359629cb1ea75af52373ef2ba6e2ac8291927639fe77843e": "10.5.0",  # 4fef676
@@ -65,9 +67,10 @@ def _rules(raw, legacy):
         if (not before.lstrip("\ufeff") or before.endswith("\n")) and (not after or after.startswith(("\n","\r\n"))):
             for windows in (False, True):
                 new = instructions(windows).rstrip("\n")
-                expected = _legacy(windows) if legacy else new
+                previous = new.replace("## zstack\n", "## zstack v10.1\n", 1)
+                expected = (_legacy(windows),) if legacy else (new, previous)
                 for nl in ("\n", "\r\n"):
-                    if START + block + END == expected.replace("\n", nl):
+                    if any(START + block + END == rule.replace("\n", nl) for rule in expected):
                         return (before + new.replace("\n", nl) + after).encode()
     raise ValueError("missing, duplicated or customized project rules")
 

@@ -34,6 +34,14 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(run.returncode == 0, success, run.stderr or run.stdout)
         return run.stdout if success else run.stderr
 
+    def test_isolated_release_installs_and_syncs_outside_its_directory(self):
+        command = [sys.executable, "-I", "-S", "-B", ROOT / "install.py", "--home", self.home]
+        for option in ("--no-provider-repair", "--sync"):
+            run = subprocess.run([*command, option], cwd=self.home.parent, capture_output=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertTrue((self.home / ".zstack/runtime/zstack/context.py").is_file())
+        self.assertTrue((self.home / ".codex/skills/z-mode/references/research.md").is_file())
+
     def test_clean_install_matches_manifest(self):
         preview = self.install("--dry-run")
         self.assertFalse(self.home.exists())
@@ -249,8 +257,9 @@ class InstallTests(unittest.TestCase):
             self.assertIn("(overlay.md)", guards)
             self.assertIn("(references/research.md)", guards)
             guide = (folder / "references/research.md").read_text(encoding="utf-8")
-            for name in ("model-the-domain", "explain-the-number", "attack-the-premise"):
-                path = mode.parent / ("principle-" + name) / "SKILL.md"
+            for name in ("principle-model-the-domain", "principle-explain-the-number",
+                         "principle-attack-the-premise", "figure-it-out", "show-me-your-work"):
+                path = mode.parent / name / "SKILL.md"
                 self.assertIn(path.as_posix(), guide)
                 self.assertTrue(path.is_file())
             self.assertNotIn("poteto-mode", light + guards)
@@ -1384,6 +1393,44 @@ Path("score.csv").write_text(",".join(map(str, scores)))
                 else:
                     with self.assertRaisesRegex(SystemExit, "核对分馆"):
                         scenarios.check(folder)
+
+    def test_inventory_outside_pin_and_unchanged_tree(self):
+        pin, originals = install.local_files()
+        sources = {n:(install.SKILL/n).read_bytes() for n in install.SKILL_FILES}
+        more = {"skills/new-method/SKILL.md":"a","agents/critic.md":"c","hooks/new.json":"h"}
+        before = {"skills/retired/SKILL.md":"b","agents/critic.md":"d"}
+        remote = {**pin["blobs"], **more}
+        out = io.StringIO()
+        with patch.object(install, "api", side_effect=[{"object":{"sha":"head"}},{"tree":{"sha":"root"}}]), \
+                patch.object(install,"tree",side_effect=[{"pstack":"other"},remote,before]), \
+                patch.object(install,"download",side_effect=AssertionError), \
+                patch.object(install,"write_files",side_effect=AssertionError), redirect_stdout(out):
+            install.upstream(pin,originals,sources,None,False)
+        for path in (*more, *before):
+            self.assertIn(path,out.getvalue())
+        self.assertIn("0 处变化",out.getvalue())
+        with patch.object(install,"api",return_value={"tree":{"sha":"root"}}), \
+                patch.object(install,"tree",side_effect=[{"pstack":pin["tree"]},remote]), \
+                patch.object(install,"download",side_effect=AssertionError), \
+                patch.object(install,"write_files",side_effect=AssertionError), redirect_stdout(out):
+            install.upstream(pin,originals,sources,"a"*40,False)
+
+    def test_research_reference_is_inventory_only(self):
+        old="skills/research-mode/playbooks/old.md"
+        new="skills/new-method/SKILL.md"
+        responses=[{"object":{"sha":"new"}},{"tree":{"sha":"new-tree"}},
+                   {"tree":[{"path":old,"type":"blob","sha":"old"}],"truncated":False},
+                   {"tree":[{"path":new,"type":"blob","sha":"new"}],"truncated":False}]
+        out=io.StringIO()
+        with patch.object(install,"api",side_effect=responses) as fetch, \
+                patch.object(install,"write_files",side_effect=AssertionError), redirect_stdout(out):
+            install.check_research_reference()
+        self.assertIn(old,out.getvalue())
+        self.assertIn(new,out.getvalue())
+        self.assertTrue(all("taixuann/rstack" in str(call) for call in fetch.call_args_list))
+        with patch.object(install,"api",return_value={"tree":[],"truncated":True}):
+            with self.assertRaises(ValueError):
+                install.tree("truncated?recursive=1")
 
     def test_accept_checks_candidate_before_writing(self):
         vendor = self.copy_checkout() / "vendor/pstack"

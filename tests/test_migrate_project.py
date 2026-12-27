@@ -1,6 +1,8 @@
 """Synthetic bindings only. No home directory, live T3 or historical Git checkout."""
 import json
 import os
+from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 import subprocess
 import sys
@@ -14,19 +16,25 @@ from zstack.project import instructions, read
 from zstack.runtime import apply
 
 _RELEASES={"10.3.1":"a96157f", "10.4.0":"68ba7a6", "10.4.1":"1dc416c", "10.5.0":"4fef676",
-           "10.6.0":"8f08d18", "10.7.0":"0080c90"}
+           "10.6.0":"8f08d18", "10.7.0":"0080c90", "10.8.0":"d04659e", "10.8.1":"eb6c1da"}
+
+
+@lru_cache(maxsize=None)
+def _release_files(version):
+    """Read one immutable Git snapshot, not a process per source file."""
+    repo=Path(__file__).resolve().parents[1]
+    data = subprocess.check_output(
+        ["git","-C",str(repo),"archive","--format=zip",_RELEASES[version],"zstack","skills/z-mode"],
+        stderr=subprocess.PIPE, timeout=10)
+    with zipfile.ZipFile(BytesIO(data)) as archive:
+        return {n:archive.read(n) for n in archive.namelist() if not n.endswith("/")}
 
 
 def original_file(test, version, name):
-    repo=Path(__file__).resolve().parents[1]
     try:
-        run=subprocess.run(["git","-C",str(repo),"show",f"{_RELEASES[version]}:{name}"],
-                           capture_output=True,timeout=10)
-    except FileNotFoundError:
-        test.skipTest("Git release object unavailable")
-    if run.returncode:
+        return _release_files(version)[name]
+    except (FileNotFoundError, subprocess.CalledProcessError):
         test.skipTest(f"{version} release object unavailable")
-    return run.stdout
 
 
 def original_runtime(test, version):
@@ -137,21 +145,34 @@ class MigrationTests(unittest.TestCase):
     def test_exact_10_7_0_upgrade_preserves_seed_and_ledger(self):
         self.check_upgrade("10.7.0")
 
-    def check_upgrade(self, version):
+    def test_renumbered_release_round_trips_the_last_installed_project(self):
+        self.check_upgrade("10.8.1", rollback=True)
+
+    def test_phase_release_before_unicode_fix(self):
+        self.check_upgrade("10.8.0")
+
+    def check_upgrade(self, version, rollback=False):
         code=original_runtime(self,version)
         self.assertEqual(upgrade._RELEASES[upgrade._hash(code)],version)
         with zipfile.ZipFile(self.archive,"w") as z:
             for name,data in dict(code,**{"project.json":self.seed}).items():
                 z.writestr(name,data)
         self.settings.write_text(json.dumps(dict(self.meta,capture="local-v1")),encoding="utf-8")
-        self.agents.write_bytes(self.rules(instructions(False).rstrip("\n")))
-        self.gemini.write_bytes(instructions(True).encode())
+        self.agents.write_bytes(self.rules(instructions(False).rstrip("\n").replace(
+            "## zstack\n", "## zstack v10.1\n")))
+        self.gemini.write_bytes(instructions(True).replace("## zstack\n", "## zstack v10.1\n").encode())
         before=self.db.read_bytes()
+        original=self.snapshot()
         self.assertTrue(self.migrate()["applied"])
         with zipfile.ZipFile(self.archive) as z:
             self.assertEqual(z.read("project.json"),self.seed)
         self.assertEqual(read(self.archive,journal=False)["version"],upgrade.__version__)
         self.assertEqual(self.db.read_bytes(),before)
+        if rollback:
+            self.assertFalse(upgrade.migrate(self.root)["changes"])
+            self.assertTrue(upgrade.migrate(self.root, apply=True, rollback=self.backup)["applied"])
+            self.assertEqual(self.snapshot(), original)
+            self.assertEqual(upgrade.migrate(self.root)["previous"], version)
 
     def test_cli_current_package_preview_does_not_call_t3(self):
         self.migrate()

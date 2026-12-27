@@ -85,6 +85,73 @@ class InquiryTests(TestCase):
                          "PRIVATE 反例", "PRIVATE 所有交付"]:
             self.assertFalse(fragment.encode() in stored, "raw inquiry content stored")
 
+    def test_question_with_one_decision_can_return_to_evidence(self):
+        self.assertIn("单个研究问题也可登记", self.first)
+        self.cli({"items":["PRIVATE 一个待定的选择"]})
+        pending = self.post()
+        self.assertIn("科研自检尚缺第 1 项", pending)
+        self.assertIn("最新用户原话", pending)
+        self.assertNotIn("什么观察会改变选择", pending)
+        self.assertEqual(self.post(), "")
+        old=self.review(1)
+        self.assertEqual(old["pending"], [])
+        changed={"reopen":[1],"change":"PRIVATE data revision 2"}
+        status=self.cli(changed)
+        self.assertEqual((status["pending"],status["recheck"]),([1],[1]))
+        self.assertFalse(status["verified"])
+        self.assertEqual(self.cli(changed),status)
+        msg=self.post()
+        self.assertIn("复查",msg)
+        self.assertNotIn("PRIVATE",msg)
+        self.assertEqual(self.post(),"")
+        self.assertEqual(self.stop()["decision"],"block")
+        self.review(1,reject=True)  # a retry of the obsolete assessment
+        new=self.cli(dict(scope=["选项"],review=[[1,"PRIVATE 结论 1","PRIVATE 新原件"]]))
+        self.assertEqual(new["pending"],[])
+        self.assertFalse(new.get("recheck"))
+        self.assertEqual(self.cli(changed),new)
+        self.assertEqual(self.stop(),{})
+        self.assertNotIn("ref",self.d.call("status")["request"])
+        self.assertNotIn(b"PRIVATE data revision",self.d.db.read_bytes())
+
+    def test_two_corrections_never_restore_a_withdrawn_check_or_its_text(self):
+        self.cli({"items": ["方向", "限制"]})
+        old = [1, "原来成立", "旧表", {"verbatim": "原表曾支持这个判断"}]
+        retained = [2, "适用范围", "对照", {"verbatim": "仅针对本轮的对照样本"}]
+        form = dict(scope=["方向", "限制"], review=[old, retained])
+        self.cli(form)
+        one = dict(reopen=[1], change="核对更正表 1")
+        two = dict(reopen=[1], change="核对更正表 2")
+        self.assertEqual(self.cli(one)["verbatim"], [2])
+        self.cli(dict(form, review=[[1, "有变化", "表一"]]))
+        self.cli(two)
+        self.cli(form, reject=True)
+        self.cli(dict(form, review=[[1, "有变化", "表一"]]), reject=True)
+        current = self.cli(dict(form, review=[[1, "不成立", "表二"]]))
+        self.assertEqual(self.cli(one), current)
+        self.assertEqual(current["verbatim"], [2])
+        self.assertEqual(self.stop(last_assistant_message="不成立，仅针对本轮的对照样本。"), {})
+
+    def test_only_affected_results_are_reopened_and_no_stale_grants(self):
+        self.cli(self.start)
+        self.review(1,3)
+        change=dict(reopen=[3],change="PRIVATE baseline replaced")
+        for ids in ([],[1,1],[True],[0],["1"],[1,4],[1,2]):
+            self.cli(dict(change,reopen=ids),reject=True)
+        for bad in (dict(change,change=" "),dict(change,grant=True),dict(reopen=[3])):
+            self.cli(bad,reject=True)
+        self.assertEqual(self.cli({"show":True})["pending"],[2])
+        self.assertEqual(self.cli(change)["pending"],[2,3])
+        self.assertEqual(self.review(2)["pending"],[3])
+        self.assertEqual(self.d.cli("check")["inquiry"]["recheck"],[3])
+        self.cli({"hold":"等待授权"})
+        self.cli(change,reject=True)
+        self.assertEqual(self.stop(),{})
+        self.d.current_input("请改为另一项分析")
+        token=self.extract(self.submit("请改为另一项分析","second"))
+        self.cli(change,reject=True)
+        self.assertEqual(self.cli({"show":True},token)["count"],0)
+
     def test_append_without_overwriting_complete_and_negative(self):
         self.cli(self.start)
         self.review(3, 1)

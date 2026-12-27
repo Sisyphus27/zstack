@@ -32,14 +32,15 @@ class ManualReview(ValueError):
 _A6_MAPPING = "44c3a4aa933fac7a16591c5cb8dcbc429e50cc2dd8d6eccbc0489af769ff5503"
 # a96157f, from the same template.
 _V10_3_1_MAPPING = "eed3953e7cc0a45236c4d958b4444d78866d763450be49ab2d091e2443f64099"
+# 10.8.1 vendor/pstack/source.json, also shipped in 0.10.9.
+_PSTACK_PRIORS = {"401a34a6fa0babee57d8da10e671ae4305b38fb7db4af56a6643214fcd39e648"}
 
 
 def _check_rules(home):
     # Full installation can retire skills and rewrite customized files.
     # Compare only. In particular, never replace hard-linked provider rules.
     base = home / ".pstack"
-    _, files = install.local_files()
-    expected = {base / n: data for n, data in files.items()}
+    expected = {}
     mappings = {}
     for client, rules in ((".codex/skills", ".codex/AGENTS.md"),
                           (".gemini/config/skills", ".gemini/GEMINI.md")):
@@ -101,11 +102,33 @@ def _bytes(p):
     return project._required(p)
 
 
+def _pstack(base, desired, existing):
+    # local_files verifies the authenticated release. A self-declared local
+    # manifest must never authorize overwriting edits. No add/remove/rename.
+    pin, files = install.local_files()
+    manifest = base / "source.json"
+    raw = _bytes(manifest)
+    if raw != files["source.json"] and sha256(raw).hexdigest() not in _PSTACK_PRIORS:
+        raise ManualReview()
+    previous = json.loads(raw)["blobs"]
+    if previous.keys() != pin["blobs"].keys():
+        raise ManualReview()
+    for name, blob in previous.items():
+        path = base / name
+        old = _bytes(path)
+        if install.blob_id(old) != blob:
+            raise ManualReview()
+        existing[path], desired[path] = old, files[name]
+    # Write the new manifest only after all corresponding files.
+    existing[manifest], desired[manifest] = raw, files["source.json"]
+
+
 def _preflight(home, root):
     mappings = _check_rules(home)
     desired, digest = _render(home)
     desired.update(mappings)
     existing = {p: _bytes(p) for p in desired}
+    _pstack(home / ".pstack", desired, existing)
     # Validate the same bytes we back up, including both launchers. Only
     # an exact prior mapping expanded for this home can be replaced.
     prefix = (home / ".pstack").as_posix()

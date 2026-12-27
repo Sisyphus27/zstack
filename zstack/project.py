@@ -22,7 +22,7 @@ END = "<!-- /zstack:project:v10 -->"
 
 def instructions(windows):
     py = "py -3" if windows else "python3"
-    return "\n".join((START, "## zstack v10.1",
+    return "\n".join((START, "## zstack",
         f"主控接续或换人时在项目根运行一次 `{py} -B .zstack/v10.pyz resume`。"
         "先看目标、当前问题、未解反证和待核事项。局部任务须说明对主线的影响。保留项目规则、证据核验和授权边界。",
         "单查直答，讨论只读。主控答复不附交接协议或机器记录。已执行操作先查回执。"
@@ -266,6 +266,33 @@ def _inquiry_list(ticket, labels):
     return digests
 
 
+def _reopen(assessment, payload):
+    """Invalidate only the cited reviews and any exact wording tied to them."""
+    ids = payload["reopen"]
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= len(assessment.get("items", ()))
+            or any(type(i) is not int or i < 1 for i in ids) or len(set(ids)) != len(ids)):
+        raise ValueError("invalid inquiry selection")
+    change = " ".join(_inquiry_text(payload["change"]).split())
+    signal = _inquiry_digest(assessment["ticket"], change)
+    reviewed = dict(assessment.get("reviewed", {}))
+    previous = dict(assessment.get("superseded", {}))
+    literals = dict(assessment.get("verbatim", {}))
+    for key in map(str, ids):
+        # Late retries can arrive after a second, different correction.
+        history = previous.get(key, {})
+        if signal in history:
+            continue
+        if key not in reviewed:
+            raise ValueError("no completed review for this item")
+        previous[key] = {**history, signal: reviewed.pop(key)}
+        literals.pop(key, None)
+    if literals:
+        assessment["verbatim"] = literals
+    else:
+        assessment.pop("verbatim", None)
+    assessment.update(reviewed=reviewed, superseded=previous)
+
+
 def inquiry(package, ticket, payload):
     """Update a live turn's self-assessment without recording a decision."""
     from .auto import _local, _read
@@ -277,6 +304,8 @@ def inquiry(package, ticket, payload):
     encode(payload)
     if payload.keys()=={"review","scope"}:
         action="review"
+    elif payload.keys()=={"reopen","change"}:
+        action="reopen"
     elif len(payload)==1 and next(iter(payload)) in ("items","add","hold","show"):
         action=next(iter(payload))
     else:
@@ -307,6 +336,8 @@ def inquiry(package, ticket, payload):
             assessment["held"]=True
         elif held:
             raise ValueError("inquiry is held")
+        elif action=="reopen":
+            _reopen(assessment, payload)
         elif action in ("items","add"):
             digests=_inquiry_list(ticket,payload[action])
             if action=="items":
@@ -339,7 +370,10 @@ def inquiry(package, ticket, payload):
                 index,conclusion,basis=review[:3]
                 if type(index) is not int or not 1<=index<=len(items) or str(index) in updates:
                     raise ValueError("invalid review index")
-                updates[str(index)]=_inquiry_digest(ticket,_inquiry_text(conclusion),_inquiry_text(basis))
+                digest=_inquiry_digest(ticket,_inquiry_text(conclusion),_inquiry_text(basis))
+                if digest in assessment.get("superseded",{}).get(str(index),{}).values():
+                    raise ValueError("superseded review")
+                updates[str(index)]=digest
                 if len(review)==4:
                     fields(review[3],("verbatim",))
                     phrase=" ".join(_inquiry_text(review[3]["verbatim"],160).split())

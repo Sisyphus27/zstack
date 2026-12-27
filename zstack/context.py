@@ -238,6 +238,9 @@ def inquiry_status(inquiry):
     reviewed = inquiry.get("reviewed", {})
     status = dict(count=n, pending=[i for i in range(1,n+1) if str(i) not in reviewed],
                   held=bool(inquiry.get("held")), verified=False)
+    changed = [i for i in status["pending"] if str(i) in inquiry.get("superseded", {})]
+    if changed:
+        status["recheck"] = changed
     if "scope_count" in inquiry:
         status["unlisted"]=max(0,inquiry["scope_count"]-n)
     if "verbatim" in inquiry:
@@ -306,14 +309,17 @@ def _inquiry_hint(inquiry):
     py = "py -3" if os.name=="nt" else "python3"
     command = f"{py} -B .zstack/v10.pyz inquiry {inquiry['ticket']}"
     if not check["count"]:
-        return ("仅多项科研且获准自检时，在项目根运行 " + command +
-                '，标准输入 {"items":["要点一","要点二"]}。按原话和所指前文列交付，改题只列新范围。'
-                "单问、进度、暂停不登记。核对码不公开，不授权操作。")
+        return ("仅多步或多项科研且获准自检时，在项目根运行 " + command +
+                '，标准输入 {"items":["可独立漏答的交付"]}。单个研究问题也可登记。改题只列新范围。'
+                "单查、进度、暂停不登记。核对码不公开，不授权操作。")
+    changed = ("依据已变，复查" + _numbers(check["recheck"]) + "，用新依据复核。"
+               if check.get("recheck") else "")
     if check.get("unlisted"):
-        return ("按原话复核时比已登记多 "+str(check["unlisted"])+" 项，可能漏列。核对拆分粒度。用 "+
+        return (changed+"按原话复核时比已登记多 "+str(check["unlisted"])+" 项，可能漏列。核对拆分粒度。用 "+
                 command+' 和 {"add":["漏项"]} 补登，或更正 scope。只核原授权。')
     if check["pending"]:
-        return ("科研自检尚缺" + _numbers(check["pending"]) + "。先从最新用户原话和所指前文独立逐项还原，再核对拟交给用户的答复。用 " + command +
+        return (changed+"科研自检尚缺" + _numbers(check["pending"]) +
+                "。先从最新用户原话和所指前文独立逐项还原，再核对拟交给用户的答复。用 " + command +
                 '，标准输入 {"scope":["原话中的交付"],"review":[[1,"给用户的结论及前提","依据"]]}。'
                 '只在决定原样保留关键短句时给该行加第四项 {"verbatim":"须原样保留的完整短句"}。'
                 '漏列用 {"add":["要点"]}，暂停、受阻或待决定用 {"hold":"原因"}。不批准任何操作。')
@@ -559,6 +565,8 @@ def _finish(conn,state,identity,event,live):
         return {}
     reason = "本轮仍有登记的交付缺少独立核验。" if host_gap else ""
     if pending:
+        if coverage.get("recheck"):
+            reason += "依据已变，复查"+_numbers(coverage["recheck"])+"。"
         reason += ("科研自检尚缺" + _numbers(pending) + "。重读最新用户原话和所指前文，逐项核对答复、"
                    "依据和遗漏。用本轮 inquiry 复核，已答部分勿重做。")
     if unlisted:
@@ -799,7 +807,7 @@ def respond(args, event, *, origin=None, steer=None, live=None):
                 if result["request"]["mode"]!="status" or inquiry.get("items"):
                     lines.append(_inquiry_hint(inquiry))
                 elif not inquiry.get("held"):
-                    lines.append("若还包含多项科研交付，按项目科研指引，用同一个本轮核对码运行 inquiry 自检。")
+                    lines.append("若还包含多步或多项科研，按项目科研指引，用同一个本轮核对码运行 inquiry 自检。")
                 if not inquiry.get("held"):
                     lines.append(_phase_hint(inquiry))
         else:
