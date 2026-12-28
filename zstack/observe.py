@@ -458,6 +458,9 @@ def _children(db, parent, project, start, cutoff, events, issues, cursors, snaps
             state.update(delegation=phase, delivery=delivery, parent_run=_id(owner) if owner is not None else None,
                          delegation_id=_id(delegated) if delegated is not None else None,
                          ordinal=row[1] if state["run"] else None)
+            # Only the provider-native projection with a unique owner supplies this timestamp.
+            if owner_start:
+                state["provider_native"] = True
             if cursors is not None:
                 _between(db, state, cursors.get(child), born, start, cutoff)
                 if state.get("gap"):
@@ -485,7 +488,7 @@ def _children(db, parent, project, start, cutoff, events, issues, cursors, snaps
             issues.add("子代理状态或时间无法核实")
             if child in seen:
                 children.append(dict(_unknown(child), delegation=None, delivery=None, parent_run=None))
-    return children
+    return children, len(rows) > _CHILDREN
 
 
 def observe(path, directory, parent, *, since, child_cursors=None, child_snapshots=None, sources=None):
@@ -539,6 +542,6 @@ def observe(path, directory, parent, *, since, child_cursors=None, child_snapsho
             except (ValueError, TypeError, RecursionError):
                 issues.add("主线程轮次或最终答复无法核实")
         result["excerpts"].reverse()
-        result["children"] = _children(db, parent, project, start, cutoff, events, issues,
-                                       child_cursors, child_snapshots)
+        result["children"], result["child_page_truncated"] = _children(
+            db, parent, project, start, cutoff, events, issues, child_cursors, child_snapshots)
     return dict(result, status="degraded" if issues else "ok", issues=sorted(issues))

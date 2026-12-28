@@ -33,6 +33,29 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(ret.returncode,code,ret.stderr)
         return json.loads(ret.stdout)
 
+    def test_compact_resume_keeps_run_scope_when_child_rows_are_omitted(self):
+        import test_monitor as fixture
+        from zstack.monitor import _prepare, tick
+
+        activate(self.archive, self.project)
+        source = fixture.MonitorTests()
+        self.addCleanup(source.doCleanups)
+        source.setUp()
+        with source.db as db:
+            db.execute("UPDATE projection_projects SET workspace_root=?", (str(self.project),))
+        source.turn(1, "controller")
+        ledger = self.project / ".zstack/decision.sqlite"
+        owner = dict(project="study", controller="host", epoch=1)
+        binding = _prepare(ledger, owner, self.project, "main", source.t3, source.since)
+        tick(ledger, binding)
+        report = self._invoke("doctor")["monitor"]
+        self.assertEqual(report["observed_run"], dict(run="main1", children={}, confirmed_native={}))
+        for flags in ((), ("--full",)):
+            obs = self._invoke("resume", *flags)["observation"]
+            self.assertEqual(obs["observed_run"], report["observed_run"])
+            self.assertEqual(obs["window_counts"], report["children"])
+            self.assertEqual("children" in obs, bool(flags))
+
     def test_keeps_original_and_is_idempotent(self):
         f=self.project/"AGENTS.md"
         prior=b"\xef\xbb\xbf# local\r\nWIP"

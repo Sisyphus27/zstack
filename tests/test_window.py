@@ -10,7 +10,7 @@ import test_monitor as fixture
 from examples.daily import _probe
 from test_monitor import P
 from zstack.feedback import select_delegations
-from zstack.monitor import _stamp, tick
+from zstack.monitor import _stamp, health, tick
 from zstack.observe import _excerpt
 
 
@@ -105,6 +105,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.poll()["status"],"degraded")
         self.assertEqual(self.poll()["status"],"ok")
         self.assertEqual(self.m.call("resume")["working"]["unmanaged_observed"]["completed"],65)
+        self.assertIsNone(health(self.m.call("status"))["observed_run"])
         with self.m.db as db:
             db.execute(f"UPDATE {P}subagents SET origin=NULL WHERE child_thread_id='worker000'")
         self.assertIn("unknown",self.poll()["children"])

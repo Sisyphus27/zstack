@@ -9,7 +9,7 @@ import test_monitor as fixture
 from test_monitor import P
 from zstack.context import fingerprint, respond
 from zstack.feedback import assess, select_delegations
-from zstack.monitor import _stamp, _now, tick
+from zstack.monitor import _stamp, _now, health, tick
 from zstack.view import render
 
 
@@ -59,6 +59,53 @@ class Delegations(unittest.TestCase):
         self.assertEqual(self.poll()["status"], "ok")
         event, = self.events()
         return event
+
+    def test_health_separates_latest_owner_from_live_window_and_old_receipts(self):
+        self.native_return()
+        report = health(self.m.call("status"))
+        self.assertEqual(report["observed_run"], dict(
+            run="main1", children={"completed": 1}, confirmed_native={"completed": 1}))
+        self.assertIn("最近观测轮　直属 1，其中已确认原生 1", render(self.m.call("resume")))
+        self.m.turn(2, "no new assignment")
+        self.poll()
+        status = self.m.call("status")
+        report = health(status)
+        self.assertEqual(report["children"], {"completed": 1})
+        self.assertEqual(report["observed_run"], dict(run="main2", children={}, confirmed_native={}))
+        summary = render(self.m.call("resume"))
+        self.assertIn("直属窗口（含历史）", summary)
+        self.assertIn("最近观测轮　直属 0，其中已确认原生 0", summary)
+        self.assertTrue(status["observation"]["children"][0]["current_owner"])
+        self.assertEqual(self.events()[0]["disposition"],"pending")
+        for state in ("stale", "degraded"):
+            status["observation"]["status"] = state
+            self.assertIsNone(health(status)["observed_run"])
+
+    def test_unattributed_children_do_not_establish_an_empty_run(self):
+        self.child("ordinary")
+        self.poll()
+        status = self.m.call("status")
+        self.assertEqual(health(status)["observed_run"],
+                         dict(run="main1", children={"completed": 1}, confirmed_native={}))
+        status["observation"]["children"][0]["parent_run"] = None
+        self.assertIsNone(health(status)["observed_run"])
+        status["observation"].pop("children")
+        self.assertIsNone(health(status)["observed_run"])
+        status["observation"]["children"] = []
+        status["observation"].pop("child_page_truncated", None)
+        self.assertIsNone(health(status)["observed_run"])
+
+    def test_in_flight_native_assignment_is_not_a_completed_receipt(self):
+        self.native_return()
+        run = self.m.turn(2, "still working", status="running")
+        with self.m.db as db:
+            db.execute(f"""UPDATE {P}subagents SET run_id=?, status='running',
+                          started_at=?, completed_at=NULL, updated_at=?""",
+                       (run, _stamp(self.m.start + dt.timedelta(seconds=4)), _stamp(_now())))
+        self.assertEqual(self.poll()["status"], "ok")
+        report = health(self.m.call("status"))
+        self.assertEqual(report["observed_run"], dict(
+            run=run, children={"running": 1}, confirmed_native={"running": 1}))
 
     def test_native_return_is_pending_and_an_unseen_followup_invalidates_old_evidence(self):
         before = self.m.call("status")
@@ -112,6 +159,8 @@ class Delegations(unittest.TestCase):
         self.assertEqual(state["delegation_sources"][latest["key"]]["parent_run"],owner)
         self.assertEqual(len(state["delegation_events"]),2)
         self.assertEqual(state["working"]["managed_unresolved"],0)
+        self.assertEqual(health(state)["observed_run"], dict(
+            run=owner, children={"completed": 1}, confirmed_native={"completed": 1}))
 
     def test_native_lifecycle_cannot_supply_a_bound_receipt(self):
         self.m.child()

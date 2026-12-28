@@ -160,8 +160,14 @@ def render(status):
     if obs:
         from .monitor import health
         info=health(status)
-        lines.append(f"观测　{info['observation']}　子代理 {encode(info['children'])}　"
+        lines.append(f"观测　{info['observation']}　直属窗口（含历史） {encode(info['children'])}　"
                      f"有回调记录的提供方 {len(info['callback_outputs'])}")
+        latest = info["observed_run"]
+        if latest is not None:
+            lines.append(f"最近观测轮　直属 {sum(latest['children'].values())}，"
+                         f"其中已确认原生 {sum(latest['confirmed_native'].values())}")
+        elif info["children"] or obs.get("parent"):
+            lines.append("最近观测轮　委派归属或覆盖范围待核")
         if obs["status"]!="ok":
             lines.append("观测待核　"+"、".join(obs["issues"]))
     if working.get("managed_unresolved"):

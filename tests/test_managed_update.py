@@ -176,6 +176,9 @@ class ManagedUpdateTests(unittest.TestCase):
     def test_managed_upgrade_from_0_10_9(self):
         self.check_managed_upgrade("0.10.9")
 
+    def test_managed_upgrade_from_0_10_10(self):
+        self.check_managed_upgrade("0.10.10")
+
     def check_managed_upgrade(self, version):
         code=original_runtime(self,version)
         mapping=original_file(self,version,"skills/z-mode/harness-t3.md")
@@ -183,7 +186,7 @@ class ManagedUpdateTests(unittest.TestCase):
         prefix=(self.home/".pstack").as_posix().encode()
         for client in (".codex/skills",".gemini/config/skills"):
             path=self.home/client/"z-mode"
-            if version in ("10.5.0","10.6.0","10.7.0","10.8.0","10.8.1","0.10.9"):
+            if version not in ("10.3.1","10.4.0","10.4.1"):
                 guide=original_file(self,version,"skills/z-mode/references/research.md")
                 (path/"references/research.md").write_bytes(guide.replace(b"<PSTACK_DIR>",prefix))
             else:

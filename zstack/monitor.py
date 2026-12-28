@@ -256,16 +256,33 @@ def check_context(conn, result):
             receipt and obs["status"]=="ok" and receipt[0]==fingerprint(result)))
 
 
+def _observed_run(obs):
+    """The latest observed parent, not the whole window or a count of tool calls."""
+    run = (obs.get("parent") or {}).get("run")
+    rows = obs.get("children")
+    if (not run or obs.get("status") != "ok" or obs.get("child_page_truncated") is not False
+            or rows is None or any(not c.get("parent_run") for c in rows)):
+        return None
+    owned = [c for c in rows if c["parent_run"] == run]
+    return dict(run=run, children=_counts(owned),
+                confirmed_native=_counts(c for c in owned if c.get("provider_native")))
+
+
+def _counts(rows):
+    counts = {}
+    for child in rows:
+        label = child["status"]
+        counts[label] = counts.get(label, 0) + 1
+    return counts
+
+
 def health(status):
     """Report the observation path and callback evidence separately, with no excerpts."""
     obs=status.get("observation") or {}
-    counts={}
-    for child in obs.get("children",[]):
-        label=child["status"]
-        counts[label]=counts.get(label,0)+1
     return dict(bound_parent=obs.get("bound_parent"),
                 observation=obs.get("status","not_configured"),as_of=obs.get("as_of"),
-                issues=obs.get("issues",[]),children=counts,guard_execution=obs.get("guard_execution",False),
+                issues=obs.get("issues",[]),children=_counts(obs.get("children",[])),
+                observed_run=_observed_run(obs),guard_execution=obs.get("guard_execution",False),
                 required_provider=obs.get("required_provider"),context_current=obs.get("context_current"),
                 callback_outputs=obs.get("contexts",[]),hook_receipts=obs.get("hooks",[]),
                 priority=status["feedback"]["priority"])

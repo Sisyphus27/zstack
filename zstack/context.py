@@ -773,7 +773,7 @@ def respond(args, event, *, origin=None, steer=None, live=None):
         from .feedback import delegation_summary
         counts = _children(obs)
         if counts and any(counts):
-            lines.append("直属委派窗口　在途 %d，失败或未知 %d，结束 %d。结束不代表已核验。" % counts)
+            lines.append("直属委派窗口（含历史）　在途 %d，失败或未知 %d，结束 %d。结束不代表已核验。" % counts)
         if working["delegates"]:
             lines.append("相关委派　"+delegation_summary(working["delegates"])+"。在途勿重派。")
         due = result.get("request",{}).get("outstanding",())

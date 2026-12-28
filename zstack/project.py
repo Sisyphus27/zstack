@@ -527,6 +527,11 @@ def main():
     else:
         result=read(package,task=opt.value if opt.action=="brief" else None,
                     hydrate=opt.action=="resume" and opt.archive is None)
+    if opt.action=="resume" and "observation" in result:
+        # Compute scope before the compact form drops the underlying rows.
+        from .monitor import health
+        info=health(result)
+        result["observation"].update(observed_run=info["observed_run"], window_counts=info["children"])
     if opt.action=="resume" and "working" in result and not opt.full:
         # Avoid burying user corrections behind every historical receipt.
         for field in ("delegation_events","delegation_sources","retired_attempts"):
