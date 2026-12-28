@@ -302,6 +302,27 @@ def _numbers(ids):
     return "第 " + "、".join(map(str,ids)) + " 项"
 
 
+def native_returns(obs, run):
+    """Opaque versions visible at a review, never a claim that the lead read them."""
+    if not obs or not run or (obs.get("parent") or {}).get("run") != run:
+        return {}
+    # Same-run follow-ups can reuse the delegation ID. Include the interval.
+    return {c["event"]: hashlib.sha256(encode([c.get("started_at"), c["completed_at"]]).encode()).hexdigest()
+            for c in obs.get("children", ()) if c.get("provider_native") and c.get("event")
+            and c.get("parent_run") == run and c["status"] == "completed" and c.get("completed_at")}
+
+
+def _late_returns(inquiry, obs):
+    at_review = inquiry.get("returns_at_review")
+    run = (obs.get("parent") or {}).get("run")
+    if (at_review is None or inquiry.get("held") or not run or obs.get("status") != "ok"
+            or obs.get("issues") or obs.get("child_page_truncated") is not False
+            or inquiry.get("review_run") != literal_fingerprint(inquiry["ticket"], run)):
+        return False
+    now = native_returns(obs, run)
+    return any(at_review.get(k) != v for k, v in now.items())
+
+
 def _inquiry_hint(inquiry):
     check = inquiry_status(inquiry)
     if check["held"]:
@@ -438,6 +459,8 @@ def apply_request(conn,state,result,*,live_callback=False):
     result["request"]=dict(mode=mode,deliverable=previous)
     if request and request.get("inquiry"):
         check=result["request"]["inquiry"]=inquiry_status(request["inquiry"])
+        if _late_returns(request["inquiry"], result.get("observation") or {}):
+            check["new_return"]=True
         if "stop_answer" in check:
             check["stop_answer"]["public_same"]=_public_match(
                 conn,state,request["inquiry"],result.get("observation") or {})
@@ -506,6 +529,41 @@ def fingerprint(result):
         {k:v for k,v in result.get("request",{}).items() if k!="ref"},result.get("work")]).encode()).hexdigest()
 
 
+def _can_check_delegations(result, *, self_check):
+    """Keep the project history intact. A reply check concerns just this input."""
+    obs = result["observation"]
+    parent = obs["parent"]
+    if obs.get("child_page_truncated") is not False or not parent.get("run"):
+        return False
+    for child in obs["children"]:
+        if child["status"] == "failed" and child.get("parent_run") and child["parent_run"] != parent["run"]:
+            continue
+        if child["status"] != "completed":
+            return False
+    native = native_returns(obs, parent["run"]) if self_check else {}
+    for item in result["delegation_events"]:
+        # Only ordinary, terminal, unassigned work can age out of this check.
+        # Corrections, gaps, explicit dispositions and work orders need the host.
+        if (item["status"] not in ("completed", "failed") or item.get("task")
+                or item.get("correction") or item["disposition"] != "pending"):
+            return False
+        order = item["epoch"], item["revision"]
+        scope = result["epoch"], result["revision"]
+        if order < scope:
+            continue
+        if order != scope:
+            return False
+        source = result["delegation_sources"].get(item["key"], {})
+        if not source.get("parent_run") or source.get("parent") != parent.get("thread"):
+            return False
+        if source["parent_run"] != parent["run"]:
+            continue
+        # A completed native lookup can inform a reply, never satisfy a work order.
+        if item["status"] != "completed" or item["key"] not in native:
+            return False
+    return True
+
+
 def _finish(conn,state,identity,event,live):
     """Ask for a single same-turn check. Never classify feedback or grant a tool."""
     if not live or event.get("stop_hook_active") is not False:
@@ -528,9 +586,8 @@ def _finish(conn,state,identity,event,live):
     parent=obs.get("parent") or {}
     if (obs.get("status")!="ok" or parent.get("status")!="running" or obs.get("issues")
             or result["working"]["plan_superseded"]
-            or any(c["status"]!="completed" for c in obs.get("children",()))
             or any(result.get(k) for k in ("running","uncertain","issued","check","blocked",
-                   "counters","late_counters","decisions_needed","delegation_events","reconciling"))
+                   "counters","late_counters","decisions_needed","reconciling"))
             or any(t.get("pending_stop") for t in result["tasks"])):
         return {}
     # Keep the host's work and its independent receipts separate from reply coverage.
@@ -543,6 +600,8 @@ def _finish(conn,state,identity,event,live):
     work=result.get("work",{})
     host_gap = host and any(t in ready and (t not in work or t in result["available"]) for t in opened)
     if not (host_gap or enrolled):
+        return {}
+    if not _can_check_delegations(result, self_check=enrolled and not host_gap):
         return {}
     # Re-read the T3 input as late as possible, under the ledger write lock.
     current=live()
@@ -558,12 +617,16 @@ def _finish(conn,state,identity,event,live):
             conn.execute("""UPDATE z_requests SET body=? WHERE project=? AND epoch=? AND revision=?""",
                          (encode(request),state["project"],state["epoch"],state["revision"]))
         missing=inquiry["attempt"]["missing"]
-    if not (host_gap or pending or unlisted or missing):
+    late = enrolled and result["request"]["inquiry"].get("new_return")
+    if not (host_gap or pending or unlisted or missing or late):
         return {}
     conn.execute("CREATE TABLE IF NOT EXISTS z_stop_once(token TEXT PRIMARY KEY)")
     if not conn.execute("INSERT OR IGNORE INTO z_stop_once VALUES(?)",(token,)).rowcount:
         return {}
     reason = "本轮仍有登记的交付缺少独立核验。" if host_gap else ""
+    if late:
+        reason += ("自检后新观测到本轮原生助手回传。核对原件，只复查对结论有影响的部分。"
+                   "已考虑或无关就直接收束，不重派。")
     if pending:
         if coverage.get("recheck"):
             reason += "依据已变，复查"+_numbers(coverage["recheck"])+"。"
@@ -802,8 +865,11 @@ def respond(args, event, *, origin=None, steer=None, live=None):
             lines.append("本轮　"+result["request"]["stop"])
             if result["request"]["mode"] not in ("status","pause"):
                 lines.append("若需从数据做选择、解释原因或比较假说，即使只读也先读项目指定的 "
-                             "z-mode 下 references/research.md。首个影响判断的事实在结论前告诉用户。")
+                             "z-mode 下 references/research.md。新判断先核授权，安排独立查证与收束。"
+                             "首个影响判断的事实在结论前告诉用户。")
             if inquiry and live:
+                if result["request"]["inquiry"].get("new_return"):
+                    lines.append("自检后新观测到本轮原生助手回传。核原件对照原判断，只复查受影响项，勿重派。")
                 if result["request"]["mode"]!="status" or inquiry.get("items"):
                     lines.append(_inquiry_hint(inquiry))
                 elif not inquiry.get("held"):

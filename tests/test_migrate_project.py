@@ -17,7 +17,7 @@ from zstack.runtime import apply
 
 _RELEASES={"10.3.1":"a96157f", "10.4.0":"68ba7a6", "10.4.1":"1dc416c", "10.5.0":"4fef676",
            "10.6.0":"8f08d18", "10.7.0":"0080c90", "10.8.0":"d04659e", "10.8.1":"eb6c1da",
-           "0.10.9":"37b3c3f", "0.10.10":"731ce75"}
+           "0.10.9":"37b3c3f", "0.10.10":"731ce75", "0.10.11":"1c25c9e"}
 
 
 @lru_cache(maxsize=None)
@@ -107,7 +107,7 @@ class MigrationTests(unittest.TestCase):
         if os.name != "nt":
             self.assertEqual(self.backup.stat().st_mode & 0o077, 0)
         self.assertEqual(json.loads(self.settings.read_bytes()), dict(self.meta, capture="local-v1"))
-        self.assertEqual(self.agents.read_bytes(), self.rules(instructions(False).rstrip("\n")))
+        self.assertEqual(self.agents.read_bytes(), self.rules(instructions(False,codex=True).rstrip("\n")))
         self.assertEqual(self.gemini.read_bytes(), (instructions(True) + "本地规则").encode())
         with zipfile.ZipFile(self.archive) as z:
             self.assertEqual(z.read("project.json"), self.seed)
@@ -158,6 +158,17 @@ class MigrationTests(unittest.TestCase):
     def test_native_lifecycle_release_upgrade_and_rollback(self):
         self.check_upgrade("0.10.10", rollback=True)
 
+    def test_per_run_observer_release_upgrade_and_rollback(self):
+        self.check_upgrade("0.10.11", rollback=True)
+
+    def test_do_not_restore_removed_codex_policy_on_current_runtime(self):
+        self.migrate()
+        self.agents.write_bytes(self.rules(instructions(False).rstrip("\n")))
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "customized project rules"):
+            upgrade.migrate(self.root)
+        self.assertEqual(self.snapshot(), before)
+
     def check_upgrade(self, version, rollback=False):
         code=original_runtime(self,version)
         self.assertEqual(upgrade._RELEASES[upgrade._hash(code)],version)
@@ -165,15 +176,19 @@ class MigrationTests(unittest.TestCase):
             for name,data in dict(code,**{"project.json":self.seed}).items():
                 z.writestr(name,data)
         self.settings.write_text(json.dumps(dict(self.meta,capture="local-v1")),encoding="utf-8")
-        self.agents.write_bytes(self.rules(instructions(False).rstrip("\n").replace(
-            "## zstack\n", "## zstack v10.1\n")))
-        self.gemini.write_bytes(instructions(True).replace("## zstack\n", "## zstack v10.1\n").encode())
+        heading="## zstack\n" if version=="0.10.11" else "## zstack v10.1\n"
+        self.agents.write_bytes(self.rules(instructions(False).rstrip("\n").replace("## zstack\n",heading)))
+        self.gemini.write_bytes(instructions(True).replace("## zstack\n",heading).encode())
+        original_gemini=self.gemini.read_bytes()
         before=self.db.read_bytes()
         original=self.snapshot()
         self.assertTrue(self.migrate()["applied"])
         with zipfile.ZipFile(self.archive) as z:
             self.assertEqual(z.read("project.json"),self.seed)
         self.assertEqual(read(self.archive,journal=False)["version"],upgrade.__version__)
+        self.assertEqual(self.agents.read_bytes(),self.rules(instructions(False,codex=True).rstrip("\n")))
+        if version=="0.10.11":
+            self.assertEqual(self.gemini.read_bytes(),original_gemini)
         self.assertEqual(self.db.read_bytes(),before)
         if rollback:
             self.assertFalse(upgrade.migrate(self.root)["changes"])

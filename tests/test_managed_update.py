@@ -37,6 +37,10 @@ class ManagedUpdateTests(unittest.TestCase):
         seed = self.base / "seed.zip"
         bundle(dict(project="study", task="baseline", plan=PLAN, focus="sample", evidence={}), seed)
         activate(seed, self.root)
+        # Before the Codex-only research instruction the two project blocks matched.
+        self.agents = self.root / "AGENTS.md"
+        self.gemini = self.root / "GEMINI.md"
+        self.agents.write_bytes(self.gemini.read_bytes())
         self.archive = self.root / ".zstack/v10.pyz"
         self.db = self.root / ".zstack/decision.sqlite"
         self.module = self.home / ".zstack/runtime/zstack/__init__.py"
@@ -71,12 +75,15 @@ class ManagedUpdateTests(unittest.TestCase):
     def test_preview_apply_and_idempotent_cli(self):
         before = self.snapshot()
         preview = self.update("check")
-        self.assertEqual((preview["host_pending"], preview["pending"]), (2, 3))
+        self.assertEqual((preview["host_pending"], preview["pending"]), (2, 4))
         self.assertFalse(self.backup.exists())
         self.assertEqual(self.snapshot(), before)
         result = self.update()
         self.assertEqual(result, dict(preview, applied=True, pending=0, host_pending=0))
         self.assertEqual((self.backup/"project/v10.pyz").read_bytes(), before[self.archive])
+        self.assertEqual((self.backup/"project/AGENTS.md").read_bytes(), before[self.agents])
+        self.assertIn("原生只读子代理", self.agents.read_text(encoding="utf-8"))
+        self.assertEqual(self.gemini.read_bytes(), before[self.gemini])
         self.assertEqual((self.backup/"host"/self.module.relative_to(self.home)).read_bytes(),
                          before[self.module])
         with zipfile.ZipFile(self.archive) as z:
@@ -178,6 +185,9 @@ class ManagedUpdateTests(unittest.TestCase):
 
     def test_managed_upgrade_from_0_10_10(self):
         self.check_managed_upgrade("0.10.10")
+
+    def test_managed_upgrade_from_0_10_11(self):
+        self.check_managed_upgrade("0.10.11")
 
     def check_managed_upgrade(self, version):
         code=original_runtime(self,version)

@@ -20,14 +20,19 @@ START = "<!-- zstack:project:v10 -->"
 END = "<!-- /zstack:project:v10 -->"
 
 
-def instructions(windows):
+def instructions(windows, *, codex=False):
     py = "py -3" if windows else "python3"
-    return "\n".join((START, "## zstack",
+    lines = [START, "## zstack",
         f"主控接续或换人时在项目根运行一次 `{py} -B .zstack/v10.pyz resume`。"
         "先看目标、当前问题、未解反证和待核事项。局部任务须说明对主线的影响。保留项目规则、证据核验和授权边界。",
         "单查直答，讨论只读。主控答复不附交接协议或机器记录。已执行操作先查回执。"
-        "获准记账且有实质变化时，按 capture 通过标准输入写本地候选。失败勿贴原文。正式判断由宿主核实后记录。",
-        END))+"\n"
+        "获准记账且有实质变化时，按 capture 通过标准输入写本地候选。失败勿贴原文。正式判断由宿主核实后记录。"]
+    if codex:
+        lines.append(
+            "每遇研究取舍或依据改变，主控先找能推翻选择的独立检验，列入待办。"
+            "若用户已明确授权本范围协作且仍有效，请在定论前派 Codex 原生只读子代理独立核查关键争点，不给倾向。"
+            "主控并行核另一依据，核回传原件后裁决。单查、无独立增量、在途或授权不明不派，撤回即停。本条不授权。")
+    return "\n".join([*lines, END])+"\n"
 
 
 def _checked(path):
@@ -86,7 +91,7 @@ def activate(archive, directory):
         if START in content or END in content or "\0" in content:
             raise ValueError("conflicting project instructions")
         nl="\r\n" if "\r\n" in content else "\n"
-        extra=(nl*2 if raw else "")+instructions(os.name=="nt").replace("\n",nl)
+        extra=(nl*2 if raw else "")+instructions(os.name=="nt",codex=f=="AGENTS.md").replace("\n",nl)
         changes[root/f]=(old,raw+extra.encode())
     done=[]
     # Windows 3.13+ makes mode 0700 owner-only, dropping inherited
@@ -296,7 +301,8 @@ def _reopen(assessment, payload):
 def inquiry(package, ticket, payload):
     """Update a live turn's self-assessment without recording a decision."""
     from .auto import _local, _read
-    from .context import _inquiry_request, _save_request, inquiry_status, literal_fingerprint
+    from .context import _inquiry_request, _save_request, inquiry_status, literal_fingerprint, native_returns
+    from .monitor import current
     from .storage import transaction
 
     if not isinstance(payload,dict):
@@ -318,7 +324,7 @@ def inquiry(package, ticket, payload):
         state,binding=_read(conn,project)
         if not binding or Path(binding["directory"])!=root:
             raise ValueError("expected a live project binding")
-        request,_=_inquiry_request(conn,state,binding,ticket)
+        request,source=_inquiry_request(conn,state,binding,ticket)
         assessment=request["inquiry"]
         prior=assessment.copy()
         items=assessment.get("items",[])
@@ -384,6 +390,8 @@ def inquiry(package, ticket, payload):
                 assessment["verbatim"]=literals
             assessment["scope"]=_inquiry_digest(ticket,scope)
             assessment["reviewed"]={**reviewed,**updates}
+            assessment["review_run"]=literal_fingerprint(ticket, source[0])
+            assessment["returns_at_review"]=native_returns(current(conn,state),source[0])
 
         if assessment!=prior:
             _save_request(conn,state,request)

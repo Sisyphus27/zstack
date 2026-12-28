@@ -52,6 +52,169 @@ class InquiryTests(TestCase):
         return self.cli(dict(scope="PRIVATE 对照原始提问和前文", review=[
             [i, f"PRIVATE 结论 {i}", f"PRIVATE 反例 {i}"] for i in ids]), **opts)
 
+    def native(self, owner="r", phase="completed"):
+        d=self.d
+        d.thread("assistant",parent="main",native="child-native")
+        table=fixture.P+"subagents"
+        with d.conn as db:
+            if owner=="old":
+                db.execute(f"UPDATE {fixture.P}runs SET ordinal=2")
+                db.execute(f"INSERT INTO {fixture.P}runs VALUES('main','old',1,'completed',?,?,"
+                           "'codex','active-main','{}')",(fixture.BORN,fixture.TURN))
+            for col in ("origin","run_id","status","subagent_id","started_at","updated_at","completed_at"):
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
+            when = fixture.BORN if owner=="old" else "2026-01-01T00:00:03Z"
+            db.execute(f"UPDATE {table} SET origin='provider_native', run_id=?, status=?,"
+                       "subagent_id='native',started_at=?,updated_at=?,completed_at=?",
+                       (owner,phase,when,when,when if phase=="completed" else None))
+        d.cli("watch",first=True)
+
+    def test_old_return_does_not_silence_current_missing_item(self):
+        self.cli(self.start)
+        self.native(owner="old")
+        before=self.d.call("status")
+        self.assertEqual(before["observation"]["status"],"ok")
+        item,=before["delegation_events"]
+        self.assertEqual(item["status"],"completed")
+        self.assertEqual(before["delegation_sources"][item["key"]]["parent_run"],"old")
+        reply=self.stop()
+        self.assertEqual(reply.get("decision"),"block")
+        self.assertIn("科研自检尚缺",reply["reason"])
+        self.assertEqual(self.stop(),{})
+        self.assertEqual(before["delegation_events"],self.d.call("status")["delegation_events"])
+
+    def test_return_after_review_prompts_only_an_enrolled_recheck(self):
+        self.cli(self.start)
+        self.review(1,2,3)
+        self.native()
+        change=self.post()
+        self.assertEqual(self.post(),"")
+        reply=self.stop()
+        self.assertEqual(reply.get("decision"),"block")
+        self.assertIn("本轮原生",change)
+        self.assertIn("回传",reply["reason"])
+        self.assertEqual(self.stop(),{})
+        self.assertFalse(self.d.call("status")["request"]["inquiry"]["verified"])
+        self.assertEqual(self.d.call("status")["delegation_events"][0]["disposition"],"pending")
+
+    def test_review_after_return_does_not_require_another(self):
+        self.cli(self.start)
+        self.native()
+        self.review(1,2,3)
+        self.assertEqual(self.stop(),{})
+        self.assertTrue(self.d.call("status")["delegation_events"])
+
+    def test_late_return_cannot_belong_to_a_different_parent_run(self):
+        from zstack.context import _late_returns, literal_fingerprint
+        inquiry = dict(ticket="test", review_run=literal_fingerprint("test","A"), returns_at_review={})
+        receipt = dict(event="w", provider_native=True, parent_run="B", status="completed", completed_at="t")
+        obs = dict(status="ok", parent=dict(run="B"), children=[receipt], child_page_truncated=False)
+        self.assertFalse(_late_returns(inquiry, obs))
+        inquiry["review_run"] = literal_fingerprint("test","B")
+        self.assertTrue(_late_returns(inquiry, obs))
+        self.assertFalse(_late_returns(inquiry, dict(obs, child_page_truncated=True)))
+        self.assertFalse(_late_returns(inquiry, dict(obs, issues=["gap"])))
+        self.assertFalse(_late_returns(inquiry, dict(obs, status="stale")))
+
+    def test_old_failed_unassigned_lookup_is_not_a_current_failure(self):
+        self.cli(self.start)
+        self.native(owner="old", phase="failed")
+        self.assertEqual(self.d.call("status")["observation"]["children"][0]["status"],"failed")
+        self.assertEqual(self.stop().get("decision"),"block")
+
+    def test_ambiguous_or_active_receipts_still_require_the_host(self):
+        from zstack.context import _can_check_delegations
+        obs = dict(parent=dict(run="now",thread="lead"), children=[], child_page_truncated=False)
+        ordinary = dict(key="e",status="completed",disposition="pending",epoch=1,revision=1)
+        result = dict(observation=obs, delegation_events=[ordinary], delegation_sources={}, epoch=2, revision=1)
+        self.assertTrue(_can_check_delegations(result, self_check=True))
+        for changes in (dict(task="task"), dict(correction=True), dict(status="unknown"), dict(status="running"),
+                        dict(disposition="withdrawn"), dict(epoch=2), dict(epoch=3)):
+            result["delegation_events"] = [dict(ordinary, **changes)]
+            self.assertFalse(_can_check_delegations(result, self_check=True),changes)
+        result["delegation_events"] = []
+        for status in ("running","waiting","unknown","failed"):
+            obs["children"] = [dict(status=status,parent_run="now")]
+            self.assertFalse(_can_check_delegations(result, self_check=True),status)
+        obs.update(children=[],child_page_truncated=True)
+        self.assertFalse(_can_check_delegations(result, self_check=True))
+
+    def test_return_alone_never_enrolls_or_continues_work(self):
+        self.native()
+        self.assertEqual(self.stop(),{})
+        self.assertEqual(self.d.call("status")["request"]["inquiry"]["count"],0)
+
+    def test_active_child_still_suppresses_missing_item(self):
+        self.cli(self.start)
+        self.native(phase="running")
+        self.assertEqual(self.d.call("status")["observation"]["children"][0]["status"],"running")
+        self.assertEqual(self.stop(),{})
+
+    def test_follow_up_after_review_reports_change_but_does_not_resolve_correction(self):
+        self.cli(self.start)
+        self.native()
+        self.review(1,2,3)
+        before = self.d.call("status")["delegation_events"][0]
+        with self.d.conn as db:
+            db.execute(f"UPDATE {fixture.P}subagents SET started_at=?, updated_at=?, completed_at=?",
+                       ("2026-01-01T00:00:04Z", "2026-01-01T00:00:05Z", "2026-01-01T00:00:05Z"))
+        self.d.cli("watch",first=True)
+        self.assertIn("本轮原生",self.post())
+        self.assertEqual(self.stop(),{})
+        after = self.d.call("status")["delegation_events"][0]
+        self.assertEqual(after["key"],before["key"])
+        self.assertGreater(after["version"],before["version"])
+        self.assertTrue(after["correction"])
+        self.assertEqual(after["disposition"],"pending")
+
+    def test_only_the_same_turn_native_reply_can_coexist_with_a_self_check(self):
+        from zstack.context import _can_check_delegations
+        obs = dict(parent=dict(run="now",thread="lead"), children=[], child_page_truncated=False)
+        base = dict(status="completed",disposition="pending",task=None,revision=1)
+        events = [dict(base,key=str(i),epoch=1) for i in range(12)]
+        sources = {}
+        for key in ("earlier","current"):
+            events.append(dict(base,key=key,epoch=2))
+            sources[key] = dict(parent="lead",parent_run="now" if key=="current" else "earlier")
+        child = dict(event="current",status="completed",parent_run="now",completed_at="t",provider_native=True)
+        result = dict(epoch=2,revision=1,observation=obs,delegation_events=events,delegation_sources=sources)
+        obs["children"] = [child]
+        self.assertTrue(_can_check_delegations(result,self_check=True))
+        self.assertFalse(_can_check_delegations(result,self_check=False))
+        for changes in (dict(event="unrelated"),dict(parent_run="earlier"),
+                        dict(completed_at=None),dict(provider_native=False)):
+            obs["children"] = [dict(child, **changes)]
+            self.assertFalse(_can_check_delegations(result,self_check=True),changes)
+        obs["children"] = [child]
+        sources["earlier"]["parent"] = "other"
+        self.assertFalse(_can_check_delegations(result,self_check=True))
+
+    def test_withdrawal_overrides_return_after_review(self):
+        self.cli(self.start)
+        self.review(1,2,3)
+        self.native()
+        self.d.current_input("停下，不继续。")
+        self.assertEqual(self.stop(),{})
+        self.assertEqual(self.post(),"")
+
+    def test_same_turn_recheck_consumes_only_the_noticed_change(self):
+        self.cli(self.start)
+        self.review(1,2,3)
+        self.native()
+        self.assertIn("本轮原生",self.post())
+        self.review(2)
+        self.assertEqual(self.stop(),{})
+        after=self.d.call("status")
+        self.assertEqual(after["request"]["inquiry"]["pending"],[])
+        self.assertEqual(after["delegation_events"][0]["disposition"],"pending")
+
+    def test_held_inquiry_with_a_late_return_stays_held(self):
+        self.cli(self.start)
+        self.review(1,2,3)
+        self.native()
+        self.cli({"hold":"PRIVATE 等待决定"})
+        self.assertEqual(self.stop(),{})
+
     def test_plain_research_without_grant_partial_resume_once(self):
         d = self.d
         before = d.call("status")
