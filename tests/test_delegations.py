@@ -48,6 +48,88 @@ class Delegations(unittest.TestCase):
                     next="resolve",delegation=event["key"],delegation_version=event["version"])
         return self.record(**dict(memo,**kw))
 
+    def native_return(self):
+        self.child("assistant", None)
+        with self.m.db as db:
+            db.execute(f"ALTER TABLE {P}subagents ADD COLUMN origin")
+            db.execute(f"ALTER TABLE {P}subagents ADD COLUMN subagent_id")
+            db.execute(f"""UPDATE {P}subagents SET origin='provider_native',subagent_id='native',
+                           status='completed',started_at=?,completed_at=?,updated_at=?""",
+                       tuple(_stamp(self.m.start+dt.timedelta(seconds=s)) for s in (2,3,3)))
+        self.assertEqual(self.poll()["status"], "ok")
+        event, = self.events()
+        return event
+
+    def test_native_return_is_pending_and_an_unseen_followup_invalidates_old_evidence(self):
+        before = self.m.call("status")
+        event = self.native_return()
+        self.assertEqual((event["status"],event["disposition"],event["task"]),("completed","pending",None))
+        current = self.m.call("resume")
+        self.assertIsNone(current["delegation_sources"][event["key"]]["run"])
+        self.assertEqual(current["working"]["unmanaged_observed"],dict(active=0,failed=0,completed=1))
+        for field in ("cursor","eligible","findings","tasks"):
+            self.assertEqual(current[field],before[field])
+        with self.assertRaises(ValueError):
+            self.decide(event,"adopt",evidence=current["cursor"]["seq"])
+        self.assertFalse(self.poll()["changed"])
+        seq = self.link(event)
+        self.decide(event,"adopt",evidence=seq)
+        # Both the wakeup and its new answer happen between two observations.
+        with self.m.db as db:
+            db.execute(f"UPDATE {P}subagents SET started_at=?,completed_at=?,updated_at=?",
+                       tuple(_stamp(self.m.start+dt.timedelta(seconds=s)) for s in (4,5,5)))
+        self.poll()
+        changed, = self.events()
+        self.assertTrue(changed["correction"])
+        self.assertEqual(changed["key"],event["key"])
+        self.assertTrue(self.m.call("status")["findings"][0]["needs_review"])
+        self.poll()
+        self.assertEqual(self.events(),[changed])
+
+    def test_native_time_withdrawal_reopens_the_same_assignment(self):
+        event = self.native_return()
+        self.decide(event,"adopt",evidence=self.link(event))
+        for stamp in (None, "unreadable"):
+            with self.m.db as db:
+                db.execute(f"UPDATE {P}subagents SET completed_at=?", (stamp,))
+            self.assertEqual(self.poll()["status"], "degraded")
+            revised, = self.events()
+            self.assertEqual((revised["key"],revised["status"],revised["correction"]),
+                             (event["key"],"unknown",True))
+            self.assertTrue(self.m.call("status")["findings"][0]["needs_review"])
+            self.poll()
+            self.assertEqual(self.events(), [revised])
+
+    def test_native_followup_in_another_parent_turn_is_a_separate_assignment(self):
+        first = self.native_return()
+        owner = self.m.turn(2,"related work")
+        with self.m.db as db:
+            db.execute(f"UPDATE {P}subagents SET run_id=?", (owner,))
+        self.poll()
+        state = self.m.call("resume")
+        latest, = select_delegations(state)
+        self.assertNotEqual(latest["key"],first["key"])
+        self.assertEqual(state["delegation_sources"][latest["key"]]["parent_run"],owner)
+        self.assertEqual(len(state["delegation_events"]),2)
+        self.assertEqual(state["working"]["managed_unresolved"],0)
+
+    def test_native_lifecycle_cannot_supply_a_bound_receipt(self):
+        self.m.child()
+        with self.m.db as db:
+            db.execute(f"ALTER TABLE {P}subagents ADD COLUMN origin")
+            db.execute(f"ALTER TABLE {P}subagents ADD COLUMN subagent_id")
+            db.execute(f"DELETE FROM {P}runs WHERE thread_id='b'")
+            db.execute(f"""UPDATE {P}subagents SET origin='provider_native',subagent_id='native',
+                           started_at=?, updated_at=completed_at""",
+                       (_stamp(self.m.start+dt.timedelta(seconds=2)),))
+        before = self.m.call("status")
+        self.assertEqual(self.poll(ingest=True)["status"],"degraded")
+        after = self.m.call("resume")
+        event, = after["delegation_events"]
+        self.assertEqual((event["task"],event["status"],event["disposition"]),(None,"completed","pending"))
+        for field in ("cursor","tasks","eligible","findings"):
+            self.assertEqual(after[field],before[field])
+
     def test_same_counts_swap_changes_fingerprint_not_authority(self):
         before = self.m.call("status")
         self.child("untrusted-thread-a","running")

@@ -246,6 +246,47 @@ class ObserveTests(unittest.TestCase):
         self.assertEqual((child["thread"], child["run"], child["at"], child["status"]),
                          ("missing-run", None, None, "unknown"))
 
+    def test_native_lifecycle_requires_its_own_origin_owner_link_and_interval(self):
+        parent = self.turn(1)
+        later = self.turn(2, started=DONE)
+        self.thread("worker", parent="parent", born="2026-01-01T00:00:01.412Z")
+        for col in ("origin", "run_id", "subagent_id", "completion_delivery_state"):
+            self.db.execute(f"ALTER TABLE {CHILDREN} ADD COLUMN {col}")
+        # The provider reports start time in whole seconds. The thread clock is finer.
+        start = "2026-01-01T00:00:01.000Z"
+        defaults = dict(origin="provider_native", run_id=parent, subagent_id="assignment",
+                        status="completed", started_at=start, completed_at=DONE,
+                        updated_at=DONE, completion_delivery_state=None)
+        for expected, override in (
+            ("completed", {}), ("waiting", {"completion_delivery_state":"pending"}),
+            ("failed", {"status":"interrupted"}), ("unknown", {"completion_delivery_state":"disposed"}),
+            ("running", {"status":"running", "completed_at":None}),
+            ("unknown", {"origin":"delegated"}), ("unknown", {"origin":None}),
+            ("unknown", {"run_id":"other"}), ("unknown", {"subagent_id":None}),
+            ("unknown", {"run_id":later}),
+            ("unknown", {"started_at":"2026-01-01T00:00:01.320Z"}),
+            ("unknown", {"started_at":BEFORE}), ("unknown", {"completed_at":None}),
+            ("unknown", {"completed_at":start}), ("unknown", {"started_at":None}),
+            ("unknown", {"updated_at":start}),
+            ("unknown", {"completion_delivery_state":"unrecognized"}),
+        ):
+            with self.subTest(override=override):
+                values = dict(defaults, **override)
+                self.db.execute(f"UPDATE {CHILDREN} SET "+",".join(k+"=?" for k in values),
+                                tuple(values.values()))
+                result = self.observe()
+                child, = result["children"]
+                self.assertEqual((child["status"],child["run"],child.get("ordinal")),
+                                 (expected,None,None))
+                self.assertEqual(result["status"], "degraded" if expected=="unknown" else "ok")
+        self.db.execute(f"UPDATE {CHILDREN} SET completion_delivery_state=NULL")
+        self.db.execute(f"INSERT INTO {RUNS} SELECT * FROM {RUNS} WHERE run_id=?", (parent,))
+        self.assertEqual(self.observe()["children"][0]["status"],"unknown")
+        self.db.execute(f"DELETE FROM {RUNS} WHERE rowid=last_insert_rowid()")
+        self.assertEqual(self.observe()["children"][0]["status"],"completed")
+        self.db.execute(f"INSERT INTO {CHILDREN} SELECT * FROM {CHILDREN}")
+        self.assertEqual(self.observe()["children"][0]["status"],"unknown")
+
     def test_bounded_window_and_explicit_truncation(self):
         for n in range(10):
             self.message(self.turn(n), "句" * 1500)

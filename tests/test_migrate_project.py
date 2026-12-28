@@ -16,7 +16,8 @@ from zstack.project import instructions, read
 from zstack.runtime import apply
 
 _RELEASES={"10.3.1":"a96157f", "10.4.0":"68ba7a6", "10.4.1":"1dc416c", "10.5.0":"4fef676",
-           "10.6.0":"8f08d18", "10.7.0":"0080c90", "10.8.0":"d04659e", "10.8.1":"eb6c1da"}
+           "10.6.0":"8f08d18", "10.7.0":"0080c90", "10.8.0":"d04659e", "10.8.1":"eb6c1da",
+           "0.10.9":"37b3c3f"}
 
 
 @lru_cache(maxsize=None)
@@ -150,6 +151,9 @@ class MigrationTests(unittest.TestCase):
 
     def test_phase_release_before_unicode_fix(self):
         self.check_upgrade("10.8.0")
+
+    def test_previous_native_workflow_project_upgrade_and_rollback(self):
+        self.check_upgrade("0.10.9", rollback=True)
 
     def check_upgrade(self, version, rollback=False):
         code=original_runtime(self,version)

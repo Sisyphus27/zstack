@@ -173,6 +173,9 @@ class ManagedUpdateTests(unittest.TestCase):
     def test_managed_upgrade_from_10_8_1(self):
         self.check_managed_upgrade("10.8.1")
 
+    def test_managed_upgrade_from_0_10_9(self):
+        self.check_managed_upgrade("0.10.9")
+
     def check_managed_upgrade(self, version):
         code=original_runtime(self,version)
         mapping=original_file(self,version,"skills/z-mode/harness-t3.md")
@@ -180,7 +183,7 @@ class ManagedUpdateTests(unittest.TestCase):
         prefix=(self.home/".pstack").as_posix().encode()
         for client in (".codex/skills",".gemini/config/skills"):
             path=self.home/client/"z-mode"
-            if version in ("10.5.0","10.6.0","10.7.0","10.8.0","10.8.1"):
+            if version in ("10.5.0","10.6.0","10.7.0","10.8.0","10.8.1","0.10.9"):
                 guide=original_file(self,version,"skills/z-mode/references/research.md")
                 (path/"references/research.md").write_bytes(guide.replace(b"<PSTACK_DIR>",prefix))
             else:
@@ -210,7 +213,7 @@ class ManagedUpdateTests(unittest.TestCase):
         self.assertEqual((result["version"],result["pending"]),(managed_update.__version__,0))
         self.assertEqual(self.update("check")["pending"],0)
         for client in (".codex/skills",".gemini/config/skills"):
-            for name in ("SKILL.md","references/research.md"):
+            for name in ("SKILL.md","harness-t3.md","references/research.md"):
                 target=(install.SKILL/name).read_bytes().replace(b"<PSTACK_DIR>",prefix)
                 self.assertEqual((self.home/client/"z-mode"/name).read_bytes(),target)
         self.assertIn(b"principle-model-the-domain", (installed.parent/"references/research.md").read_bytes())

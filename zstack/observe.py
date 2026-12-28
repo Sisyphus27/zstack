@@ -303,23 +303,32 @@ def _snapshot(row):
     return hashlib.sha256(json.dumps(row, separators=(",", ":")).encode()).hexdigest()
 
 
-def _direct(db, project, parent, start, cutoff, cursors):
+def _direct(db, project, parent, start, cutoff, snapshots):
     # First bound by delegation and project. Filter by activation *before*
     # applying the cap, admitting a new run in a pre-existing child thread.
     columns = _columns(db, "subagents")
     names = ("status", "completion_delivery_state", "run_id", "started_at", "updated_at", "completed_at")
     names += (next((n for n in ("delegation_id", "subagent_id") if n in columns), None),)
     fields = ", ".join("s."+name if name in columns else "NULL" for name in names)
+    # T3 projects provider-native activity under the parent's run. Its ID
+    # identifies the owner, never a run of the child.
+    native = "NULL"
+    if {"origin", "run_id"} <= columns:
+        native = f"""CASE WHEN s.origin='provider_native' THEN
+                      (SELECT max(utc(owner.{start})) FROM orchestration_v2_projection_runs owner
+                       WHERE owner.thread_id=s.thread_id AND owner.run_id=s.run_id
+                       HAVING count(*)=1)
+                     END"""
     # Recheck all active and changed children before spending any of the page
     # on unchanged terminal rows. Only a committed prior poll can cover a row.
     def covered(*row):
-        prior = cursors.get(row[0]) if cursors else None
-        return int(bool(prior and len(prior) > 3 and prior[3] and prior[3] == _snapshot(row)))
+        prior = snapshots.get(row[0]) if snapshots else None
+        return int(bool(prior and prior == _snapshot(row)))
 
-    db.create_function("covered", 15, covered)
+    db.create_function("covered", 16, covered)
     return db.execute(f"""
-        WITH direct(child,born,phase,delivery,owner,started,updated,finished,delegated) AS (
-            SELECT s.child_thread_id, t.created_at, {fields}
+        WITH direct(child,born,phase,delivery,owner,started,updated,finished,delegated,native) AS (
+            SELECT s.child_thread_id, t.created_at, {fields}, {native}
             FROM orchestration_v2_projection_subagents s
             LEFT JOIN orchestration_v2_projection_threads t
               ON t.thread_id=s.child_thread_id AND t.project_id=? AND t.deleted_at IS NULL
@@ -330,7 +339,7 @@ def _direct(db, project, parent, start, cutoff, cursors):
                       ORDER BY utc(started) DESC, utc(updated) DESC) AS rank FROM direct
         ), latest AS (
             SELECT d.child, d.born, d.phase, d.delivery, d.owner, d.started, d.updated, d.finished, d.delegated,
-                   r.run_id, r.ordinal, r.status, r.{start} AS requested, r.completed_at,
+                   d.native,r.run_id, r.ordinal, r.status, r.{start} AS requested, r.completed_at,
                    count(*) OVER (PARTITION BY d.child) AS copies
             FROM ranked d
             LEFT JOIN orchestration_v2_projection_runs r
@@ -340,7 +349,7 @@ def _direct(db, project, parent, start, cutoff, cursors):
             WHERE d.rank=1 AND (utc(d.born)>? OR utc(d.started)>? OR utc(r.{start})>?)
         )
         SELECT *, covered(child,born,phase,delivery,owner,started,updated,finished,delegated,
-                          run_id,ordinal,status,requested,completed_at,copies) AS seen
+                          native,run_id,ordinal,status,requested,completed_at,copies) AS seen
         FROM latest
         ORDER BY seen,
                  CASE WHEN status IN ('running','waiting','queued','preparing','starting')
@@ -352,12 +361,20 @@ def _direct(db, project, parent, start, cutoff, cursors):
     """, (project, parent, cutoff[:-1], cutoff[:-1], cutoff[:-1], _CHILDREN + 1)).fetchall()
 
 
-def _delegation(state, phase, delivery, started, updated, finished, cutoff):
+def _delegation(state, phase, delivery, started, updated, finished, cutoff, native_floor):
     # A later conversation in the same child thread cannot repair a failed
     # or disposed delegation. Only the lifecycle of this assignment counts.
     start, update, end = (_time(v) if v is not None else None for v in (started, updated, finished))
     if start and end and end < start:
         raise ValueError("inconsistent delegation timestamps")
+    if native_floor and phase == "completed" and state["delegation_id"]:
+        # T3 can truncate native starts to whole seconds. A fractional start
+        # must actually follow both thread creation and the owner's request.
+        if (not start or start <= cutoff or not end or end < native_floor
+                or start < native_floor and start != native_floor[:19]+".000000Z"
+                or update and update < end):
+            raise ValueError("inconsistent native lifecycle")
+        state.update(status="completed", started_at=start, completed_at=end, at=end)
     if any(flag in _TERMINAL and flag != "completed" for flag in (phase,delivery)):
         state.update(status="failed", started_at=start, completed_at=end, at=end or update)
     elif (delivery not in (None,"acknowledged","delivered","pending","queued")
@@ -415,13 +432,13 @@ def _between(db, state, prior, born, start, cutoff):
     state["history"] = history[::-1]
 
 
-def _children(db, parent, project, start, cutoff, events, issues, cursors):
-    rows = _direct(db, project, parent, start, cutoff, cursors)
+def _children(db, parent, project, start, cutoff, events, issues, cursors, snapshots=None):
+    rows = _direct(db, project, parent, start, cutoff, snapshots)
     if len(rows) > _CHILDREN and not rows[-1][-1]:
         issues.add(CHILD_OVERFLOW)
     children, seen = [], set()
     for record in rows[:_CHILDREN]:
-        child, created, phase, delivery, owner, started, updated, finished, delegated, *row = record[:-1]
+        child, created, phase, delivery, owner, started, updated, finished, delegated, owner_start, *row = record[:-1]
         if child == parent or created is None:
             issues.add("子代理项目归属未核实")
             continue
@@ -445,12 +462,22 @@ def _children(db, parent, project, start, cutoff, events, issues, cursors):
                 _between(db, state, cursors.get(child), born, start, cutoff)
                 if state.get("gap"):
                     issues.add("子代理轮次窗口有缺口，须核对原回执")
-            _delegation(state, phase, delivery, started, updated, finished, cutoff)
+            native_floor = None
+            if owner_start and all(value is None for value in row):
+                native_floor = max(born, owner_start+"Z")
+            try:
+                _delegation(state, phase, delivery, started, updated, finished, cutoff, native_floor)
+            except ValueError:
+                if not native_floor:
+                    raise
+                # A withdrawn native timestamp must invalidate the same
+                # assignment, not leave an accepted result beside a new one.
+                state.update(_unknown(child))
             _activity(db, state, events, issues)
             if state["status"] == "unknown":
                 issues.add("子代理缺少可靠轮次证据")
             elif (cursors is not None and state["status"] in ("completed","failed")
-                  and not state.get("gap") and row[2] in _TERMINAL and phase not in _ACTIVE
+                  and not state.get("gap") and (row[2] in _TERMINAL or native_floor) and phase not in _ACTIVE
                   and delivery not in ("pending","queued")):
                 state["snapshot"] = _snapshot(record[:-1])
             children.append(state)
@@ -461,7 +488,7 @@ def _children(db, parent, project, start, cutoff, events, issues, cursors):
     return children
 
 
-def observe(path, directory, parent, *, since, child_cursors=None, sources=None):
+def observe(path, directory, parent, *, since, child_cursors=None, child_snapshots=None, sources=None):
     """Observe only post-activation runs, in one read-only SQLite snapshot."""
     _id(parent)
     cutoff = _time(since)
@@ -512,5 +539,6 @@ def observe(path, directory, parent, *, since, child_cursors=None, sources=None)
             except (ValueError, TypeError, RecursionError):
                 issues.add("主线程轮次或最终答复无法核实")
         result["excerpts"].reverse()
-        result["children"] = _children(db, parent, project, start, cutoff, events, issues, child_cursors)
+        result["children"] = _children(db, parent, project, start, cutoff, events, issues,
+                                       child_cursors, child_snapshots)
     return dict(result, status="degraded" if issues else "ok", issues=sorted(issues))

@@ -94,6 +94,21 @@ class WindowTests(unittest.TestCase):
         self.assertNotIn("worker001", {r["thread"] for r in later["observation"]["children"]})
         self.assertIn(item, select_delegations(later))
 
+    def test_native_children_without_run_ordinals_do_not_starve_older_returns(self):
+        self.populate(65, live=0)
+        with self.m.db as db:
+            db.execute(f"ALTER TABLE {P}subagents ADD COLUMN origin")
+            db.execute(f"ALTER TABLE {P}subagents ADD COLUMN subagent_id")
+            db.execute(f"DELETE FROM {P}runs WHERE thread_id!='main'")
+            db.execute(f"""UPDATE {P}subagents SET origin='provider_native',
+                           subagent_id=child_thread_id,updated_at=completed_at,completion_delivery_state=NULL""")
+        self.assertEqual(self.poll()["status"],"degraded")
+        self.assertEqual(self.poll()["status"],"ok")
+        self.assertEqual(self.m.call("resume")["working"]["unmanaged_observed"]["completed"],65)
+        with self.m.db as db:
+            db.execute(f"UPDATE {P}subagents SET origin=NULL WHERE child_thread_id='worker000'")
+        self.assertIn("unknown",self.poll()["children"])
+
     def test_oversized_live_set_stays_incomplete_until_covered(self):
         self.populate(65, live=65)
         with patch("zstack.monitor.tick", wraps=tick) as polls:

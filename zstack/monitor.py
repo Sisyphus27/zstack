@@ -148,11 +148,17 @@ def _children_seen(conn, state, origin, parent, children, cursors, *, window=())
             delivery = "unknown"
         body = dict(run=run,parent=parent,owner=owner,link=link,task=task,attempt=attempt,phase=item.get("delegation"),
                     status="gap" if gap else item["status"],delivery=delivery)
+        # A complete native follow-up can fit between polls, reusing both
+        # the delegation ID and the parent run. Its old finding is stale.
+        if run is None and body["status"] == "completed":
+            body["native_interval"] = [item["started_at"],item["completed_at"]]
         prior = conn.execute("""SELECT * FROM z_delegations WHERE project=? AND event=?
                               ORDER BY version DESC LIMIT 1""", (project,event)).fetchone()
         if prior:
             old = json.loads(prior["body"])
             old.pop("disposition_seq",None)
+            if "native_interval" in old:
+                body.setdefault("native_interval",None)
             # The live observer carries the ACK. Improving transport alone must
             # not invalidate independent evidence pinned to this event version.
             if (old.get("delivery") == "delivered" and delivery == "acknowledged"
@@ -432,12 +438,12 @@ def tick(db, binding, *, interval=10, ingest=False, now=None):
         for slot in initial["slots"].values():
             if slot.get("attempt") and slot.get("thread"):
                 known.pop(slot["thread"],None)
-        cursors = {r["child"]:(r["ordinal"],json.loads(r["body"])["run"],r["event"],known.get(r["child"]))
+        cursors = {r["child"]:(r["ordinal"],json.loads(r["body"])["run"],r["event"])
                    for r in _delegations(conn,project,origin)}
     sources={}
     try:
         observation = observe(binding["t3"],binding["directory"],binding["parent"],
-                              since=binding["since"],child_cursors=cursors,sources=sources)
+                              since=binding["since"],child_cursors=cursors,child_snapshots=known,sources=sources)
     except (OSError,sqlite3.Error,ValueError):
         if not previous:
             raise ValueError("cannot confirm T3 binding; no observation initialized") from None
