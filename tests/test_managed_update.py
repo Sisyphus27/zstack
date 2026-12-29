@@ -195,6 +195,16 @@ class ManagedUpdateTests(unittest.TestCase):
     def test_preserve_user_duty_on_0_10_13_upgrade(self):
         self.check_duty("0.10.13")
 
+    def test_preserve_manual_registration_on_0_11_0_upgrade(self):
+        duty = "\n<!-- codex-research-lead:begin -->\n保留原授权。\n<!-- codex-research-lead:end -->\n"
+        before = (prior_codex(True, "0.11.0") + "\n" + duty).encode()
+        self.agents.write_bytes(before)
+        inbox = self.root / ".zstack/t3-chat"
+        inbox.mkdir()
+        self.check_managed_upgrade("0.11.0")
+        self.assertEqual(self.agents.read_bytes(), before)
+        self.assertEqual(list(inbox.iterdir()), [])
+
     def check_duty(self, version):
         duty = "\n<!-- codex-research-lead:begin -->\n本项目仅授权独立核查。\n<!-- codex-research-lead:end -->\n"
         self.agents.write_bytes((prior_codex(True, version) + "\n" + duty).encode())

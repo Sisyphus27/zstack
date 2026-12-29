@@ -55,7 +55,7 @@ def template_text():
 
 
 def render(projects, model, effort, *, desk, runtime_mode="approval-required", chat_home=None,
-           managed_chat=False):
+           managed_chat=False, default_projects=()):
     """Only operator-supplied configuration can choose a project or provider."""
     if (not projects or desk in projects
             or any(not re.fullmatch(r"[\w:-]{1,128}", p) for p in [desk, *projects])):
@@ -71,11 +71,18 @@ def render(projects, model, effort, *, desk, runtime_mode="approval-required", c
                             options=[dict(id="reasoningEffort", value=effort)]))
     if managed_chat and chat_home is None:
         raise ValueError("managed chat requires a local chat binding")
+    if (not isinstance(default_projects, (list, tuple))
+            or any(p not in projects for p in default_projects)
+            or (default_projects and chat_home is None)):
+        raise ValueError("defaults require explicitly registered chat projects")
     template = template_text()
     if chat_home is not None:
         scope["chat"] = registered(chat_home, [desk, *projects])
         if managed_chat:
             scope["chat"]["managed"] = True
+        # Omit the field entirely for existing, manual-only installations.
+        if default_projects:
+            scope["chat"]["defaultProjects"] = sorted(set(default_projects))
         template = template.replace('workflow("zstack-research",', 'workflow("' + chat_name(scope) + '",')
     mark = "/* operator binding */ null"
     if template.count(mark) != 1:
@@ -93,9 +100,12 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new staging .ts file")
     parser.add_argument("--chat-home", type=Path, help="bind ordinary chat to this local T3 home")
     parser.add_argument("--managed-chat", action="store_true", help="use the enrolled local fleet supervisor")
+    parser.add_argument("--default-project", action="append", default=[], metavar="ID",
+                        help="enable research by default for this registered chat project (repeatable)")
     args = parser.parse_args()
     code = render(args.project, args.model, args.effort, desk=args.desk,
-                  runtime_mode=args.runtime_mode, chat_home=args.chat_home, managed_chat=args.managed_chat)
+                  runtime_mode=args.runtime_mode, chat_home=args.chat_home, managed_chat=args.managed_chat,
+                  default_projects=args.default_project)
     if args.out.suffix != ".ts":
         parser.error("output must be a .ts file")
     with args.out.open("x", encoding="utf-8", newline="\n") as stream:

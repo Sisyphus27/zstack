@@ -18,12 +18,14 @@ from zstack.runtime import apply
 _RELEASES={"10.3.1":"a96157f", "10.4.0":"68ba7a6", "10.4.1":"1dc416c", "10.5.0":"4fef676",
            "10.6.0":"8f08d18", "10.7.0":"0080c90", "10.8.0":"d04659e", "10.8.1":"eb6c1da",
            "0.10.9":"37b3c3f", "0.10.10":"731ce75", "0.10.11":"1c25c9e", "0.10.12":"0a95f23",
-           "0.10.13":"9689ef5"}
+           "0.10.13":"9689ef5", "0.11.0":"1a9cdd3"}
 
 
 def prior_codex(windows, version="0.10.12"):
     """Released Codex paragraphs are matched byte for byte."""
     base = instructions(windows).rstrip("\n")
+    if version == "0.11.0":
+        return instructions(windows, codex=True).rstrip("\n")
     if version == "0.10.13":
         return base.removesuffix(upgrade.END) + (
             "主控负责研究取舍和最终交付。先定要解决的选择、改判依据和分工。"
@@ -186,6 +188,9 @@ class MigrationTests(unittest.TestCase):
     def test_continuity_upgrade_and_rollback(self):
         self.check_upgrade("0.10.13", rollback=True)
 
+    def test_manual_research_upgrade_and_rollback(self):
+        self.check_upgrade("0.11.0", rollback=True)
+
     def test_do_not_restore_removed_codex_policy_on_current_runtime(self):
         self.migrate()
         self.agents.write_bytes(self.rules(instructions(False).rstrip("\n")))
@@ -201,9 +206,10 @@ class MigrationTests(unittest.TestCase):
             for name,data in dict(code,**{"project.json":self.seed}).items():
                 z.writestr(name,data)
         self.settings.write_text(json.dumps(dict(self.meta,capture="local-v1")),encoding="utf-8")
-        heading="## zstack\n" if version in ("0.10.11", "0.10.12", "0.10.13") else "## zstack v10.1\n"
+        modern = version in ("0.10.11", "0.10.12", "0.10.13", "0.11.0")
+        heading="## zstack\n" if modern else "## zstack v10.1\n"
         block = instructions(False).rstrip("\n").replace("## zstack\n", heading)
-        if version in ("0.10.12", "0.10.13"):
+        if version in ("0.10.12", "0.10.13", "0.11.0"):
             for altered in (block, prior_codex(False, version).replace("撤回即停", "撤回不停")):
                 self.agents.write_bytes(self.rules(altered))
                 snapshot = self.snapshot()
@@ -222,7 +228,7 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(z.read("project.json"),self.seed)
         self.assertEqual(read(self.archive,journal=False)["version"],upgrade.__version__)
         self.assertEqual(self.agents.read_bytes(),self.rules(instructions(False,codex=True).rstrip("\n")))
-        if version in ("0.10.11", "0.10.12", "0.10.13"):
+        if modern:
             self.assertEqual(self.gemini.read_bytes(),original_gemini)
         self.assertEqual(self.db.read_bytes(),before)
         if rollback:

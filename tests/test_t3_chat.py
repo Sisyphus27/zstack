@@ -76,6 +76,194 @@ class ChatTests(unittest.TestCase):
     def current(self, name="main"):
         return chat.current(self.db, self.scope, self.project, name, "codex-" + name)
 
+    def enable(self, *projects, defaults=("p",)):
+        self.file.write_text(t3_research.render(["p", *projects], "local", "high", desk="desk",
+                                               runtime_mode="auto", chat_home=self.home,
+                                               default_projects=defaults), "utf8")
+        self.scope = chat.load_scope(self.home)
+
+    def submit(self, name="main"):
+        event = dict(hook_event_name="UserPromptSubmit", session_id="codex-" + name,
+                     cwd=str(self.project), prompt=self.current(name).question)
+        return chat.hook(self.home, event, stopping=False).get("hookSpecificOutput", {}).get("additionalContext", "")
+
+    def stop(self, name="main", active=False):
+        event = dict(hook_event_name="Stop", cwd=str(self.project), session_id="codex-" + name,
+                     stop_hook_active=active)
+        return chat.hook(self.home, event, stopping=True)
+
+    def output(self, turn, value, status="completed"):
+        with self.db as db:
+            db.execute(f"""INSERT INTO {P}turn_items VALUES('main',?,
+                (SELECT COUNT(*)+1 FROM {P}turn_items),'command_execution',?,?)""",
+                       (turn.run, status, json.dumps(dict(output=json.dumps(value)))))
+
+    def test_exact_default_selection_preserves_manual_and_excludes_desk(self):
+        other = self.home.parent / "other"
+        other.mkdir()
+        with self.db as db:
+            db.execute("INSERT INTO projection_projects VALUES('q',?,NULL)", (str(other),))
+        self.enable("q", defaults=("p", "p"))
+        self.assertEqual(self.scope["chat"]["defaultProjects"], ["p"])
+        self.thread("second")
+        with self.db as db:
+            db.execute(f"UPDATE {P}threads SET project_id='q' WHERE thread_id='second'")
+        self.question("m2", "请分析", name="second")
+        second = chat.current(self.db, self.scope, other, "second", "codex-second")
+        self.assertFalse(second.automatic)
+        self.assertTrue(self.current().automatic)
+        self.assertFalse(chat.needs_reminder(self.db, "second", second, None))
+        for invalid in (["desk"], ["not-enrolled"], ["*"], "p", None, {"p": True}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.enable("q", defaults=invalid)
+        with self.assertRaises(ValueError):
+            t3_research.render(["p"], "local", "high", desk="desk", default_projects=["p"])
+
+    def test_old_and_new_chats_open_without_a_phrase_only_after_registration(self):
+        self.question("old", "哪一条站得住？")
+        manual = self.current()
+        self.assertNotIn("defaultProjects", self.scope["chat"])
+        self.assertNotIn(" local ", self.submit())
+        self.assertEqual(self.stop(), {})
+        self.enable()
+        self.assertNotEqual(self.current().workflow, manual.workflow)
+        self.thread("fresh")
+        self.question("new", "Which account fits the observations?", name="fresh")
+        with patch.object(chat, "invoke") as cli:
+            for name in ("main", "fresh"):
+                turn = self.current(name)
+                line = self.submit(name)
+                self.assertIn(" open " + turn.opening_ticket, line)
+                self.assertIn(" local " + turn.request[:20], line)
+                self.assertNotIn(turn.question, line)
+                self.assertEqual(self.stop(name)["decision"], "block")
+                self.assertIn(" open " + turn.opening_ticket, self.stop(name)["reason"])
+                self.assertEqual(self.stop(name, active=True), {})
+            cli.assert_not_called()
+        self.assertEqual(list(self.inbox.iterdir()), [])
+
+    def test_manual_choice_before_first_run_is_local_durable_and_never_dispatches(self):
+        self.enable()
+        self.question("no", "这条对话以后都由你直接答")
+        turn = self.current()
+        args = (self.home, self.project, "main", "codex-main")
+        self.assertIn(" manual " + turn.opening_ticket, self.submit())
+        with patch.object(chat, "invoke") as cli, chat.request(self.project, turn, "open"):
+            delayed, = self.inbox.iterdir()
+            self.assertEqual(chat.execute(*args, "manual", turn.opening_ticket)["status"], "manual")
+            chat.deliver(self.home, self.scope, "p", delayed)
+            with self.assertRaises(ValueError):
+                chat.execute(*args, "open", turn.opening_ticket)
+            cli.assert_not_called()
+        denial, = self.inbox.iterdir()
+        self.assertEqual(denial.read_bytes(), b"")
+        self.assertIsNone(chat.marker_id(denial))
+        self.enable()
+        self.question("later", "拿两组记录重新判断")
+        self.assertFalse(self.current().automatic)
+        self.assertEqual(self.stop(), {})
+        self.thread("other")
+        self.question("other", "拿两组记录重新判断", name="other")
+        self.assertTrue(self.current("other").automatic)
+
+    def test_stop_respects_early_local_receipt_among_many_commands_and_new_questions(self):
+        self.enable()
+        self.question("one", "单查")
+        turn = self.current()
+        receipt = chat.execute(self.home, self.project, "main", "codex-main", "local", turn.request[:20])
+        for bad in [dict(receipt, handled="old"), dict(receipt, status="answered"), [receipt], "junk"]:
+            self.output(turn, bad)
+        self.output(turn, receipt, status="failed")
+        self.assertEqual(self.stop()["decision"], "block")
+        self.output(turn, receipt)
+        for i in range(12):
+            self.output(turn, i)
+        self.assertEqual(self.stop(), {})
+        self.assertEqual(list(self.inbox.iterdir()), [])
+        self.question("two", "单查")
+        self.output(self.current(), receipt)
+        self.assertTrue(self.current().automatic)
+        self.assertEqual(self.stop()["decision"], "block")
+
+    def test_auto_dispatch_duplicate_and_policy_downgrade(self):
+        self.enable()
+        self.question("one", "请判断")
+        turn = self.current()
+        with patch.object(chat, "invoke") as cli, chat.request(self.project, turn, "open"):
+            marker, = self.inbox.iterdir()
+            chat.deliver(self.home, self.scope, "p", marker)
+            self.assertEqual(cli.call_args.args[1:5], ("start", turn.workflow, "--key", turn.key))
+            self.enable(defaults=())
+            chat.deliver(self.home, self.scope, "p", marker)
+            with self.assertRaises(ValueError):
+                chat.execute(self.home, self.project, "main", "codex-main", "open", turn.opening_ticket)
+            self.assertEqual(cli.call_count, 1)
+            self.enable()
+            self.insert_run(turn)
+            chat.deliver(self.home, self.scope, "p", marker)
+            self.assertEqual(cli.call_count, 1)
+            self.assertEqual(self.stop(), {})
+
+    def test_default_cancellation_does_not_masquerade_as_steering(self):
+        self.enable()
+        self.insert_run(self.current())
+        self.ready()
+        self.question("exit", "到此为止")
+        turn = self.current()
+        run = chat.lookup(self.db, turn)
+        with self.db as db:
+            db.execute("UPDATE workflow_runs SET status='cancelled'")
+        result = chat.receive(self.data / "statev2.sqlite", self.scope, self.project, "main",
+                              "codex-main", turn, "leave", run)
+        self.assertEqual(result, {"status": "closed"})
+        self.assertEqual(self.stop(), {})
+        self.question("later", "两种方法里哪个更可靠？")
+        for state in ("cancelled", "failed", "completed", "stopped"):
+            with self.subTest(state), self.db as db:
+                db.execute("UPDATE workflow_runs SET status=?", (state,))
+                self.assertFalse(self.current().automatic)
+        self.assertEqual(self.stop(), {})
+        self.assertIn(" open ", self.submit())
+        self.assertNotIn(" local ", self.submit())
+        self.question("again", "重新开启研究。现在选哪个？")
+        self.insert_run(self.current(), "second")
+        self.ready(rid="second")
+        self.question("more", "原表有修订")
+        self.assertIn(" next ", self.submit())
+        self.assertEqual(self.stop()["decision"], "block")
+
+    def test_no_reminder_during_ongoing_work_or_after_status_check(self):
+        self.enable()
+        self.insert_run(self.current())
+        self.question("status", "现在呢")
+        turn = self.current()
+        self.assertEqual(self.stop(), {})
+        self.ready()
+        self.assertEqual(self.stop()["decision"], "block")
+        run = chat.lookup(self.db, turn)
+        receipt = chat.execute(self.home, self.project, "main", "codex-main", "status", run.control)
+        self.output(turn, receipt)
+        self.assertEqual(self.stop(), {})
+        with self.assertRaises(ValueError):
+            chat.execute(self.home, self.project, "main", "codex-main", "manual", turn.opening_ticket)
+        self.assertEqual(list(self.inbox.iterdir()), [])
+
+    def test_ineligible_messages_never_get_an_automatic_route_or_nag(self):
+        self.enable()
+        opening = self.current()
+        for mid, body, extra in [("attach", "看图", dict(attachments=[{"id": "x"}])),
+                                 ("context", "看看引用", dict(context=[{"id": "y"}])),
+                                 ("long", "数" * 4001, {})]:
+            with self.subTest(mid):
+                self.question(mid, body, **extra)
+                self.assertEqual(self.submit(), "")
+                self.assertEqual(self.stop(), {})
+        self.insert_run(opening)
+        self.ready()
+        self.assertIn(" leave ", self.submit())
+        self.assertNotIn(" next ", self.submit())
+        self.assertEqual(self.stop(), {})
+
     def insert_run(self, turn, rid="wf"):
         body = chat.operation(self.db, turn, "open", None)
         self.assertEqual(body[:4], ["start", turn.workflow, "--key", turn.key])
@@ -452,6 +640,30 @@ class ChatTests(unittest.TestCase):
         self.assertIn(fixture.PLAN["goal"], text)
         self.assertIn("research-chat open ", text)
         self.assertNotIn(prompt, text)
+        self.assertNotIn("research-chat local ", text)
+        # Exercise the public staging CLI and the very same installed hooks.
+        stage = d.base / "defaults.ts"
+        result = subprocess.run([sys.executable, "-B", t3_research.__file__,
+                                 "--project", "p", "--desk", "desk", "--default-project", "p",
+                                 "--chat-home", home, "--managed-chat", "--runtime-mode", "auto",
+                                 "--model", "local", "--effort", "high", "--out", stage],
+                                env=d.env, capture_output=True, check=True, timeout=15)
+        self.assertNotIn("defaultProjects", definition.read_text("utf8"))
+        definition.write_bytes(stage.read_bytes())
+        self.assertEqual(result.stdout.decode().strip(), t3_research.chat_name(chat.load_scope(home)))
+        self.assertIn("research-chat local ", hint())
+        stop = json.loads((d.root/".codex/hooks.json").read_bytes())["hooks"]["Stop"][0]["hooks"][0]["command"]
+        for active in (False, True):
+            event = dict(hook_event_name="Stop", session_id=fixture.NATIVE, cwd=str(d.root), stop_hook_active=active)
+            result = subprocess.run(stop, shell=True, input=json.dumps(event).encode(), env=d.env, cwd=d.root,
+                                    timeout=15, capture_output=True, check=True)
+            feedback = json.loads(result.stdout)
+            if active:
+                self.assertEqual(feedback, {})
+            else:
+                self.assertEqual(feedback["decision"], "block")
+                self.assertIn("research-chat open ", feedback["reason"])
+        self.assertEqual(list((d.root/".zstack/t3-chat").iterdir()), [])
         (d.root/".zstack/t3-chat").rmdir()
         self.assertNotIn("research-chat", hint())
         (d.root/".zstack/t3-chat").mkdir()
