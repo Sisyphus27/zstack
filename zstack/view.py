@@ -7,10 +7,26 @@ from .semantics import comparison
 
 LABELS = {
     "reconciling":"原工单待核对",
-    "ready":"待派发", "running":"执行中", "review":"待核原件", "accepted":"已核验",
+    "ready":"待派发", "running":"工单未结", "review":"待核原件", "accepted":"已核验",
     "held":"存在反证或冲突", "missing":"缺有效交付", "waiting":"等待前提",
     "invalid":"前提已失效", "eligible":"前提已通过，待受控放行", "issued":"已签发",
 }
+
+RECEIPTS = {
+    "claimed":"已领单未绑定，先核派发，勿重派", "bound":"已绑定，未见回报",
+    "progress":"已有进度", "blocked":"已报受阻", "reported":"已报结果，待核终态",
+}
+
+
+def _receipt(slot):
+    """The reservation prevents duplicates. Only worker reports show progress."""
+    if not slot.get("thread"):
+        return "claimed"
+    if slot.get("blocked"):
+        return "blocked"
+    if slot.get("result"):
+        return "reported"
+    return "progress" if slot.get("source") else "bound"
 
 
 def index(state):
@@ -42,6 +58,8 @@ def card(state, spec, valid=None):
         result = "waiting"
     row = dict(id=name, title=spec["title"], kind=spec["kind"], hypothesis=spec["hypothesis"], state=result,
                requires=spec["requires"], pending=missing)
+    if result == "running":
+        row["receipt"] = _receipt(slot)
     if "comparison" in spec:
         row["comparison"] = comparison(state["plan"], spec)
     for k in ("worker","attempt","thread","summary","source","facts","verification","reason","execution"):
@@ -216,6 +234,8 @@ def render(status):
             if r["state"] != state:
                 continue
             title = r["title"]
+            if "receipt" in r:
+                title+=f"（{r['worker']}，{RECEIPTS[r['receipt']]}）"
             if r.get("reason"):
                 title+="（"+r["reason"]+"）"
             if state in ("accepted","issued") and r.get("summary"):

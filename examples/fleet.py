@@ -30,6 +30,10 @@ sys.stdout.reconfigure(encoding="utf-8")
 if sys.argv[1]=='watch' and '--once' not in sys.argv:
     from examples.fleet import supervise
     supervise(sys.argv[2:])
+elif sys.argv[1]=='research-chat':
+    from examples.t3_chat import main
+    del sys.argv[1]
+    raise SystemExit(main())
 else:
     from examples.daily import main
     raise SystemExit(main())
@@ -159,10 +163,14 @@ def pack(src):
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as z:
         def put(name, data):
             z.writestr(zipfile.ZipInfo(name), data, compress_type=zipfile.ZIP_DEFLATED)
+        chat = (src/"examples/t3_chat.py").is_file()
         put("__main__.py",ENTRY)
         put("examples/__init__.py",b"")
         for name in ("fleet","release_channel","daily"):
             put("examples/"+name+".py",(src/"examples"/(name+".py")).read_bytes())
+        if chat:
+            for name in ("t3_chat.py","t3_research.py","t3_research.ts"):
+                put("examples/"+name,(src/"examples"/name).read_bytes())
         for p in sorted((src/"zstack").glob("*.py")):
             put("zstack/"+p.name,p.read_bytes())
     return buffer.getvalue()
@@ -244,6 +252,37 @@ def probe(cfg, current):
     return channel.fetch(repo,cfg["origin"],cfg["public"])
 
 
+def between_checks(root, seconds):
+    """Only an enrolled project with an operator-installed chat inbox can wake
+    the active package. Keep this separate from observer probes and hooks."""
+    end = time.monotonic() + seconds
+    try:
+        directory = root/".zstack/t3-chat"
+        if not directory.is_dir() or directory.resolve()!=directory:
+            return
+        from examples.t3_chat import marker_id
+        seen = set()
+        while time.monotonic() < end:
+            for marker in directory.iterdir():
+                try:
+                    identity = marker_id(marker)
+                except FileNotFoundError:
+                    continue
+                if not identity or (marker,identity) in seen:
+                    continue
+                seen.add((marker,identity))
+                # Use the newly active release even after an in-place upgrade.
+                base = folder(root)
+                active = read(base/"active.json")
+                package = base/(active["commit"]+".pyz")
+                require(package.resolve(strict=True)==package and package.parent==base and
+                        sha(package.read_bytes())==active["digest"],"invalid chat owner")
+                run(package,"research-chat","dispatch",marker)
+            time.sleep(min(.5,max(0,end-time.monotonic())))
+    finally:
+        time.sleep(max(0,end-time.monotonic()))
+
+
 def supervise(argv):
     root = Path(argv[argv.index("--directory")+1]).resolve()
     base = folder(root)
@@ -290,7 +329,11 @@ def supervise(argv):
                 save(base/"health.json",log)
             except OSError:
                 pass
-            time.sleep(max(1,15-(time.monotonic()-start)))
+            try:
+                between_checks(root,max(1,15-(time.monotonic()-start)))
+                log.pop("chat_error",None)
+            except Exception as err:
+                log["chat_error"]=type(err).__name__
 
 
 def status(root):

@@ -25,6 +25,7 @@ from zstack.project import START, END, _checked, _write, instructions, read
 # SHA-256 of the canonical member-name -> content SHA-256 map, excluding only
 # project.json. ZIP timestamps and compression do not identify a release.
 _RELEASES = {
+    "f1e838baf8a287b241b068f1175a1e7e6f98e081ce5550d343bcdfef6c97b140": "0.10.13",  # 9689ef5
     "03c4394dd475d904761fc8b9c23a8b708d36a53524fef2310e44cc4cacfc1794": "0.10.12",  # 0a95f23
     "63a3d61682231d4a670c9a992a4e1a9108cf35e54a8a3aa22384fe727ded9c0e": "0.10.11",  # 1c25c9e
     "135b3e35aa6858fa0595ed88fc2739c24629a9a872dad69afb8a87ff1cc299d4": "0.10.10",  # 731ce75
@@ -58,6 +59,13 @@ _CODEX_0_10_12 = (
     "若用户已明确授权本范围协作且仍有效，请在定论前派 Codex 原生只读子代理独立核查关键争点，不给倾向。"
     "主控并行核另一依据，核回传原件后裁决。单查、无独立增量、在途或授权不明不派，撤回即停。本条不授权。"
 )
+_CODEX_0_10_13 = (
+    "主控负责研究取舍和最终交付。先定要解决的选择、改判依据和分工。"
+    "仅在用户明确授权且仍有效的范围内，把能改变选择的独立子问题交给同机 Codex 原生只读子代理，"
+    "让它自选方法，交付有证据的判断或可行方案，说明局限。独立核查交未参与者，不给倾向。"
+    "主控并查另一依据，核关键原件后裁决。反例推翻方案而目标未达，主动组织替代并检验分歧。"
+    "改题只重查受影响部分。单查、无独立增量、在途或授权不明不派，撤回即停。本条不授权。"
+)
 
 
 def _legacy(windows):
@@ -83,9 +91,10 @@ def _rules(raw, version, *, codex):
                     expected = (new,)
                 elif version == "10.0.0a5":
                     expected = (_legacy(windows),)
-                elif version == "0.10.12":
+                elif version in ("0.10.12", "0.10.13"):
                     base = instructions(windows).rstrip("\n")
-                    expected = (base.removesuffix(END) + _CODEX_0_10_12 + "\n" + END if codex else base,)
+                    policy = _CODEX_0_10_12 if version == "0.10.12" else _CODEX_0_10_13
+                    expected = (base.removesuffix(END) + policy + "\n" + END if codex else base,)
                 else:
                     base = instructions(windows).rstrip("\n")
                     expected = (base, base.replace("## zstack\n", "## zstack v10.1\n", 1))

@@ -135,6 +135,9 @@ class SyncTests(unittest.TestCase):
     def test_sync_replaces_only_unedited_0_10_12_guides(self):
         self.check_guide_sync("0.10.12")
 
+    def test_sync_replaces_only_unedited_0_10_13_guides(self):
+        self.check_guide_sync("0.10.13")
+
     def check_guide_sync(self, version):
         home, guides, old, expected = self.prior_guides(version)
         guides[1].write_bytes(old+b"custom")

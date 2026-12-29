@@ -57,6 +57,8 @@ python3 -B -m zstack mcp --db ../private/sandbox.sqlite --project catalog --cont
 
 主控按现有委派规范保留 worker 入口，随后逐行传递 `brief.instruction`。不要改工单号。重发相同的领单请求返回既有工单。现有主控若在领单与实际发送之间退出，系统不会猜测它是否已发送。应先核查原线程，再由受信主控办理交接。只有经过已绑定通道的操作才受本版本的控制。
 
+`running` 表示工单未结，不能证明执行者已开工。`tasks[].receipt` 和接续分支显示最近的回执层次。领单占位为 `claimed`，绑定线程为 `bound`，已有进度为 `progress`，受阻为 `blocked`，已报结果但尚待核实终态为 `reported`。换人时一起核对 `worker` 与 `attempt`。以上状态均不能替代正式核验。
+
 ## 接收反馈
 
 执行者在自己的公开答复中独立写一行，工单号使用实际值。summary 是观察内容，facts 携带测量。输入中不允许夹带可执行命令。

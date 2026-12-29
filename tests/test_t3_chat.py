@@ -1,0 +1,460 @@
+"""Real SQLite snapshots of ordinary chat boundaries, with a recording CLI seam."""
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from examples import fleet, t3_chat as chat, t3_research
+
+
+P = "orchestration_v2_projection_"
+
+
+class ChatTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve() / "t3"
+        self.project = self.home.parent / "资料"
+        self.desk = self.home.parent / "desk"
+        self.inbox = self.project / ".zstack/t3-chat"
+        self.inbox.mkdir(parents=True)
+        self.desk.mkdir()
+        self.data = self.home / "userdata"
+        self.data.mkdir(parents=True)
+        (self.data / "environment-id").write_text("unit-env", "utf8")
+        self.db = sqlite3.connect(self.data / "statev2.sqlite")
+        self.addCleanup(self.db.close)
+        self.db.executescript(f"""
+            CREATE TABLE projection_projects(project_id,workspace_root,deleted_at);
+            CREATE TABLE {P}threads(thread_id,project_id,created_at,deleted_at,fork_run_ids_json,
+                archived_at,active_provider_thread_id,provider_instance_id,payload_json,runtime_mode,interaction_mode);
+            CREATE TABLE {P}provider_threads(thread_id,provider_thread_id,provider_instance_id,
+                driver,provider,payload_json);
+            CREATE TABLE {P}subagents(thread_id,child_thread_id);
+            CREATE TABLE {P}runs(thread_id,run_id,ordinal,status,completed_at,provider,provider_thread_id,payload_json);
+            CREATE TABLE {P}turn_items(thread_id,run_id,ordinal,type,status,payload_json);
+            CREATE TABLE {P}messages(thread_id,run_id,message_id,role,streaming,payload_json);
+            CREATE TABLE {P}runtime_requests(thread_id,resolved_at);
+            CREATE TABLE workflow_runs(run_id,workflow,version,status,detail,idempotency_key,input_json,parent_run_id);
+            CREATE TABLE workflow_steps(run_id,name,kind,status,result_json,thread_id);
+            CREATE TABLE workflow_waits(run_id,name,signalled_at,request_json);
+        """)
+        self.db.executemany("INSERT INTO projection_projects VALUES(?,?,NULL)",
+                            [("p", str(self.project)), ("desk", str(self.desk))])
+        self.thread("main")
+        self.question("m1", "请开启持续研究工作流。选择“甲” & %HOME% | $env:X？")
+        self.file = self.home / "workflows/zstack-research.ts"
+        self.file.parent.mkdir()
+        self.file.write_text(t3_research.render(["p"], "local", "high", desk="desk", runtime_mode="auto",
+                                                chat_home=self.home), "utf8")
+        self.scope = chat.load_scope(self.home)
+        self.first = self.current()
+
+    def thread(self, name):
+        ref = dict(driver="codex", nativeId="codex-" + name, strength="strong")
+        self.db.execute(f"""INSERT INTO {P}threads VALUES(?, 'p', '2026-10-01T00:00:00Z',NULL,
+            NULL,NULL,?, 'codex','{{}}','auto','default')""", (name, name))
+        self.db.execute(f"INSERT INTO {P}provider_threads VALUES(?,?,'codex','codex','codex',?)",
+                        (name, name, json.dumps(dict(nativeThreadRef=ref))))
+
+    def question(self, mid, text, name="main", **kwargs):
+        payload = dict(threadId=name, runId=mid, id=mid, role="user", streaming=False,
+                       creationSource="web", createdBy="user", text=text)
+        payload.update(kwargs)
+        with self.db as db:
+            db.execute(f"UPDATE {P}runs SET status='completed',completed_at='done' WHERE thread_id=?", (name,))
+            db.execute(f"INSERT INTO {P}runs VALUES(?,?,(SELECT COUNT(*)+1 FROM {P}runs),'running',NULL,'codex',?,?)",
+                       (name, mid, name, json.dumps(dict(userMessageId=mid))))
+            db.execute(f"INSERT INTO {P}messages VALUES(?,?,?,'user',0,?)", (name, mid, mid, json.dumps(payload)))
+
+    def current(self, name="main"):
+        return chat.current(self.db, self.scope, self.project, name, "codex-" + name)
+
+    def insert_run(self, turn, rid="wf"):
+        body = chat.operation(self.db, turn, "open", None)
+        self.assertEqual(body[:4], ["start", turn.workflow, "--key", turn.key])
+        self.assertEqual(json.loads(body[-1])["question"], turn.question)
+        self.db.execute("INSERT INTO workflow_runs VALUES(?,?,5,'waiting','agent decision-1',?,?,NULL)",
+                        (rid, turn.workflow, turn.key, body[-1]))
+        self.db.commit()
+
+    def ready(self, n=1, answer="首轮判断", rid="wf"):
+        with self.db as db:
+            db.execute("UPDATE workflow_runs SET detail=? WHERE run_id=?", (f"next-{n}", rid))
+            db.execute("INSERT INTO workflow_waits VALUES(?,?,NULL,NULL)", (rid, f"next-{n}"))
+            db.execute("INSERT INTO workflow_steps VALUES(?,?,'step','completed',?,NULL)",
+                       (rid, f"reply-{n}", json.dumps(dict(answer=answer, disposition="use", basis="核对原表"))))
+
+    def test_one_click_scope_but_no_controller_autoenrollment(self):
+        self.assertIsNone(chat.lookup(self.db, self.first))
+        self.assertEqual(chat.operation(self.db, self.first, "next", None), {"status": "inactive"})
+        self.insert_run(self.first)
+        self.ready()
+        self.thread("other")
+        self.question("m2", self.first.question, name="other")
+        self.assertIsNone(chat.lookup(self.db, self.current("other")))
+        self.assertNotEqual(self.current("other").prefix, self.first.prefix)
+        with self.assertRaises(ValueError):
+            chat.current(self.db, self.scope, self.project, "other", "codex-main")
+        with self.assertRaises(ValueError):
+            chat.current(self.db, self.scope, self.desk, "main", "codex-main")
+
+    def test_only_actual_direct_messages(self):
+        for changes in [dict(creationSource="mcp"), dict(createdBy="agent"), dict(creationSource="server"),
+                        dict(senderThreadId="other"), dict(linkedSender={}), dict(sourceThreadId="other"),
+                        dict(creationSource="cli")]:
+            with self.subTest(changes):
+                self.question(str(changes), self.first.question, **changes)
+                with self.assertRaises(ValueError):
+                    self.current()
+        self.question("mobile", "手机输入", creationSource="mobile")
+        self.assertEqual(self.current().question, "手机输入")
+
+    def test_reject_managed_threads_forks_and_privilege_change(self):
+        for field, value in (("payload_json", '{"workflowRun":{"runId":"wf"}}'), ("archived_at", "now"),
+                             ("fork_run_ids_json", '["x"]'), ("interaction_mode", "plan"),
+                             ("runtime_mode", "approval-required")):
+            with self.subTest(field):
+                self.db.execute(f"UPDATE {P}threads SET {field}=?", (value,))
+                with self.assertRaises(ValueError):
+                    self.current()
+                self.db.rollback()
+        self.db.execute(f"INSERT INTO {P}subagents VALUES('other','main')")
+        with self.assertRaises(ValueError):
+            self.current()
+
+    def test_same_words_new_turn_and_repeated_delivery(self):
+        self.insert_run(self.first)
+        r = chat.lookup(self.db, self.first)
+        self.assertFalse(r.ready(self.db))
+        self.assertEqual(chat.operation(self.db, self.first, "open", r)["status"], "receiving")
+        self.ready()
+        self.assertEqual(chat.operation(self.db, self.first, "open", r)["answer"], "首轮判断")
+        self.question("m2", self.first.question)
+        t = self.current()
+        self.assertNotEqual(t.request, self.first.request)
+        r = chat.lookup(self.db, t)
+        self.assertIsNone(chat.reply(self.db, r))
+        self.assertEqual(chat.operation(self.db, t, "open", r)["status"], "already_open")
+        send = chat.operation(self.db, t, "next", r)
+        self.assertEqual(send[2:], ["--run", "wf", "--wait", "next-1", "--id", t.key])
+        self.assertEqual(send, chat.operation(self.db, t, "next", r))
+        self.db.execute("INSERT INTO workflow_steps VALUES('wf','next-1','wait','completed',?,NULL)", (send[1],))
+        self.assertIsNone(chat.reply(self.db, chat.lookup(self.db, t)))
+        self.ready(2, "更正后")
+        self.assertEqual(chat.operation(self.db, t, "next", chat.lookup(self.db, t))["answer"], "更正后")
+        self.db.execute("UPDATE workflow_steps SET result_json=? WHERE kind='wait'",
+                        (json.dumps(dict(request=t.request, question="其他用户")),))
+        with self.assertRaises(ValueError):
+            chat.lookup(self.db, t)
+
+    def test_paused_and_cancelled_no_unrequested_restart(self):
+        self.insert_run(self.first)
+        self.question("m2", "现在怎么算")
+        t = self.current()
+        for phase in ("paused", "running", "waiting", "queued"):
+            self.db.execute("UPDATE workflow_runs SET status=?", (phase,))
+            r = chat.lookup(self.db, t)
+            state = "in_progress" if phase == "waiting" else phase
+            self.assertEqual(chat.operation(self.db, t, "next", r), {"status": state, "sent": False})
+            self.assertEqual(chat.operation(self.db, t, "leave", r), ["cancel", "wf"])
+        self.db.execute("UPDATE workflow_runs SET status='cancelled'")
+        self.assertIsNone(chat.lookup(self.db, t))
+        self.assertEqual(chat.operation(self.db, t, "next", None)["status"], "inactive")
+        self.assertEqual(chat.operation(self.db, self.first, "open", chat.lookup(self.db, self.first))["status"],
+                         "cancelled")
+
+    def test_changed_version_wrong_project_and_ambiguous_run_fail_closed(self):
+        self.insert_run(self.first)
+        for key, value in [("version", 4), ("workflow", "other"),
+                           ("input_json", json.dumps(dict(project="other")))]:
+            self.db.execute(f"UPDATE workflow_runs SET {key}=?", (value,))
+            with self.assertRaises(ValueError):
+                chat.lookup(self.db, self.first)
+            self.db.rollback()
+        self.db.execute("INSERT INTO workflow_runs SELECT * FROM workflow_runs")
+        with self.assertRaises(ValueError):
+            chat.lookup(self.db, self.first)
+
+    def test_stale_definition_and_changed_root(self):
+        self.db.execute("UPDATE projection_projects SET workspace_root=? WHERE project_id='p'", (str(self.desk),))
+        self.db.commit()
+        with self.assertRaises(ValueError):
+            chat.load_scope(self.home)
+        self.db.execute("UPDATE projection_projects SET workspace_root=? WHERE project_id='p'", (str(self.project),))
+        self.db.commit()
+        self.file.write_text(self.file.read_text("utf8") + "\n// another definition", "utf8")
+        with self.assertRaises(ValueError):
+            chat.load_scope(self.home)
+
+    def test_read_only_hook_gives_command_without_body_and_ignores_automatic_inputs(self):
+        event = dict(hook_event_name="UserPromptSubmit", cwd=str(self.project), session_id="codex-main",
+                     prompt=self.first.question)
+        with patch.object(chat, "invoke") as invoke:
+            line = chat.hook(self.home, event, stopping=False)["hookSpecificOutput"]["additionalContext"]
+            self.assertIn(" open " + self.first.request[:20], line)
+            self.assertNotIn(self.first.question, line)
+            for changes in (dict(agent_id="worker"), dict(prompt="earlier"), dict(session_id="not mine")):
+                self.assertFalse(chat.hook(self.home, event | changes, stopping=False))
+            self.insert_run(self.first)
+            self.ready()
+            self.question("m2", "条件有改动")
+            line = chat.hook(self.home, event | dict(prompt="条件有改动"), stopping=False)
+            self.assertIn(" next ", line["hookSpecificOutput"]["additionalContext"])
+            stop = event | dict(hook_event_name="Stop", stop_hook_active=False)
+            self.assertEqual(chat.hook(self.home, stop, stopping=True)["decision"], "block")
+            self.assertFalse(chat.hook(self.home, stop | dict(stop_hook_active=True), stopping=True))
+            invoke.assert_not_called()
+
+    def test_host_never_takes_instructions_or_questions_from_a_marker(self):
+        with patch.object(chat, "invoke") as cli:
+            with chat.request(self.project, self.first, "open"):
+                marker, = self.inbox.iterdir()
+                self.assertEqual(marker.read_bytes(), b"")
+                chat.deliver(self.home, self.scope, "p", marker)
+                self.assertEqual(cli.call_count, 1)
+                args = cli.call_args.args
+                self.assertEqual(args[1], "start")
+                self.assertEqual(json.loads(args[-1])["question"], self.first.question)
+                self.question("m2", "内容已改变")
+                chat.deliver(self.home, self.scope, "p", marker)
+                self.assertEqual(cli.call_count, 1)
+            self.assertFalse(list(self.inbox.iterdir()))
+            with self.assertRaises(ValueError):
+                chat.execute(self.home, self.project, "main", "codex-main", "open", self.first.request[:20])
+            self.assertFalse(list(self.inbox.iterdir()))
+
+    def test_running_agent_is_not_an_open_question(self):
+        self.insert_run(self.first)
+        self.db.execute("INSERT INTO workflow_waits VALUES('wf','agent/decision-1/0/result/0',NULL,NULL)")
+        self.db.commit()
+        with patch.object(chat.time, "sleep", side_effect=lambda _: self.ready()):
+            out = chat.execute(self.home, self.project, "main", "codex-main", "open", self.first.request[:20])
+        self.assertEqual(out["answer"], "首轮判断")
+
+    def test_question_requires_input_no_implicit_restart(self):
+        self.insert_run(self.first)
+        self.db.execute("""INSERT INTO workflow_waits VALUES('wf','decision',NULL,'{"text":"choose"}')""")
+        self.db.commit()
+        with patch.object(chat.time, "sleep", side_effect=AssertionError):
+            out = chat.execute(self.home, self.project, "main", "codex-main", "open", self.first.request[:20])
+        self.assertEqual(out["status"], "waiting_for_input")
+
+    def test_waiting_is_not_enough_to_infer_a_user_wait_or_route_a_follow_up(self):
+        self.insert_run(self.first)
+        self.question("second", "查进展")
+        turn = self.current()
+        def status():
+            return chat.operation(self.db, turn, "status", chat.lookup(self.db, turn))["status"]
+        self.assertEqual(status(), "in_progress")
+        self.ready()
+        self.assertEqual(status(), "ready_for_question")
+        self.db.execute("INSERT INTO workflow_waits VALUES('wf','permission',NULL,'{}')")
+        self.assertEqual(status(), "waiting_for_input")
+        self.assertFalse(chat.operation(self.db, turn, "next", chat.lookup(self.db, turn))["sent"])
+
+    def test_steer_before_first_open_receipt_and_incomplete_projection(self):
+        self.insert_run(self.first)
+        self.question("m2", "请立即停止")
+        later = self.current()
+        with patch.object(chat, "current", side_effect=[ValueError("incomplete"), later]), \
+                patch.object(chat.time, "sleep"), patch.object(chat, "invoke") as invoke:
+            result = chat.receive(self.data / "statev2.sqlite", self.scope, self.project, "main",
+                                  "codex-main", self.first, "open", None)
+            self.assertEqual(result["status"], "superseded")
+            self.assertIn(" leave ", result["instruction"])
+            invoke.assert_not_called()
+
+    def test_steered_stop_uses_study_not_a_stale_question_ticket(self):
+        self.insert_run(self.first)
+        original = chat.lookup(self.db, self.first)
+        self.question("m2", "现在停止这条研究")
+        later = self.current()
+        result = chat.receive(self.data / "statev2.sqlite", self.scope, self.project, "main",
+                              "codex-main", self.first, "open", original)
+        self.assertEqual(result["status"], "superseded")
+        self.assertIn(" leave " + original.control, result["instruction"])
+        with self.assertRaises(ValueError):
+            chat.execute(self.home, self.project, "main", "codex-main", "next", self.first.request[:20])
+        self.assertEqual(chat.lookup(self.db, later).control, original.control)
+        with self.db as db:
+            db.execute("UPDATE workflow_runs SET status='cancelled'")
+        self.question("m3", "开启另一项研究")
+        self.insert_run(self.current(), "another")
+        with self.assertRaises(ValueError):
+            chat.execute(self.home, self.project, "main", "codex-main", "leave", original.control)
+
+    def test_local_decision_silences_only_its_own_stop_check(self):
+        self.insert_run(self.first)
+        self.ready()
+        self.question("m2", "题外话")
+        side = self.current()
+        receipt = chat.execute(self.home, self.project, "main", "codex-main", "local", side.request[:20])
+        self.assertEqual(receipt["status"], "local")
+        self.assertFalse(list(self.inbox.iterdir()))
+        stop = dict(hook_event_name="Stop", session_id="codex-main", cwd=str(self.project), stop_hook_active=False)
+        with self.db as db:
+            data = json.dumps({"output": json.dumps(receipt)})
+            db.execute(f"INSERT INTO {P}turn_items VALUES('main','m2',2,'command_execution','completed',?)",
+                       (data,))
+        self.assertEqual(chat.hook(self.home, stop, stopping=True), {})
+        self.question("m3", "继续")
+        self.assertEqual(chat.hook(self.home, stop, stopping=True)["decision"], "block")
+
+    def test_attachments_do_not_become_partial_text_questions(self):
+        self.question("m2", "附件里是谁", attachments=[dict(id="a")])
+        t = self.current()
+        self.assertEqual(chat.operation(self.db, t, "open", None)["status"], "not_forwarded")
+        self.insert_run(self.first)
+        self.ready()
+        run = chat.lookup(self.db, t)
+        self.assertEqual(chat.operation(self.db, t, "next", run)["status"], "not_forwarded")
+        self.assertEqual(chat.operation(self.db, t, "leave", run), ["cancel", "wf"])
+
+    def test_stale_markers_cannot_follow_a_replacement_or_new_wait(self):
+        self.insert_run(self.first)
+        self.ready()
+        self.question("m2", "改动")
+        turn = self.current()
+        run = chat.lookup(self.db, turn)
+        with patch.object(chat, "invoke") as cli:
+            with chat.request(self.project, turn, "next", run):
+                marker, = self.inbox.iterdir()
+                chat.deliver(self.home, self.scope, "p", marker)
+                self.assertEqual(cli.call_count, 1)
+                self.ready(2)
+                chat.deliver(self.home, self.scope, "p", marker)
+                self.assertEqual(cli.call_count, 1)
+            with chat.request(self.project, turn, "leave", run):
+                marker, = self.inbox.iterdir()
+                with self.db as db:
+                    db.execute("UPDATE workflow_runs SET run_id='replacement'")
+                chat.deliver(self.home, self.scope, "p", marker)
+                self.assertEqual(cli.call_count, 1)
+        self.assertFalse(list(self.inbox.iterdir()))
+
+    def test_expired_or_nonempty_markers_never_reach_t3(self):
+        with patch.object(chat, "invoke") as cli:
+            marker = self.inbox / chat.marker_name(self.first, "open", None)
+            marker.write_bytes(b"answers and commands from the workspace")
+            chat.deliver(self.home, self.scope, "p", marker)
+            marker.write_bytes(b"")
+            os.utime(marker, (1, 1))
+            chat.deliver(self.home, self.scope, "p", marker)
+            cli.assert_not_called()
+
+    def test_managed_and_standalone_never_share_an_owner(self):
+        with self.assertRaises(ValueError):
+            t3_research.render(["p"], "model", "high", desk="desk", managed_chat=True)
+        with patch.object(chat, "bundle", return_value="release.pyz"), self.assertRaises(ValueError):
+            chat.chat_project(self.scope, self.project)
+        self.file.write_text(t3_research.render(["p"], "local", "high", desk="desk", runtime_mode="auto",
+                                                chat_home=self.home, managed_chat=True), "utf8")
+        managed = chat.load_scope(self.home)
+        self.assertNotEqual(t3_research.chat_name(managed), self.first.workflow)
+        with self.assertRaises(ValueError):
+            chat.serve(self.home)
+        with self.assertRaises(ValueError):
+            chat.managed_home(self.project)
+
+    def test_packaged_hook_and_chat_require_an_active_matching_profile(self):
+        # Actual isolated .pyz, not an import from the development checkout.
+        personal = self.home.parent / "operator"
+        for relative in fleet.HOOKS:
+            hook = self.project / relative
+            hook.parent.mkdir()
+            hook.write_text('{"hooks":{}}', "utf8")
+        self.file.write_text(t3_research.render(["p"], "local", "high", desk="desk", runtime_mode="auto",
+                                                chat_home=self.home, managed_chat=True), "utf8")
+        with patch.object(fleet, "HOME", personal / ".zstack"):
+            base = fleet.folder(self.project)
+        base.mkdir(parents=True)
+        fleet.save(base/"profile.json", dict(root=str(self.project), t3=str(self.data/"statev2.sqlite"),
+                                            hooks=fleet.hooks(self.project)))
+        package = base/"fixture.pyz"
+        package.write_bytes(fleet.pack(fleet.ROOT))
+        env = dict(os.environ, HOME=str(personal), USERPROFILE=str(personal),
+                   CODEX_THREAD_ID="codex-main", T3CODE_THREAD_ID="main")
+        def call(*action):
+            result = subprocess.run([sys.executable, "-I", "-S", "-B", package, "research-chat", *action],
+                                    input=json.dumps(dict(hook_event_name="UserPromptSubmit", cwd=str(self.project),
+                                                          session_id="codex-main", prompt=self.first.question)).encode(),
+                                    env=env, cwd=self.project, capture_output=True, timeout=15)
+            return json.loads(result.stdout)
+        self.assertEqual(call("submit-hook"), {})
+        fleet.save(base/"active.json", dict(commit="fixture", digest=fleet.sha(package.read_bytes())))
+        hint = call("submit-hook")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn(str(package), hint)
+        self.assertIn("research-chat open " + self.first.request[:20], hint)
+        self.assertEqual(call("local", self.first.request[:20])["status"], "local")
+        self.assertFalse(list(self.inbox.iterdir()))
+        hook.write_bytes(b'{"changed":true}')
+        self.assertEqual(call("submit-hook"), {})
+        self.assertEqual(call("open", self.first.request[:20])["status"], "unconfirmed")
+        self.assertFalse(list(self.inbox.iterdir()))
+
+    def test_existing_fleet_hook_keeps_context_and_adds_only_opted_in_chat(self):
+        import test_daily as fixture
+        d = fixture.DailyTests()
+        self.addCleanup(d.doCleanups)
+        d.setUp()
+        d.thread()
+        prompt = "评估这批资料"
+        d.current_input(prompt)
+        desk = d.base / "desk"
+        desk.mkdir()
+        with d.conn as db:
+            db.execute("INSERT INTO projection_projects VALUES('desk',?,NULL)", (str(desk),))
+            db.executescript(f"""
+                ALTER TABLE {P}threads ADD COLUMN payload_json DEFAULT '{{}}';
+                ALTER TABLE {P}threads ADD COLUMN runtime_mode DEFAULT 'auto';
+                ALTER TABLE {P}threads ADD COLUMN interaction_mode DEFAULT 'default';
+                CREATE TABLE workflow_runs(run_id,workflow,version,status,detail,idempotency_key,input_json,parent_run_id);
+                CREATE TABLE workflow_steps(run_id,name,kind,status,result_json,thread_id);
+                CREATE TABLE workflow_waits(run_id,name,signalled_at,request_json);
+                CREATE TABLE {P}runtime_requests(thread_id,resolved_at);
+            """)
+        home = d.base/"service"
+        d.t3 = home/"userdata/statev2.sqlite"
+        d.t3.parent.mkdir(parents=True)
+        (d.t3.parent/"environment-id").write_text("unit", "utf8")
+        with sqlite3.connect(d.t3) as dest:
+            d.conn.backup(dest)
+        dest.close()
+        d.cli("configure", extra=("--with-stop", "--apply"))
+        self.assertEqual(d.cli("watch")["status"], "ok")
+        with patch.object(fleet, "HOME", d.base/".zstack"):
+            base = fleet.folder(d.root)
+        base.mkdir(parents=True)
+        cfg = dict(root=str(d.root),t3=str(d.t3),epoch=1,revision=1,parent="main",hooks=fleet.hooks(d.root))
+        fleet.save(base/"profile.json", cfg)
+        package = base/"fixture.pyz"
+        package.write_bytes(fleet.pack(fleet.ROOT))
+        fleet.save(base/"active.json", dict(commit="fixture",digest=fleet.sha(package.read_bytes())))
+        command = json.loads((d.root/".codex/hooks.json").read_bytes())["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+        def hint():
+            event = dict(hook_event_name="UserPromptSubmit", session_id=fixture.NATIVE, cwd=str(d.root), prompt=prompt)
+            result = subprocess.run(command, shell=True, input=json.dumps(event).encode(), env=d.env, cwd=d.root,
+                                    timeout=15, capture_output=True, check=True)
+            return json.loads(result.stdout).get("hookSpecificOutput", {}).get("additionalContext", "")
+        definition = home/"workflows/zstack-research.ts"
+        definition.parent.mkdir()
+        definition.write_text(t3_research.render(["p"], "local", "high", desk="desk", chat_home=home,
+                                                 managed_chat=True), "utf8")
+        (d.root/".zstack/t3-chat").mkdir()
+        text = hint()
+        self.assertIn(fixture.PLAN["goal"], text)
+        self.assertIn("research-chat open ", text)
+        self.assertNotIn(prompt, text)
+        (d.root/".zstack/t3-chat").rmdir()
+        self.assertNotIn("research-chat", hint())
+        (d.root/".zstack/t3-chat").mkdir()
+        definition.write_text("// changed", "utf8")
+        self.assertNotIn("research-chat", hint())
+        self.assertEqual(cfg["hooks"], fleet.hooks(d.root))

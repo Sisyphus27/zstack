@@ -216,13 +216,26 @@ class DailyTests(unittest.TestCase):
         self.assertNotIn("observation",self.call("status"))
 
     def test_first_since_skips_top_level_remote_work_without_losing_the_real_parent(self):
-        for i, name in enumerate(("mcp:launch:one","mcp:task","thread:two")):
+        for i, name in enumerate(("mcp:launch:one","mcp:task","thread:two","workflow:three")):
             self.thread(name,native=f"native-{i}")
             self.assertEqual(self.hook(first=True,session=f"native-{i}"),{})
         self.assertEqual(self.cli("watch",first=True)["status"],"waiting_for_first_parent")
         self.assertNotIn("observation",self.call("status"))
         self.thread()
         self.assertIn("hookSpecificOutput",self.hook(first=True))
+        self.assertEqual(self.call("status")["observation"]["parent"]["thread"],"main")
+
+    def test_system_workflow_is_not_a_new_controller_even_with_an_opaque_id(self):
+        from zstack.observe import primary_threads
+        self.thread("opaque", native="other")
+        self.thread()
+        with self.conn as db:
+            db.execute(f"ALTER TABLE {P}threads ADD COLUMN payload_json TEXT")
+            db.execute(f"UPDATE {P}threads SET payload_json=?", (json.dumps({"workflowRun": None}),))
+            db.execute(f"UPDATE {P}threads SET payload_json=? WHERE thread_id='opaque'",
+                       (json.dumps({"workflowRun":{"runId":"w","step":"reply-1"}}),))
+        self.assertEqual(set(primary_threads(self.conn,self.root)), {"main"})
+        self.assertEqual(self.cli("watch",first=True)["status"],"ok")
         self.assertEqual(self.call("status")["observation"]["parent"]["thread"],"main")
 
     def test_explicit_parent_can_identify_a_prefixed_root(self):
@@ -364,6 +377,7 @@ class DailyTests(unittest.TestCase):
         self.thread("child",born=newer,parent="main")
         self.thread("mcp:agent",born=newer)
         self.thread("thread:agent",born=newer)
+        self.thread("workflow:agent",born=newer)
         self.thread("deleted",born=newer)
         with self.conn as db:
             db.execute(f"UPDATE {P}threads SET deleted_at=? WHERE thread_id='deleted'",(newer,))

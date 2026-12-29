@@ -172,7 +172,7 @@ def assess(status, observation=None, *, now=None):
                 observed = parent
             if observed and observed.get("status") in ("completed", "failed"):
                 add("detached", "medium", task, refs + [observed.get("run")],
-                    label+"的绑定轮次已结束，账本仍显示执行中。核对回执，勿重复派发。")
+                    label+"的绑定轮次已结束，原工单未结。核对回执，勿重复派发。")
             elif not row.get("thread") and parent.get("status") in ("completed", "failed"):
                 add("unbound", "medium", task, refs, label+"已领单但未绑定线程，先核对实际派发情况。")
 

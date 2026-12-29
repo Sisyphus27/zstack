@@ -302,14 +302,15 @@ def _numbers(ids):
     return "第 " + "、".join(map(str,ids)) + " 项"
 
 
-def native_returns(obs, run):
+def native_returns(obs, run, *, after=None):
     """Opaque versions visible at a review, never a claim that the lead read them."""
     if not obs or not run or (obs.get("parent") or {}).get("run") != run:
         return {}
     # Same-run follow-ups can reuse the delegation ID. Include the interval.
     return {c["event"]: hashlib.sha256(encode([c.get("started_at"), c["completed_at"]]).encode()).hexdigest()
             for c in obs.get("children", ()) if c.get("provider_native") and c.get("event")
-            and c.get("parent_run") == run and c["status"] == "completed" and c.get("completed_at")}
+            and c.get("parent_run") == run and c["status"] == "completed" and c.get("completed_at")
+            and (after is None or (c.get("started_at") or "") > after)}
 
 
 def _late_returns(inquiry, obs):
@@ -319,7 +320,7 @@ def _late_returns(inquiry, obs):
             or obs.get("issues") or obs.get("child_page_truncated") is not False
             or inquiry.get("review_run") != literal_fingerprint(inquiry["ticket"], run)):
         return False
-    now = native_returns(obs, run)
+    now = native_returns(obs, run, after=inquiry.get("native_after"))
     return any(at_review.get(k) != v for k, v in now.items())
 
 
@@ -414,6 +415,10 @@ def _remember(conn,state,identity,event,name,parent_run,*,origin=None,steer=None
         from .record import _cursor
         body["inquiry"] = dict(ticket=ticket, anchor=_anchor(ticket,parent_run,steer,raw),
                                version=_cursor(conn,state))
+        if steer is not None:
+            # One run can span multiple human requests. Only a demonstrably
+            # later start can interrupt the new answer. Keep all evidence.
+            body["inquiry"]["native_after"] = _stamp(_now())
     if mode=="execute":
         body["ref"]=os.urandom(16).hex()
         if human:
@@ -848,7 +853,10 @@ def respond(args, event, *, origin=None, steer=None, live=None):
             lines.append("读取本项目 v10.pyz resume 的 working，核对用户修正、尚待复核的结果与返回主问题的条件。")
             if not phase:
                 lines.append("没有已登记的现行阶段，先核对用户确认的项目原件。临时追问和模型提议不改写主线。")
-            for label,field in (("在途","running"),("待核","check"),("待接管","reconciling")):
+            from .view import RECEIPTS
+            for row in [t for t in result["tasks"] if t.get("receipt")][:4]:
+                lines.append("未结工单　"+row["id"]+"　"+row["worker"]+"　"+RECEIPTS[row["receipt"]])
+            for label,field in (("待核","check"),("待接管","reconciling")):
                 if result.get(field):
                     lines.append(label+"　"+"、".join(result[field][:4]))
             task=result.get("default_task")

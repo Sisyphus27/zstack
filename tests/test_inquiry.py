@@ -52,7 +52,7 @@ class InquiryTests(TestCase):
         return self.cli(dict(scope="PRIVATE 对照原始提问和前文", review=[
             [i, f"PRIVATE 结论 {i}", f"PRIVATE 反例 {i}"] for i in ids]), **opts)
 
-    def native(self, owner="r", phase="completed"):
+    def native(self, owner="r", phase="completed", *, started=None, completed=None):
         d=self.d
         d.thread("assistant",parent="main",native="child-native")
         table=fixture.P+"subagents"
@@ -66,7 +66,7 @@ class InquiryTests(TestCase):
             when = fixture.BORN if owner=="old" else "2026-01-01T00:00:03Z"
             db.execute(f"UPDATE {table} SET origin='provider_native', run_id=?, status=?,"
                        "subagent_id='native',started_at=?,updated_at=?,completed_at=?",
-                       (owner,phase,when,when,when if phase=="completed" else None))
+                       (owner,phase,started or when,completed or when,(completed or when) if phase=="completed" else None))
         d.cli("watch",first=True)
 
     def test_old_return_does_not_silence_current_missing_item(self):
@@ -495,7 +495,7 @@ class InquiryTests(TestCase):
                 self.assertEqual(self.stop(turn_id="auto-" + src), {})
                 self.cli(self.start, reject=True)
 
-    def test_mobile_steer_supersedes_even_inside_one_provider_turn(self):
+    def mobile_steer(self):
         d = self.d
         self.cli(self.start)
         new = "换个角度。现在只关心第二种解释适用的条件。"
@@ -520,6 +520,24 @@ class InquiryTests(TestCase):
         self.assertEqual(self.review(1, ticket=new_ticket)["pending"], [])
         self.assertEqual(self.stop(), {})
         self.cli({"show":True}, reject=True)
+
+    def test_mobile_steer_supersedes_even_inside_one_provider_turn(self):
+        self.mobile_steer()
+
+    def test_old_assignment_returning_after_a_mobile_steer_stays_in_history(self):
+        from zstack.monitor import _now, _stamp
+        self.mobile_steer()
+        self.native(completed=_stamp(_now()))
+        self.assertFalse(self.d.call("status")["request"]["inquiry"].get("new_return"))
+        self.assertEqual(self.stop(), {})
+        self.assertEqual(len(self.d.call("status")["delegation_events"]), 1)
+
+    def test_new_assignment_after_a_mobile_steer_can_still_prompt(self):
+        from zstack.monitor import _now, _stamp
+        self.mobile_steer()
+        self.native(started=_stamp(_now()), completed=_stamp(_now()))
+        self.assertIn("回传", self.stop()["reason"])
+        self.assertEqual(self.stop(), {})
 
     def test_foreign_or_retired_provider_session_cannot_update(self):
         self.cli(self.start)

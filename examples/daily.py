@@ -45,7 +45,7 @@ from zstack import auto, context, monitor
 from zstack.intake import _identifier, _unique
 from zstack.journal import _utc
 from zstack.local_t3 import _open, callback_input, active_user_input, matches_session as _match
-from zstack.observe import coverage
+from zstack.observe import coverage, primary_candidate_sql
 from zstack.plan import encode, fields, key, text
 from zstack.runtime import apply
 from zstack.storage import transaction
@@ -63,7 +63,7 @@ def _first(conn, root, since):
         SELECT t.thread_id, t.created_at FROM {P}threads t
         JOIN projection_projects p ON p.project_id=t.project_id
         WHERE p.workspace_root=? AND p.deleted_at IS NULL AND t.deleted_at IS NULL
-          AND t.thread_id NOT LIKE 'mcp:%' AND t.thread_id NOT LIKE 'thread:%'
+          AND {primary_candidate_sql(conn)}
           AND t.archived_at IS NULL AND (t.fork_run_ids_json IS NULL OR t.fork_run_ids_json='[]')
           AND NOT EXISTS (SELECT 1 FROM {P}subagents s WHERE s.child_thread_id=t.thread_id)
         LIMIT 2""",(str(root),)).fetchall()
@@ -466,7 +466,14 @@ def main():
             args.directory=args.directory.resolve(strict=True)
             args.t3_db=args.t3_db.resolve(strict=True)
             raw=sys.stdin.buffer.read(2097153)
-            value=callback(args,json.loads(raw,object_pairs_hook=_unique)) if len(raw)<=2097152 else {}
+            event=json.loads(raw,object_pairs_hook=_unique) if len(raw)<=2097152 else {}
+            value=callback(args,event)
+            if args.follow_binding and (args.directory/".zstack/t3-chat").is_dir():
+                try:
+                    from examples.t3_chat import managed_feedback
+                    value=managed_feedback(args,event,value)
+                except Exception:
+                    pass  # A missing or stale opt-in must not suppress the existing hook.
         except Exception:
             # Provider callbacks are best effort and must never interrupt an active turn.
             value={}

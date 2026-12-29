@@ -8,6 +8,7 @@ from unittest.mock import patch
 from examples.rehearse import PLAN
 from zstack.__main__ import sync
 from zstack.runtime import apply
+from zstack.view import render
 
 
 class LateReceiptTests(unittest.TestCase):
@@ -34,6 +35,36 @@ class LateReceiptTests(unittest.TestCase):
 
     def ingest(self, page):
         return self.call("ingest", task="baseline", attempt=self.attempt, snapshot=page)
+
+    def test_resume_distinguishes_a_claim_from_evidence_of_work(self):
+        self.project = "study"
+        self.call("init", plan=PLAN)
+        first = self.call("dispatch", task="baseline", worker="node-b")
+        self.attempt = first["brief"]["task"]["attempt"]
+
+        def check(receipt, wording):
+            resume = self.call("resume")
+            row = next(t for t in resume["tasks"] if t["id"] == "baseline")
+            self.assertEqual(row["receipt"], receipt)
+            self.assertIn(wording, render(resume))
+            self.assertNotIn("执行中", render(resume))
+            self.assertFalse(self.call("dispatch", task="baseline", worker="node-b")["created"])
+
+        check("claimed", "未绑定")
+        self.call("bind", task="baseline", attempt=self.attempt, thread="child")
+        check("bound", "未见回报")
+        self.ingest(self.page("progress", status="running"))
+        check("progress", "已有进度")
+        self.ingest(self.page("result", status="running", pos=2))
+        check("reported", "待核终态")
+        self.ingest(self.page("result", pos=2))
+        self.assertIn("待核原件", render(self.call("resume")))
+        self.assertNotIn("export", self.call("status")["eligible"])
+
+    def test_blocked_work_is_visible_even_while_the_thread_is_open(self):
+        self.start("study")
+        self.ingest(self.page("blocked", status="running"))
+        self.assertIn("已报受阻", render(self.call("resume")))
 
     def test_poll_until_complete_receipt_then_require_verification(self):
         self.start("study")

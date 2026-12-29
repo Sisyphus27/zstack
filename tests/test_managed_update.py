@@ -190,10 +190,16 @@ class ManagedUpdateTests(unittest.TestCase):
         self.check_managed_upgrade("0.10.11")
 
     def test_preserve_user_duty_on_0_10_12_upgrade(self):
+        self.check_duty("0.10.12")
+
+    def test_preserve_user_duty_on_0_10_13_upgrade(self):
+        self.check_duty("0.10.13")
+
+    def check_duty(self, version):
         duty = "\n<!-- codex-research-lead:begin -->\n本项目仅授权独立核查。\n<!-- codex-research-lead:end -->\n"
-        self.agents.write_bytes((prior_codex(True) + "\n" + duty).encode())
+        self.agents.write_bytes((prior_codex(True, version) + "\n" + duty).encode())
         before = self.agents.read_bytes()
-        self.check_managed_upgrade("0.10.12")
+        self.check_managed_upgrade(version)
         self.assertEqual(self.agents.read_bytes(), (migrate_project.instructions(True, codex=True) + duty).encode())
         self.assertNotEqual(before, self.agents.read_bytes())
         self.assertEqual((self.backup/"project/AGENTS.md").read_bytes(), before)

@@ -342,7 +342,8 @@ def explore(conn, state, topic, source):
 def _branch(result,specs,row):
     return dict(task=row["id"],parent_question=result["question"],
                 impact=result["hypotheses"].get(row["hypothesis"],row["hypothesis"]),
-                return_when=specs[row["id"]]["expected"],state=row["state"])
+                return_when=specs[row["id"]]["expected"],state=row["state"],
+                **{k:row[k] for k in ("worker","attempt","receipt") if k in row})
 
 
 def working_view(result,specs,project_decision=None,*,phase=None):

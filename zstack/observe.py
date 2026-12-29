@@ -56,6 +56,16 @@ def _binding(db, parent, root):
     return _id(rows[0][0]), _time(rows[0][2])
 
 
+def primary_candidate_sql(db):
+    """Only for discovery. An explicit binding is checked independently."""
+    query = """t.thread_id NOT LIKE 'mcp:%' AND t.thread_id NOT LIKE 'thread:%'
+               AND t.thread_id NOT LIKE 'workflow:%'"""
+    if "payload_json" in _columns(db,"threads"):
+        # Workflow steps can be separate root threads, not child agents.
+        query += " AND json_extract(t.payload_json, '$.workflowRun') IS NULL"
+    return query
+
+
 def primary_threads(db, directory, maintenance=None, *, bound_parent=None):
     """Workspace-scoped lifecycle metadata, with no titles or message reads."""
     db.create_function("workspace_key",1,_root)
@@ -71,8 +81,7 @@ def primary_threads(db, directory, maintenance=None, *, bound_parent=None):
         WHERE workspace_key(p.workspace_root)=? AND p.deleted_at IS NULL
           AND t.archived_at IS NULL AND t.deleted_at IS NULL
           AND (t.fork_run_ids_json IS NULL OR t.fork_run_ids_json='[]')
-          AND (t.thread_id=? OR (t.thread_id NOT LIKE 'mcp:%' AND t.thread_id NOT LIKE 'thread:%'
-                                AND t.thread_id<>?))
+          AND (t.thread_id=? OR ({primary_candidate_sql(db)} AND t.thread_id<>?))
           AND NOT EXISTS (SELECT 1 FROM {_TABLE}subagents s WHERE s.child_thread_id=t.thread_id)
     """,(_root(str(directory)),bound_parent,maintenance or "")))
 
