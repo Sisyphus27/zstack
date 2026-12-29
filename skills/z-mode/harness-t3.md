@@ -17,7 +17,7 @@
 - serviceTier=default，fast/ultrafast 点名才用 priority/ultrafast。失配/限流直报，禁换模降档。persistent 当单确认，单假设，两轮无进展停。
 - 明示时量，主控禁长实验。pause-safely 留断点禁提交。how/why/blast-radius/architect 依权限核实录。
 
-v2 需共享背景用 fork_turns=all（快照），独判换新人用 none，隐去倾向。在途只通知受影响者，空闲续办用 followup_task。
+v2 共享快照 fork_turns=all，独判新人 none 不露倾向。只通知受影响者，续办用 followup_task。
 
 ## Delegation
 
@@ -26,11 +26,11 @@ Read <PSTACK_DIR>/skills/poteto-mode/worker.md before anything else.
 编码/重构/剧本另读 <PSTACK_DIR>/skills/poteto-mode/SKILL.md（取舍读 principle-*，盲审略本行/修法）。
 禁提问/PR/正文。守本单读写/数据边界，禁读 z-mode 与未交办技能。写单禁转派，受阻附证。
 科研主仓单主干，禁 `worktree`、并行分支与多实现竞稿。
-传目标/授权/原件/前提/验收。独立可并，禁定结论/配方/后续，交即停。
-独判后可用 send_message 互核原件。即报失效/分歧。自检默认只报异常。
+传目标/权限/原件/前提/判据，不预定结论。自选核法，交证据、取舍影响和局限，不越单。
+失效即报。独判后可用 send_message 互核分歧。自检默认只报异常。
 ```
 
-报链接/模型/档位/权限。审研限诊断/可证伪假说，原型禁抄求解器。
+报链接/模型/档位/权限。审查限诊断，研究可提待验方案，原型禁抄求解器。
 
 ## Local finish
 

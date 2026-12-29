@@ -17,7 +17,17 @@ from zstack.runtime import apply
 
 _RELEASES={"10.3.1":"a96157f", "10.4.0":"68ba7a6", "10.4.1":"1dc416c", "10.5.0":"4fef676",
            "10.6.0":"8f08d18", "10.7.0":"0080c90", "10.8.0":"d04659e", "10.8.1":"eb6c1da",
-           "0.10.9":"37b3c3f", "0.10.10":"731ce75", "0.10.11":"1c25c9e"}
+           "0.10.9":"37b3c3f", "0.10.10":"731ce75", "0.10.11":"1c25c9e", "0.10.12":"0a95f23"}
+
+
+def prior_codex(windows):
+    """The exact Codex-only line rendered by the 0.10.12 release."""
+    base = instructions(windows).rstrip("\n")
+    return base.removesuffix(upgrade.END) + (
+        "每遇研究取舍或依据改变，主控先找能推翻选择的独立检验，列入待办。"
+        "若用户已明确授权本范围协作且仍有效，请在定论前派 Codex 原生只读子代理独立核查关键争点，不给倾向。"
+        "主控并行核另一依据，核回传原件后裁决。单查、无独立增量、在途或授权不明不派，撤回即停。本条不授权。\n"
+    ) + upgrade.END
 
 
 @lru_cache(maxsize=None)
@@ -161,6 +171,9 @@ class MigrationTests(unittest.TestCase):
     def test_per_run_observer_release_upgrade_and_rollback(self):
         self.check_upgrade("0.10.11", rollback=True)
 
+    def test_research_lead_upgrade_and_rollback(self):
+        self.check_upgrade("0.10.12", rollback=True)
+
     def test_do_not_restore_removed_codex_policy_on_current_runtime(self):
         self.migrate()
         self.agents.write_bytes(self.rules(instructions(False).rstrip("\n")))
@@ -171,13 +184,23 @@ class MigrationTests(unittest.TestCase):
 
     def check_upgrade(self, version, rollback=False):
         code=original_runtime(self,version)
-        self.assertEqual(upgrade._RELEASES[upgrade._hash(code)],version)
+        self.assertEqual(upgrade._RELEASES.get(upgrade._hash(code)),version)
         with zipfile.ZipFile(self.archive,"w") as z:
             for name,data in dict(code,**{"project.json":self.seed}).items():
                 z.writestr(name,data)
         self.settings.write_text(json.dumps(dict(self.meta,capture="local-v1")),encoding="utf-8")
-        heading="## zstack\n" if version=="0.10.11" else "## zstack v10.1\n"
-        self.agents.write_bytes(self.rules(instructions(False).rstrip("\n").replace("## zstack\n",heading)))
+        heading="## zstack\n" if version in ("0.10.11", "0.10.12") else "## zstack v10.1\n"
+        block = instructions(False).rstrip("\n").replace("## zstack\n", heading)
+        if version == "0.10.12":
+            for altered in (block, prior_codex(False).replace("撤回即停", "撤回不停")):
+                self.agents.write_bytes(self.rules(altered))
+                snapshot = self.snapshot()
+                with self.assertRaisesRegex(ValueError, "customized project rules"):
+                    self.migrate()
+                self.assertFalse(self.backup.exists())
+                self.assertEqual(self.snapshot(), snapshot)
+            block = prior_codex(False)
+        self.agents.write_bytes(self.rules(block))
         self.gemini.write_bytes(instructions(True).replace("## zstack\n",heading).encode())
         original_gemini=self.gemini.read_bytes()
         before=self.db.read_bytes()
@@ -187,7 +210,7 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(z.read("project.json"),self.seed)
         self.assertEqual(read(self.archive,journal=False)["version"],upgrade.__version__)
         self.assertEqual(self.agents.read_bytes(),self.rules(instructions(False,codex=True).rstrip("\n")))
-        if version=="0.10.11":
+        if version in ("0.10.11", "0.10.12"):
             self.assertEqual(self.gemini.read_bytes(),original_gemini)
         self.assertEqual(self.db.read_bytes(),before)
         if rollback:

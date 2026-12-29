@@ -16,7 +16,7 @@ from examples import managed_update, migrate_project
 from examples.bundle import bundle
 from examples.rehearse import PLAN
 from examples.switch import V10_1A6
-from test_migrate_project import original_file, original_runtime
+from test_migrate_project import original_file, original_runtime, prior_codex
 from zstack.project import activate
 
 
@@ -188,6 +188,15 @@ class ManagedUpdateTests(unittest.TestCase):
 
     def test_managed_upgrade_from_0_10_11(self):
         self.check_managed_upgrade("0.10.11")
+
+    def test_preserve_user_duty_on_0_10_12_upgrade(self):
+        duty = "\n<!-- codex-research-lead:begin -->\n本项目仅授权独立核查。\n<!-- codex-research-lead:end -->\n"
+        self.agents.write_bytes((prior_codex(True) + "\n" + duty).encode())
+        before = self.agents.read_bytes()
+        self.check_managed_upgrade("0.10.12")
+        self.assertEqual(self.agents.read_bytes(), (migrate_project.instructions(True, codex=True) + duty).encode())
+        self.assertNotEqual(before, self.agents.read_bytes())
+        self.assertEqual((self.backup/"project/AGENTS.md").read_bytes(), before)
 
     def check_managed_upgrade(self, version):
         code=original_runtime(self,version)

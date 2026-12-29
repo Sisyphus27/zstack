@@ -25,6 +25,7 @@ from zstack.project import START, END, _checked, _write, instructions, read
 # SHA-256 of the canonical member-name -> content SHA-256 map, excluding only
 # project.json. ZIP timestamps and compression do not identify a release.
 _RELEASES = {
+    "03c4394dd475d904761fc8b9c23a8b708d36a53524fef2310e44cc4cacfc1794": "0.10.12",  # 0a95f23
     "63a3d61682231d4a670c9a992a4e1a9108cf35e54a8a3aa22384fe727ded9c0e": "0.10.11",  # 1c25c9e
     "135b3e35aa6858fa0595ed88fc2739c24629a9a872dad69afb8a87ff1cc299d4": "0.10.10",  # 731ce75
     "1b7305e0f1cf90000b4c3eb622ff8eb740817516cfb8ad13f46f8bde57f8e051": "0.10.9",  # 37b3c3f
@@ -50,6 +51,14 @@ _RELEASES = {
 _FILES = (".zstack/v10.pyz", ".zstack/settings.json", "AGENTS.md", "GEMINI.md")
 _SOURCE = Path(__file__).resolve().parents[1]
 
+# 0.10.12 is the first release where the two project blocks differ. A
+# missing Codex line on that release is a local edit, not a legacy block.
+_CODEX_0_10_12 = (
+    "每遇研究取舍或依据改变，主控先找能推翻选择的独立检验，列入待办。"
+    "若用户已明确授权本范围协作且仍有效，请在定论前派 Codex 原生只读子代理独立核查关键争点，不给倾向。"
+    "主控并行核另一依据，核回传原件后裁决。单查、无独立增量、在途或授权不明不派，撤回即停。本条不授权。"
+)
+
 
 def _legacy(windows):
     py = "py -3" if windows else "python3"
@@ -74,6 +83,9 @@ def _rules(raw, version, *, codex):
                     expected = (new,)
                 elif version == "10.0.0a5":
                     expected = (_legacy(windows),)
+                elif version == "0.10.12":
+                    base = instructions(windows).rstrip("\n")
+                    expected = (base.removesuffix(END) + _CODEX_0_10_12 + "\n" + END if codex else base,)
                 else:
                     base = instructions(windows).rstrip("\n")
                     expected = (base, base.replace("## zstack\n", "## zstack v10.1\n", 1))

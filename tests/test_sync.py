@@ -130,7 +130,13 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(switch.switch(home), [])
 
     def test_sync_replaces_only_unedited_0_10_11_guides(self):
-        home, guides, old, expected = self.prior_guides("0.10.11")
+        self.check_guide_sync("0.10.11")
+
+    def test_sync_replaces_only_unedited_0_10_12_guides(self):
+        self.check_guide_sync("0.10.12")
+
+    def check_guide_sync(self, version):
+        home, guides, old, expected = self.prior_guides(version)
         guides[1].write_bytes(old+b"custom")
         with self.assertRaises(ValueError):
             switch.switch(home)

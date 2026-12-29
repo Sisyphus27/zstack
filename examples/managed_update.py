@@ -34,6 +34,8 @@ _A6_MAPPING = "44c3a4aa933fac7a16591c5cb8dcbc429e50cc2dd8d6eccbc0489af769ff5503"
 _V10_3_1_MAPPING = "eed3953e7cc0a45236c4d958b4444d78866d763450be49ab2d091e2443f64099"
 # 37b3c3f, shared with 10.4.0 through 10.8.1.
 _V0_10_9_MAPPING = "8bd78c03d13bb40b538f5e681a0c6732d004970544c870b0d039a2f008f491cb"
+# 731ce75, shared by 0.10.10 through 0.10.12.
+_V0_10_12_MAPPING = "0907af9e74aaf999545ef679455b35e7714a895602f6da0d90a7dc32b47ff604"
 # 10.8.1 vendor/pstack/source.json, also shipped in 0.10.9.
 _PSTACK_PRIORS = {"401a34a6fa0babee57d8da10e671ae4305b38fb7db4af56a6643214fcd39e648"}
 
@@ -143,7 +145,8 @@ def _preflight(home, root):
         if old != target:
             template = old.replace(base, b"<PSTACK_DIR>")
             if (template.replace(b"<PSTACK_DIR>", base) != old or
-                    sha256(template).hexdigest() not in (_A6_MAPPING, _V10_3_1_MAPPING, _V0_10_9_MAPPING)):
+                    sha256(template).hexdigest() not in (_A6_MAPPING, _V10_3_1_MAPPING,
+                                                         _V0_10_9_MAPPING, _V0_10_12_MAPPING)):
                 raise ManualReview()
     runtime = home / ".zstack/runtime/zstack"
     if {p.name for p in runtime.glob("*.py")} != install.RUNTIME_FILES:

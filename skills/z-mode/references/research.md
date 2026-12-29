@@ -1,11 +1,11 @@
 # 开放科研
 
-仅主控。单查、进度直答，讨论只读，叫停即停。依最新原话和所指前文。接续核 working.phase 和原件，改题跟进，探索不改阶段。phase 须授权。
+仅主控。依最新原话及所指前文。单查、进度直答，讨论只读，叫停即停。接续核 working.phase 和原件。探索不改阶段，phase 须授权。
 
-每接一项研究判断或依据改变，先定待选行动、最强替代解释和足以改选的证据，用待办列最小分工和收束条件。长任务读 `<PSTACK_DIR>/skills/figure-it-out/SKILL.md`，获准按 `<PSTACK_DIR>/skills/show-me-your-work/SKILL.md` 留决策依据。上游不扩权。
+先定交付、最强替代解释和改判证据，列分工与停点。长任务读 `<PSTACK_DIR>/skills/figure-it-out/SKILL.md`，获准按 `<PSTACK_DIR>/skills/show-me-your-work/SKILL.md` 留决策依据。上游不扩权。
 
-- 能直接查清就自核。不同依据可分别推翻选择，或要凭反例取舍路线时，若用户已明确允许本范围协作且仍有效，Codex 主控请在定论前派原生只读子代理独立质疑关键前提。按映射给原件和判据，不给倾向。主控并行核其余依据。不明不派，撤回即停，在途不重派。
-- 先看分布与异常。事先写各解释的预测和反证条件，事后发现仅作探索。建模读 `<PSTACK_DIR>/skills/principle-model-the-domain/SKILL.md`，解释数字、复算分母读 `<PSTACK_DIR>/skills/principle-explain-the-number/SKILL.md`。同一前提反复失败读 `<PSTACK_DIR>/skills/principle-attack-the-premise/SKILL.md`。
-- 核回传原件，说明分歧怎样改变或限定结论。只重查受影响项。尚能改变取舍或补交付，先做授权内最小区分检验。证据足就答，保留未证项。首次改判即报，比较各路代价，有真取舍才问。
+- 仅在用户明确且仍有效的授权内，Codex 主控把影响选择的独立问题交同机原生只读子代理。给目标、原件和判据。获准探索时让其提出并检验方案。独立核查交未参与者，不给倾向。主控并查另一依据。可直查、无增量、在途或授权不明不派，撤回即停。
+- 核关键原件，裁决分歧，复用已证部分。方案被推翻，目标未达就组织替代，做最小区分检验。交接传新约束、证据与未决点，改题只重分受影响项。首次改判即报。交付齐或确有阻塞就收束，说明代价与未证项，真取舍才问。
+- 先看分布与异常。预定各解释的预测与反证，事后发现仅作探索。建模读 `<PSTACK_DIR>/skills/principle-model-the-domain/SKILL.md`，解释数字、复算分母读 `<PSTACK_DIR>/skills/principle-explain-the-number/SKILL.md`。同一前提反复失败读 `<PSTACK_DIR>/skills/principle-attack-the-premise/SKILL.md`。
 
-多步或多项科研且获准自检，按本轮提示在项目根用 `v10.pyz inquiry` 和 UTF-8 标准输入登记交付，漏列用 add。按原话复核结论与依据。依据变更用 `{"reopen":[1],"change":"变化"}`。受阻用 hold。无命令直接核。自检不验真、不授权。
+多步或多项科研且获准自检，按提示在项目根用 `v10.pyz inquiry` 和 UTF-8 标准输入登记用户交付，漏列用 add。按原话复核结论与依据。依据变更用 `{"reopen":[1],"change":"变化"}`，受阻用 hold。无命令直核。自检不验真、不授权。
