@@ -13,13 +13,13 @@ const verdict = { disposition: "use", message: "Use the log", basis: "dated toda
 const evidence = { "evidence-1": finding, "basis-1": finding };
 const initial = { "decision-1": assignment, ...evidence, "weigh-1": verdict };
 
-function run(replies, overrides = {}) {
+function run(replies, overrides = {}, chat = false) {
   const calls = new Map();
   let body;
   const T3 = {
     workflow(name, options, action) {
       assert.equal(name, "zstack-research");
-      assert.equal(options.version, 5);
+      assert.equal(options.version, 6);
       assert.equal(options.triggers, undefined);
       body = action;
     },
@@ -48,7 +48,8 @@ function run(replies, overrides = {}) {
     },
   };
   const Schema = { Struct() {}, Array() {}, optional() {}, Literals() {} };
-  runInNewContext(code, { T3, Effect, Schema, Option: { isNone: o => o.value === undefined } });
+  const source = chat ? code.replace("const scope = {", "const scope = {chat:{},") : code;
+  runInNewContext(source, { T3, Effect, Schema, Option: { isNone: o => o.value === undefined } });
   const state = body({ ...input, ...overrides }).next();
   assert.ok(state.done);
   return { calls, answer: state.value.answer };
@@ -56,6 +57,24 @@ function run(replies, overrides = {}) {
 
 assert.throws(() => run({}, { project: "other" }), /未启用/);
 assert.throws(() => run({ "decision-1": { ...assignment, route: "hold", message: "withdrawn" } }), /withdrawn/);
+const clarification = { route: "hold", message: "Which note?", own: "" };
+const resumed = run({
+  "decision-1": clarification,
+  "next-1": { question: "Check note 4", request: "second" },
+  "decision-2": assignment, "evidence-2": finding, "basis-2": finding, "weigh-2": verdict,
+  "next-2": { question: "What about it?", request: "third" }, "decision-3": clarification,
+  "next-3": { question: "Recheck its date", request: "fourth" },
+  "decision-4": { ...assignment, route: "continue" }, "evidence-4": finding, "basis-4": finding, "weigh-4": verdict,
+}, { dialogue: true, request: "first" }, true);
+assert.equal(resumed.calls.get("reply-1").disposition, "needs_context");
+assert.equal(resumed.calls.get("reply-3").disposition, "needs_context");
+assert.ok(resumed.calls.get("decision-2").brief.includes("Which note?"));
+assert.ok(!resumed.calls.has("evidence-1") && !resumed.calls.has("basis-3"));
+assert.equal(resumed.calls.get("decision-2").project, "room");
+assert.equal(resumed.calls.get("basis-2").thread, "decision-2");
+assert.equal(resumed.calls.get("decision-4").thread, resumed.calls.get("basis-2").thread);
+assert.equal(resumed.calls.get("evidence-4").thread, "evidence-2");
+assert.equal(resumed.answer, verdict.message);
 assert.throws(() => run({ "decision-1": { ...assignment, route: "continue" } }), /原任务/);
 assert.throws(() => run({ "decision-1": { ...assignment, own: " " } }), /独立依据/);
 assert.throws(() => run({ ...initial, "evidence-1": { ...finding, source: "" } }), /原件出处/);

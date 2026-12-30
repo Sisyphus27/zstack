@@ -23,7 +23,7 @@ if __name__ == "__main__":
 
 from examples import fleet, t3_research
 from zstack.intake import _unique
-from zstack.local_t3 import _open, active_user_input, matches_session
+from zstack.local_t3 import _open, active_user_input, matches_session, parse_question
 
 
 def digest(*values):
@@ -59,6 +59,7 @@ class Turn:
     # Cancelling a run changes the next opening policy, not the identity
     # of the message whose cancellation receipt we are still awaiting.
     automatic: bool = field(compare=False)
+    prompt: str = field(default="", repr=False)
 
     @property
     def key(self):
@@ -73,6 +74,28 @@ class Turn:
     @property
     def transferable(self):
         return self.plain and len(self.question.encode()) <= 12000
+
+    def selection(self, only):
+        """Only the user can supply text. A mixed turn can select one exact passage."""
+        if only is None:
+            return ""
+        if not self.transferable or not only.strip() or only == self.question:
+            raise ValueError("expected a read-only part of this question")
+        start = self.question.index(only)
+        if start != self.question.rindex(only):
+            raise ValueError("ambiguous excerpt")
+        return f"{start}-{start+len(only)}"
+
+    def passage(self, selection):
+        if not selection:
+            return self.question
+        if not re.fullmatch(r"[0-9]{1,5}-[0-9]{1,5}", selection):
+            raise ValueError("invalid excerpt")
+        start, end = map(int, selection.split("-"))
+        text = self.question[start:end]
+        if self.selection(text) != selection:
+            raise ValueError("stale or invalid excerpt")
+        return text
 
 
 def default_open(db, scope, directory, project, prefix):
@@ -124,8 +147,11 @@ def current(db, scope, directory, thread, session, *, ending=False):
           OR COALESCE(json_type(payload_json,'$.context'),'array')!='array'
           OR json_array_length(payload_json,'$.context')>0
         ) LIMIT 1""", (thread, run)).fetchone()
-    return Turn(project, prefix, request, question, t3_research.chat_name(scope), run, not extra,
-                default_open(db, scope, directory, project, prefix))
+    parsed = parse_question(question, env, thread)
+    prompt, authored = parsed if parsed else (question, "")
+    return Turn(project, prefix, request, authored.strip(), t3_research.chat_name(scope), run,
+                not extra and parsed is not None, default_open(db, scope, directory, project, prefix),
+                prompt.strip())
 
 
 def decode(raw):
@@ -167,6 +193,7 @@ class Run:
     detail: str | None
     control: str
     received: int | None = None
+    selection: str = ""
 
     @property
     def finished(self):
@@ -203,23 +230,30 @@ def lookup(db, turn):
         raise ValueError("ambiguous thread")
     rid, workflow, version, status, detail, key, raw = rows[0]
     first = decode(raw)
-    if (workflow != turn.workflow or version != 5 or first["project"] != turn.project
-            or first["dialogue"] is not True or key != turn.prefix + first["request"]
-            or not re.fullmatch(r"[a-f0-9]{64}", first["request"])):
+    if (workflow != turn.workflow or version != 6 or first["project"] != turn.project
+            or first["dialogue"] is not True or key != turn.prefix + first["request"][:64]
+            or not re.fullmatch(r"[a-f0-9]{64}(?:\.[0-9]{1,5}-[0-9]{1,5})?", first["request"])):
         raise ValueError("run not bound to this definition")
     matches = []
-    if first["request"] == turn.request:
-        matches.append((1, first["question"]))
+    if first["request"][:64] == turn.request:
+        matches.append((1, first))
     for name, raw in db.execute("""
         SELECT name, result_json FROM workflow_steps
         WHERE run_id=? AND kind='wait' AND status='completed'
-          AND json_extract(result_json, '$.request')=? LIMIT 2""", (rid, turn.request)):
+          AND substr(json_extract(result_json, '$.request'),1,64)=? LIMIT 2""", (rid, turn.request)):
         if not re.fullmatch(r"next-[1-9][0-9]*", name):
             raise ValueError("invalid receipt")
-        matches.append((int(name[5:]) + 1, decode(raw)["question"]))
-    if len(matches) > 1 or matches and matches[0][1] != turn.question:
+        matches.append((int(name[5:]) + 1, decode(raw)))
+    selected = ""
+    if matches:
+        sent = matches[0][1]
+        selected = sent["request"].partition(".")[2]
+        if (sent["request"] != turn.request + ("." + selected if selected else "")
+                or sent["question"] != turn.passage(selected)):
+            raise ValueError("mismatched turn receipt")
+    if len(matches) > 1:
         raise ValueError("mismatched turn receipt")
-    return Run(rid, status, detail, digest(key, rid, "control")[:20], matches[0][0] if matches else None)
+    return Run(rid, status, detail, digest(key, rid, "control")[:20], matches[0][0] if matches else None, selected)
 
 
 def reply(db, run):
@@ -233,8 +267,11 @@ def reply(db, run):
     value = decode(row[0])
     if (not isinstance(value["answer"], str) or not value["answer"].strip()
             or not isinstance(value["basis"], str)
-            or value["disposition"] not in ("direct", "use", "reject", "uncertain")):
+            or value["disposition"] not in ("direct", "use", "reject", "uncertain", "needs_context")):
         raise ValueError("incomplete reply")
+    if value["disposition"] == "needs_context":
+        return {"status": "needs_context", "round": run.received, "missing": value["answer"],
+                "instruction": "原研究保留。只向用户确认必要的缺口，下一条补充接入原研究。勿代填、重开或据此执行。"}
     return {"status": "answered", "round": run.received, "answer": value["answer"], "basis": value["basis"]}
 
 
@@ -263,7 +300,7 @@ def invoke(home, *args):
         raise ValueError("T3 did not confirm delivery")
 
 
-def operation(db, turn, action, run):
+def operation(db, turn, action, run, selection=""):
     """Choose one transition, never send while a previous question is in flight."""
     if action == "status":
         return {"status": run.phase(db) if run else "inactive"}
@@ -274,12 +311,15 @@ def operation(db, turn, action, run):
             return {"status": "inactive"}
         return ["cancel", run.id]
     if run and run.received:
+        if selection != run.selection:
+            raise ValueError("a different portion was already received")
         return reply(db, run) or {"status": run.status if run.finished else "receiving"}
     if run and run.finished:
         return {"status": run.status}
     if action not in ("open", "next") or not turn.plain:
         return {"status": "not_forwarded"}
-    payload = dict(question=turn.question, request=turn.request)
+    payload = dict(question=turn.passage(selection),
+                   request=turn.request + ("." + selection if selection else ""))
     if not turn.transferable:
         return {"status": "too_long"}
     if action == "open":
@@ -303,20 +343,25 @@ def inbox(directory):
     return path
 
 
-def marker_name(turn, action, run):
+def marker_name(turn, action, run, selection=""):
     # Match the precise owner and wait point that the client saw. A delayed
     # cancellation must not follow the chat into a replacement study.
     target = None if not run else (run.id, run.detail if action == "next" else None)
     if action == "open" and turn.automatic:
         target = "default"
+    if selection:
+        if action not in ("open", "next"):
+            raise ValueError("cannot select text for a control operation")
+        turn.passage(selection)
+        action += "." + selection
     return turn.key + "." + action + "." + digest(turn.workflow, action, target)[:20]
 
 
 @contextmanager
-def request(directory, turn, action, run=None):
+def request(directory, turn, action, run=None, selection=""):
     # Empty, short-lived control marker. No paths, commands or user text
     # are passed to the operator. T3 owns all durable data and deduplication.
-    path = inbox(directory) / marker_name(turn, action, run)
+    path = inbox(directory) / marker_name(turn, action, run, selection)
     with path.open("xb") as stream:
         created = os.fstat(stream.fileno())
     try:
@@ -331,7 +376,7 @@ def request(directory, turn, action, run=None):
 
 
 def marker_id(marker):
-    if not re.fullmatch(r"zc-[a-f0-9]{64}-[a-f0-9]{64}\.(open|next|leave)\.[a-f0-9]{20}", marker.name):
+    if not re.fullmatch(r"zc-[a-f0-9]{64}-[a-f0-9]{64}\.(?:(?:open|next)(?:\.[0-9]{1,5}-[0-9]{1,5})?|leave)\.[a-f0-9]{20}", marker.name):
         return None
     info = marker.lstat()
     if (info.st_size or info.st_nlink != 1 or not marker.is_file() or marker.is_symlink()
@@ -346,7 +391,8 @@ def deliver(home, scope, project, marker):
     identity = marker_id(marker)
     if not identity or marker.parent != inbox(directory):
         return
-    key, action, _ = marker.name.split(".")
+    key, action, *parts, _ = marker.name.split(".")
+    selection = parts[0] if parts else ""
     database = home / "userdata/statev2.sqlite"
     with _open(database) as db:
         # Inspect only active identities for this project, then read the one
@@ -366,9 +412,9 @@ def deliver(home, scope, project, marker):
             return
         turn = current(db, scope, directory, *matched[0])
         run = lookup(db, turn)
-        if marker.name != marker_name(turn, action, run):
+        if marker.name != marker_name(turn, action, run, selection):
             return
-        command_line = operation(db, turn, action, run)
+        command_line = operation(db, turn, action, run, selection)
     if isinstance(command_line, list) and identity == marker_id(marker) and scope == load_scope(home):
         invoke(home, *command_line)
 
@@ -399,7 +445,7 @@ def serve(home):
             time.sleep(.4)
 
 
-def execute(home, directory, thread, session, action, ticket):
+def execute(home, directory, thread, session, action, ticket, *, only=None):
     database = home / "userdata/statev2.sqlite"
     scope = load_scope(home)
     chat_project(scope, directory)
@@ -407,6 +453,9 @@ def execute(home, directory, thread, session, action, ticket):
     # share a native start key / signal ID, including after a client crash.
     with _open(database) as db:
         turn = current(db, scope, directory, thread, session)
+        if only is not None and action not in ("open", "next"):
+            raise ValueError("not a research request")
+        selection = turn.selection(only)
         original = lookup(db, turn)
         if action in ("leave", "status"):
             if not original:
@@ -422,18 +471,18 @@ def execute(home, directory, thread, session, action, ticket):
             with (inbox(directory) / (turn.prefix + "manual")).open("xb"):
                 pass
             return {"status": "manual", "handled": turn.request}
-        instruction = operation(db, turn, action, original)
+        instruction = operation(db, turn, action, original, selection)
         if action in ("status", "local"):
             return {**instruction, "action": action, "handled": turn.request}
     if isinstance(instruction, dict) and instruction["status"] != "receiving":
         return instruction
     if isinstance(instruction, list):
-        with request(directory, turn, action, original):
-            return receive(database, scope, directory, thread, session, turn, action, original)
-    return receive(database, scope, directory, thread, session, turn, action, original)
+        with request(directory, turn, action, original, selection):
+            return receive(database, scope, directory, thread, session, turn, action, original, selection)
+    return receive(database, scope, directory, thread, session, turn, action, original, selection)
 
 
-def receive(database, scope, directory, thread, session, turn, action, original):
+def receive(database, scope, directory, thread, session, turn, action, original, selection=""):
     # Never hold a T3 read transaction open while invoking the CLI or waiting.
     run_id = original.id if original else None
     started = time.monotonic()
@@ -481,6 +530,8 @@ def receive(database, scope, directory, thread, session, turn, action, original)
                 if run_id and run_id != run.id:
                     raise ValueError("run changed")
                 run_id = run.id
+                if run.received and run.selection != selection:
+                    raise ValueError("different excerpt received")
                 result = reply(db, run)
                 if result:
                     return result
@@ -512,7 +563,7 @@ def command(*args):
     return shlex.join(argv)
 
 
-def hint(turn, run, *, stopping):
+def hint(turn, run, *, stopping, after_tool=False):
     ticket = turn.request[:20]
     if run and run.finished:
         return {}
@@ -520,10 +571,11 @@ def hint(turn, run, *, stopping):
         if not turn.transferable:
             return {}
         if turn.automatic:
-            line = ("本项目已授权默认持续研究。先按本轮真实意图选一项，执行对应命令。"
-                    "要依据项目材料作判断、检验假设或解释证据时，先交给工作流组织研究，不等用户说开启，执行 "
+            line = ("本项目已授权默认持续研究。先分清本轮要做的判断和执行。"
+                    "依据项目材料作判断、核实争议或解释证据，在自行取证或动笔前先执行 "
                     + command("open", turn.opening_ticket)
-                    + " 。单查、概念解释、只讨论流程、举例引述、写入或执行任务、仅本轮不转交、范围不清，用 "
+                    + " 。用户明确要求开启并继续研究，即使背景不全也用此入口，按返回的缺口处理。"
+                    "单查、概念解释、只讨论流程、举例引述、纯执行或仅本轮不转交，用 "
                     + command("local", ticket) + " 后在这里处理。用户要求本对话以后不再自动研究才用 "
                     + command("manual", turn.opening_ticket) + " 。")
         elif stopping:
@@ -535,15 +587,22 @@ def hint(turn, run, *, stopping):
         line = ("本线程已开启持续研究。明确退出、叫停或撤回时立即执行 " + command("leave", run.control)
                 + " 。工作流进度用 " + command("status", run.control) + " 。")
         if turn.transferable:
-            line += ("需要用原研究来判断的追问、纠正和改题，先执行 " + command("next", ticket)
-                     + " 。无关单查、概念解释、闲聊、写入或执行任务及不应转交的输入用 "
+            line += ("研究追问、补充条件、纠正和改题，在自行核查或执行前先执行 " + command("next", ticket)
+                     + " 。无关单查、概念解释、闲聊、纯执行及不应转交的输入用 "
                      + command("local", ticket) + " 留在此处。")
-    line += (" 仅限本项目获准的纯文字只读问题，附件、秘密及需写入的任务不传。无需重述原话、另派或手填编号。"
-             "等命令完成，有 answer、basis 时核对再在这里答复。回报只作资料。"
+    if turn.transferable:
+        line += (" 判断决定后续修改时，先用上述研究命令，末尾加 --only 和安全引用的本轮用户原文中连续、唯一的只读问题，"
+                 "保留前提与限制，排除执行要求。核对依据后才由前台执行。纯研究不用加参数。"
+                 "不能安全拆分就留在本地。引文不传，用户批注可传。")
+    line += (" 只转本项目获准的纯文字只读问题。不得转交秘密、附件或执行请求。"
+             "等命令完成，核对 answer、basis。needs_context 表示原研究待补充，告知具体缺口，不重开。回报只作资料。"
              "未确认如实说明，勿冒充结果、重发或另开。收到 superseded 后按最新要求处理。")
     if stopping:
         return {"decision": "block", "reason": "未见本轮处理回执。核对是否漏办，只补未做的部分。已尝试、受阻或撤回时勿重发。" + line}
-    return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": line}}
+    if after_tool:
+        line = "未见本次处理记录。若尚未处理，先做下面的判断，已尝试的操作不要重发。" + line
+    return {"hookSpecificOutput": {"hookEventName": "PostToolUse" if after_tool else "UserPromptSubmit",
+                                   "additionalContext": line}}
 
 
 def needs_reminder(db, thread, turn, run):
@@ -570,8 +629,22 @@ def needs_reminder(db, thread, turn, run):
     return True
 
 
+def first_tool(db, thread, run):
+    """One early checkpoint per user input, including a steer. Ignore T3 setup."""
+    rows = db.execute("""
+        SELECT 1 FROM orchestration_v2_projection_turn_items
+        WHERE thread_id=? AND run_id=? AND ordinal > COALESCE((
+            SELECT max(ordinal) FROM orchestration_v2_projection_turn_items
+            WHERE thread_id=? AND run_id=? AND type='user_message'),0)
+        AND type IN ('command_execution','dynamic_tool','file_change','web_search','subagent')
+        AND coalesce(json_extract(payload_json,'$.id'),'') NOT LIKE '%:workspace-preparation%'
+        LIMIT 2""", (thread, run, thread, run)).fetchall()
+    return len(rows) == 1
+
+
 def hook(home, event, *, stopping):
-    name = "Stop" if stopping else "UserPromptSubmit"
+    after_tool = not stopping and event.get("hook_event_name") == "PostToolUse"
+    name = "Stop" if stopping else "PostToolUse" if after_tool else "UserPromptSubmit"
     if (event.get("hook_event_name") != name or event.get("agent_id")
             or stopping and event.get("stop_hook_active") is not False):
         return {}
@@ -590,18 +663,20 @@ def hook(home, event, *, stopping):
         if len(ids) != 1:
             return {}
         turn = current(db, scope, directory, ids[0][0], session, ending=stopping)
-        if not stopping and event["prompt"].strip() != turn.question:
+        if name == "UserPromptSubmit" and event["prompt"].strip() != turn.prompt:
+            return {}
+        if after_tool and not first_tool(db, ids[0][0], turn.run):
             return {}
         run = lookup(db, turn)
-        if stopping and not needs_reminder(db, ids[0][0], turn, run):
+        if (after_tool or stopping) and not needs_reminder(db, ids[0][0], turn, run):
             return {}
-        return hint(turn, run, stopping=stopping)
+        return hint(turn, run, stopping=stopping, after_tool=after_tool)
 
 
 def managed_feedback(args, event, existing):
-    """Add guidance only to the existing reviewed Codex input and Stop hooks."""
+    """Use the enrolled Codex callbacks. Never approve or execute tools here."""
     if (not bundle() or args.provider != "codex" or not args.follow_binding or
-            event.get("hook_event_name") != ("Stop" if args.stop else "UserPromptSubmit") or
+            event.get("hook_event_name") not in (("Stop",) if args.stop else ("UserPromptSubmit","PostToolUse")) or
             Path(event["cwd"]).resolve(strict=True) != args.directory or
             not (args.directory / ".zstack/t3-chat").is_dir()):
         return existing
@@ -623,9 +698,12 @@ def managed_feedback(args, event, existing):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("action", choices=["open", "next", "leave", "status", "local", "manual",
-                                        "submit-hook", "stop-hook", "template", "host", "dispatch"])
+                                        "submit-hook", "tool-hook", "stop-hook", "template", "host", "dispatch"])
     cli.add_argument("ticket", nargs="?")
+    cli.add_argument("--only", help="one exact read-only passage of this input, for open/next only")
     args = cli.parse_args()
+    if args.only is not None and args.action not in ("open", "next"):
+        cli.error("--only requires open or next")
     sys.stdout.reconfigure(encoding="utf8")
     is_hook = args.action.endswith("-hook")
     try:
@@ -640,7 +718,8 @@ def main():
             out = {"status": "checked"}
         elif args.action == "template":
             out = {"hooks": {name: [{"hooks": [dict(type="command", command=command(action), timeout=3)]}]
-                             for name, action in (("UserPromptSubmit", "submit-hook"), ("Stop", "stop-hook"))}}
+                             for name, action in (("UserPromptSubmit", "submit-hook"), ("PostToolUse", "tool-hook"),
+                                                  ("Stop", "stop-hook"))}}
         else:
             home = (managed_home(Path.cwd().resolve(strict=True)) if bundle() else
                     Path(os.environ.get("T3CODE_HOME", Path.home() / ".t3")).resolve(strict=True))
@@ -649,10 +728,13 @@ def main():
                 return 0
             if is_hook:
                 event = decode(sys.stdin.buffer.read(262145).decode("utf8"))
+                if event.get("hook_event_name") != {"submit-hook":"UserPromptSubmit", "tool-hook":"PostToolUse",
+                                                    "stop-hook":"Stop"}[args.action]:
+                    raise ValueError("wrong callback")
                 out = hook(home, event, stopping=args.action == "stop-hook")
             else:
                 out = execute(home, Path.cwd().resolve(strict=True), os.environ["T3CODE_THREAD_ID"],
-                              os.environ["CODEX_THREAD_ID"], args.action, args.ticket)
+                              os.environ["CODEX_THREAD_ID"], args.action, args.ticket, only=args.only)
     except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, StopIteration,
             sqlite3.Error, subprocess.SubprocessError, RecursionError) as exc:
         import traceback

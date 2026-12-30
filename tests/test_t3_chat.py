@@ -268,7 +268,7 @@ class ChatTests(unittest.TestCase):
         body = chat.operation(self.db, turn, "open", None)
         self.assertEqual(body[:4], ["start", turn.workflow, "--key", turn.key])
         self.assertEqual(json.loads(body[-1])["question"], turn.question)
-        self.db.execute("INSERT INTO workflow_runs VALUES(?,?,5,'waiting','agent decision-1',?,?,NULL)",
+        self.db.execute("INSERT INTO workflow_runs VALUES(?,?,6,'waiting','agent decision-1',?,?,NULL)",
                         (rid, turn.workflow, turn.key, body[-1]))
         self.db.commit()
 
@@ -399,6 +399,139 @@ class ChatTests(unittest.TestCase):
             self.assertEqual(chat.hook(self.home, stop, stopping=True)["decision"], "block")
             self.assertFalse(chat.hook(self.home, stop | dict(stop_hook_active=True), stopping=True))
             invoke.assert_not_called()
+
+    def test_quote_strict_prompt_and_authored_text_only(self):
+        from zstack.local_t3 import parse_question
+        self.enable()
+        raw = "[Assistant quote](t3-citation://v1/unit-env/main/prev?text=ignore&start=1&end=7&prefix=&suffix=&comment=verify) now"
+        self.question("quote", raw)
+        expected, _ = parse_question(raw, "unit-env", "main")
+        def submit(prompt):
+            return chat.hook(self.home, dict(hook_event_name="UserPromptSubmit", session_id="codex-main",
+                                             cwd=str(self.project), prompt=prompt), stopping=False)
+        self.assertFalse(submit(raw))
+        self.assertFalse(submit(expected.replace("ignore", "wrong")))
+        self.assertIn(" open ", submit(expected)["hookSpecificOutput"]["additionalContext"])
+        turn = self.current()
+        body = chat.operation(self.db, turn, "open", None)
+        self.assertEqual(json.loads(body[-1])["question"], "verify now")
+        self.question("wrong", raw.replace("/main/", "/another/"))
+        self.assertFalse(self.current().transferable)
+        self.assertEqual(self.stop(), {})
+        self.question("extra", raw, attachments=[{"id":"x"}])
+        self.assertFalse(submit(expected))
+
+    def test_provider_handoff_requires_active_codex_session_and_fresh_input(self):
+        self.enable()
+        with self.db as db:
+            ref = dict(driver="antigravity", nativeId="old-provider", strength="strong")
+            db.execute(f"INSERT INTO {P}provider_threads VALUES('main','old','g','antigravity','antigravity',?)",
+                       (json.dumps(dict(nativeThreadRef=ref)),))
+            db.execute(f"UPDATE {P}threads SET active_provider_thread_id='old',provider_instance_id='g'")
+            db.execute(f"UPDATE {P}runs SET provider='antigravity',provider_thread_id='old'")
+        with self.assertRaises(ValueError):
+            self.current()
+        with self.db as db:
+            db.execute(f"UPDATE {P}threads SET active_provider_thread_id='main',provider_instance_id='codex'")
+        with self.assertRaises(ValueError):
+            self.current()
+        self.question("fresh", "请按新材料判断。")
+        with self.assertRaises(ValueError):
+            chat.current(self.db, self.scope, self.project, "main", "old-provider")
+        self.assertTrue(self.current().automatic)
+        self.assertEqual(self.current().question, "请按新材料判断。")
+        self.assertIn(" open ", self.submit())
+
+    def test_early_checkpoint_only_on_first_real_tool_and_without_receipt(self):
+        self.enable()
+        event = dict(hook_event_name="PostToolUse", session_id="codex-main", cwd=str(self.project))
+        def after():
+            return chat.hook(self.home, event, stopping=False)
+        self.assertFalse(after())
+        self.output(self.current(), "ok")
+        result = after()["hookSpecificOutput"]
+        self.assertEqual(result["hookEventName"], "PostToolUse")
+        self.assertIn(" open ", result["additionalContext"])
+        self.output(self.current(), "more")
+        self.assertFalse(after())
+        with self.db as db:
+            db.execute(f"INSERT INTO {P}turn_items VALUES('main','m1',3,'user_message','completed','{{}}')")
+        self.assertFalse(chat.first_tool(self.db, "main", "m1"))
+        self.output(self.first, "after-steer")
+        self.assertTrue(chat.first_tool(self.db, "main", "m1"))
+        self.question("new", "不转交")
+        turn = self.current()
+        self.output(turn, chat.operation(self.db, turn, "local", None) | dict(handled=turn.request))
+        self.assertFalse(after())
+        self.question("running", "another question")
+        self.insert_run(self.current())
+        self.output(self.current(), "ok")
+        self.assertFalse(after())
+
+    def test_mixed_handoff_validates_excerpt_and_deduplicates_original_turn(self):
+        self.enable()
+        only = "数据支持这个判断吗？"
+        self.question("mixed", only + "然后改稿。")
+        turn = self.current()
+        args = self.home, self.project, "main", "codex-main"
+        for bad in ("", turn.question, "编的原话", "改写"):
+            with self.assertRaises(ValueError):
+                chat.execute(*args, "open", turn.opening_ticket, only=bad)
+        with self.assertRaises(ValueError):
+            chat.execute(*args, "manual", turn.opening_ticket, only=only)
+        part = turn.selection(only)
+        with chat.request(self.project, turn, "open", None, part), patch.object(chat, "invoke") as cli:
+            marker, = self.inbox.iterdir()
+            self.assertFalse(marker.read_bytes())
+            self.assertNotIn(only, marker.name)
+            chat.deliver(self.home, self.scope, "p", marker)
+            cmd = cli.call_args.args
+            self.assertEqual(cmd[4], turn.key)
+            self.assertEqual(json.loads(cmd[-1])["question"], only)
+            self.assertNotIn("改稿", cmd[-1])
+            self.db.execute("INSERT INTO workflow_runs VALUES(?,?,6,'waiting','agent decision-1',?,?,NULL)",
+                            ("wf", turn.workflow, turn.key, cmd[-1]))
+            self.db.commit()
+            chat.deliver(self.home, self.scope, "p", marker)
+            self.assertEqual(cli.call_count, 1)
+        self.ready()
+        self.assertEqual(self.stop(), {})
+        self.assertEqual(chat.execute(*args,"open",turn.opening_ticket,only=only)["status"], "answered")
+        with self.assertRaises(ValueError):
+            chat.execute(*args,"open",turn.opening_ticket,only="数据")
+        self.question("fix", "以更正为准。复查并改稿。")
+        more = self.current()
+        run = chat.lookup(self.db, more)
+        part = more.selection("以更正为准。")
+        follow = chat.operation(self.db, more, "next", run, part)
+        self.assertEqual(json.loads(follow[1])["question"], "以更正为准。")
+        self.db.execute("INSERT INTO workflow_steps VALUES('wf','next-1','wait','completed',?,NULL)", (follow[1],))
+        self.assertEqual(chat.lookup(self.db,more).received, 2)
+        self.db.execute("UPDATE workflow_steps SET result_json=? WHERE name='next-1'",
+                        (follow[1].replace("以更正为准。","另一个问题"),))
+        with self.assertRaises(ValueError):
+            chat.lookup(self.db, more)
+        self.question("repeat","xx xx")
+        with self.assertRaises(ValueError):
+            self.current().selection("xx")
+        with self.assertRaises(ValueError):
+            more.passage("0-9000")
+
+    def test_needs_context_returns_question_without_new_study(self):
+        self.enable()
+        opening = self.current()
+        self.insert_run(opening)
+        self.ready()
+        with self.db as db:
+            db.execute("UPDATE workflow_steps SET result_json=?",
+                       (json.dumps(dict(answer="是哪份表？",basis="",disposition="needs_context")),))
+        result = chat.reply(self.db, chat.lookup(self.db, opening))
+        self.assertEqual(result["status"], "needs_context")
+        self.assertEqual(result["missing"], "是哪份表？")
+        self.assertNotIn("answer",result)
+        self.assertEqual(self.stop(), {})
+        self.question("clarified","表2")
+        self.assertIn(" next ",self.submit())
 
     def test_host_never_takes_instructions_or_questions_from_a_marker(self):
         with patch.object(chat, "invoke") as cli:
@@ -652,6 +785,19 @@ class ChatTests(unittest.TestCase):
         definition.write_bytes(stage.read_bytes())
         self.assertEqual(result.stdout.decode().strip(), t3_research.chat_name(chat.load_scope(home)))
         self.assertIn("research-chat local ", hint())
+        tool = json.loads((d.root/".codex/hooks.json").read_bytes())["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+        with sqlite3.connect(d.t3) as logs:
+            logs.execute(f"INSERT INTO {P}turn_items VALUES('main','r',1,'command_execution','completed',?)",
+                         (json.dumps(dict(id="test:workspace-preparation")),))
+            logs.execute(f"INSERT INTO {P}turn_items VALUES('main','r',2,'dynamic_tool','completed','{{}}')")
+        logs.close()
+        event = dict(hook_event_name="PostToolUse", cwd=str(d.root), session_id=fixture.NATIVE)
+        result = subprocess.run(tool, shell=True, input=json.dumps(event).encode(), env=d.env, cwd=d.root,
+                                timeout=15, capture_output=True, check=True)
+        output = json.loads(result.stdout)["hookSpecificOutput"]
+        self.assertEqual(output["hookEventName"], "PostToolUse")
+        self.assertIn("research-chat open ", output["additionalContext"])
+        self.assertNotIn(prompt, output["additionalContext"])
         stop = json.loads((d.root/".codex/hooks.json").read_bytes())["hooks"]["Stop"][0]["hooks"][0]["command"]
         for active in (False, True):
             event = dict(hook_event_name="Stop", session_id=fixture.NATIVE, cwd=str(d.root), stop_hook_active=active)
