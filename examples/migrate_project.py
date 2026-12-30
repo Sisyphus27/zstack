@@ -25,6 +25,7 @@ from zstack.project import START, END, _checked, _write, instructions, read
 # SHA-256 of the canonical member-name -> content SHA-256 map, excluding only
 # project.json. ZIP timestamps and compression do not identify a release.
 _RELEASES = {
+    "f7b5f8d9ecfb6a95d346e9365973b276d54e58ed9aa46009879903079d7983d3": "0.11.1",  # d6902fd
     "ed2458e0ff00d3b14cb31027d929a291f647c10103dca901a148290d06cc2602": "0.12.0",  # 98ed1db
     "07bd31ae67a0940486d4acce306698a6f7ad49b40d6ba34b103e3ef1bd58c5f1": "0.11.0",  # 1a9cdd3
     "f1e838baf8a287b241b068f1175a1e7e6f98e081ce5550d343bcdfef6c97b140": "0.10.13",  # 9689ef5
@@ -89,7 +90,7 @@ def _rules(raw, version, *, codex):
         if (not before.lstrip("\ufeff") or before.endswith("\n")) and (not after or after.startswith(("\n","\r\n"))):
             for windows in (False, True):
                 new = instructions(windows, codex=codex).rstrip("\n")
-                if version in (__version__, "0.12.0", "0.11.0"):  # same project blocks, no implied opt-in
+                if version in (__version__, "0.11.1", "0.12.0", "0.11.0"):  # same project blocks, no implied opt-in
                     expected = (new,)
                 elif version == "10.0.0a5":
                     expected = (_legacy(windows),)

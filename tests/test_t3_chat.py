@@ -304,6 +304,74 @@ class ChatTests(unittest.TestCase):
         self.question("mobile", "手机输入", creationSource="mobile")
         self.assertEqual(self.current().question, "手机输入")
 
+    def gemini(self):
+        self.enable()
+        with self.db as db:
+            db.execute(f"UPDATE {P}threads SET provider_instance_id='antigravity'")
+            ref = dict(driver="antigravity", nativeId="agy-session", strength="strong")
+            db.execute(f"""UPDATE {P}provider_threads SET provider_instance_id='antigravity',
+                       provider='antigravity', driver='antigravity', payload_json=?""",
+                       (json.dumps(dict(nativeThreadRef=ref)),))
+            db.execute(f"UPDATE {P}runs SET provider='antigravity'")
+        return chat.current(self.db, self.scope, self.project, "main", "agy-session", provider="antigravity")
+
+    def test_acp_background_command_can_finish_reading_but_not_start_from_completed_input(self):
+        turn = self.gemini()
+        self.insert_run(turn)
+        def finish(_):
+            with self.db as db:
+                db.execute(f"UPDATE {P}runs SET status='completed',completed_at='done'")
+            self.ready()
+        with patch.object(chat.time, "sleep", side_effect=finish):
+            result = chat.receive(self.data / "statev2.sqlite", self.scope, self.project, "main",
+                                  "agy-session", turn, "open", None, provider="antigravity")
+        self.assertEqual(result["receipt"]["runId"], "wf")
+        with self.assertRaises(ValueError):
+            chat.execute(self.home, self.project, "main", "agy-session", "open",
+                         turn.opening_ticket, provider="antigravity")
+
+    def test_gemini_same_session_can_receive_but_a_note_or_steer_is_not_a_receipt(self):
+        turn = self.gemini()
+        event = dict(hookEventName="PreInvocation", cwd=str(self.project),
+                     conversationId="agy-session", lastUserInput=turn.question)
+        msg = chat.hook(self.home, event, stopping=False)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        token = chat.digest("main", "agy-session", turn.run)
+        self.assertIn("--origin " + token, msg)
+        self.assertIn(" open ", msg)
+        self.assertEqual(chat.gemini_origin(self.home, self.project, token), ("main", "agy-session"))
+        self.assertFalse(chat.hook(self.home, event | dict(rootConversationId="other"), stopping=False))
+        self.assertFalse(chat.hook(self.home, event | dict(lastUserInput="wrong"), stopping=False))
+        wrapped = f"<user_request>\n{turn.prompt}\n</user_request>\n\n<t3_code_instructions>\nT3\n</t3_code_instructions>"
+        self.assertTrue(chat.hook(self.home, event | dict(lastUserInput=wrapped), stopping=False))
+        self.assertFalse(chat.hook(self.home, event | dict(invocationNum=1), stopping=False))
+        for changed in ["prefix" + wrapped, wrapped + wrapped, wrapped.replace(turn.prompt, turn.prompt + "!"),
+                        wrapped.split("</t3_code_instructions>")[0]]:
+            self.assertFalse(chat.hook(self.home, event | dict(lastUserInput=changed), stopping=False))
+        self.assertFalse(chat.matches_prompt(wrapped, turn.prompt, False))
+        self.assertEqual(chat.confirmed(turn, "main", None, {"candidate": 1}, ""), {"status": "unconfirmed"})
+        with patch.object(chat, "invoke") as send, chat.request(self.project, turn, "open"):
+            chat.deliver(self.home, self.scope, "p", next(self.inbox.iterdir()))
+            self.assertEqual(send.call_count, 1)
+        self.insert_run(turn)
+        self.ready()
+        result = chat.execute(self.home, self.project, "main", "agy-session", "open",
+                              turn.opening_ticket, provider="antigravity")
+        self.assertEqual(result["receipt"], dict(runId="wf", thread="main", project="p",
+                         request=turn.request, round=1, workflow=turn.workflow))
+        self.file.rename(chat.project_file(self.home, self.project))
+        self.question("stop", "立即停止")
+        with self.db as db:
+            db.execute(f"UPDATE {P}runs SET provider='antigravity'")
+        newer = chat.receive(self.data / "statev2.sqlite", self.scope, self.project, "main",
+                             "agy-session", turn, "open", None, provider="antigravity")
+        self.assertEqual(newer["status"], "superseded")
+        self.assertEqual(newer["instruction"].count("--home "), 2)
+        self.assertEqual(newer["instruction"].count("--origin " + chat.digest("main","agy-session","stop")), 2)
+        with self.db as db:
+            db.execute(f"UPDATE {P}runs SET status='completed'")
+        with self.assertRaises(ValueError):
+            chat.gemini_origin(self.home, self.project, token)
+
     def test_reject_managed_threads_forks_and_privilege_change(self):
         for field, value in (("payload_json", '{"workflowRun":{"runId":"wf"}}'), ("archived_at", "now"),
                              ("fork_run_ids_json", '["x"]'), ("interaction_mode", "plan"),
@@ -579,6 +647,19 @@ class ChatTests(unittest.TestCase):
         self.db.execute("INSERT INTO workflow_waits VALUES('wf','permission',NULL,'{}')")
         self.assertEqual(status(), "waiting_for_input")
         self.assertFalse(chat.operation(self.db, turn, "next", chat.lookup(self.db, turn))["sent"])
+
+    def test_unlinked_stop_prevents_sending_or_confirming_the_previous_question(self):
+        with self.db as db:
+            db.execute(f"INSERT INTO {P}messages VALUES('main','m1','m2','user',0,?)",
+                       (json.dumps(dict(text="停止")),))
+        with patch.object(chat, "invoke") as send, chat.request(self.project, self.first, "open"):
+            with self.assertRaises(ValueError):
+                chat.deliver(self.home, self.scope, "p", next(self.inbox.iterdir()))
+            self.insert_run(self.first)
+            self.ready()
+            with self.assertRaises(ValueError):
+                chat.execute(self.home, self.project, "main", "codex-main", "open", self.first.opening_ticket)
+            send.assert_not_called()
 
     def test_steer_before_first_open_receipt_and_incomplete_projection(self):
         self.insert_run(self.first)

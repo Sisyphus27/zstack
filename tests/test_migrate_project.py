@@ -18,8 +18,8 @@ from zstack.runtime import apply
 _RELEASES={"10.3.1":"a96157f", "10.4.0":"68ba7a6", "10.4.1":"1dc416c", "10.5.0":"4fef676",
            "10.6.0":"8f08d18", "10.7.0":"0080c90", "10.8.0":"d04659e", "10.8.1":"eb6c1da",
            "0.10.9":"37b3c3f", "0.10.10":"731ce75", "0.10.11":"1c25c9e", "0.10.12":"0a95f23",
-           "0.10.13":"9689ef5", "0.11.0":"1a9cdd3", "0.12.0":"98ed1db"}
-_UNCHANGED_RULES = ("0.11.0", "0.12.0")
+           "0.10.13":"9689ef5", "0.11.0":"1a9cdd3", "0.12.0":"98ed1db", "0.11.1":"d6902fd"}
+_UNCHANGED_RULES = ("0.11.0", "0.12.0", "0.11.1")
 
 
 def prior_codex(windows, version="0.10.12"):
@@ -194,6 +194,9 @@ class MigrationTests(unittest.TestCase):
 
     def test_0_12_0_upgrade_retry_and_rollback(self):
         self.check_upgrade("0.12.0", rollback=True)
+
+    def test_0_11_1_upgrade_retry_and_rollback(self):
+        self.check_upgrade("0.11.1", rollback=True)
 
     def test_do_not_restore_removed_codex_policy_on_current_runtime(self):
         self.migrate()

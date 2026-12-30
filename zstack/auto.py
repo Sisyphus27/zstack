@@ -8,7 +8,7 @@ from zipfile import BadZipFile
 
 from . import monitor
 from .intake import _unique
-from .plan import encode, key
+from .plan import encode, project_key
 from .project import _checked, seed
 from .record import overview
 from .storage import transaction
@@ -26,7 +26,7 @@ def _local(directory):
             or any(f.is_symlink() or not f.is_file() or f.stat().st_nlink != 1 for f in (db, package))):
         raise ValueError("expected a local project installation")
     config = json.loads(_checked(home / "settings.json") or b"{}", object_pairs_hook=_unique)
-    project = key(config["project"])
+    project = project_key(config["project"])
     if (config.get("capture") != "local-v1" or root.name.casefold() != project.casefold()
             or seed(package)["project"] != project):
         raise ValueError("not a matching local-v1 project")

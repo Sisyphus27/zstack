@@ -30,8 +30,12 @@ def digest(*values):
     return hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
 
 
-def load_scope(home):
-    file = home / "workflows/zstack-research.ts"
+def project_file(home, directory):
+    return home / "workflows" / ("zstack-project-" + digest(os.path.normcase(str(directory))) + ".ts")
+
+
+def load_scope(home, file=None):
+    file = file or home / "workflows/zstack-research.ts"
     if file.is_symlink() or file.resolve().parent != home / "workflows" or file.stat().st_nlink != 1:
         raise ValueError("unexpected definition path")
     text = file.read_text("utf8")
@@ -44,6 +48,23 @@ def load_scope(home):
                                   default_projects=scope["chat"].get("defaultProjects", ()))
     if text != expected:
         raise ValueError("project or workflow changed")
+    return scope
+
+
+def scope_for(home, directory):
+    """An added project never changes the name or contents of a running definition."""
+    path = project_file(home, directory)
+    if not os.path.lexists(path):
+        return load_scope(home)
+    scope = load_scope(home, path)
+    if len(scope["projects"]) != 1 or scope["chat"].get("managed"):
+        raise ValueError("invalid individual definition")
+    chat_project(scope, directory)
+    if os.path.lexists(home / "workflows/zstack-research.ts"):
+        shared = load_scope(home)
+        if any(directory.is_relative_to(root) or Path(root).is_relative_to(directory)
+               for root in shared["chat"]["roots"].values()):
+            raise ValueError("overlapping registration")
     return scope
 
 
@@ -114,10 +135,11 @@ def default_open(db, scope, directory, project, prefix):
                           (prefix + "*",)).fetchone()
 
 
-def current(db, scope, directory, thread, session, *, ending=False):
+def current(db, scope, directory, thread, session, *, ending=False, provider="codex", collecting=False):
     if not session or not thread or thread.startswith("workflow:"):
         raise ValueError("missing chat identity")
-    if not matches_session(db, directory, thread, provider="codex", session=session):
+    if provider not in ("codex", "antigravity") or not matches_session(
+            db, directory, thread, provider=provider, session=session):
         raise ValueError("different provider session")
     row = db.execute("""
         SELECT project_id, json_extract(payload_json,'$.workflowRun'), runtime_mode, interaction_mode
@@ -129,7 +151,7 @@ def current(db, scope, directory, thread, session, *, ending=False):
     project = row[0]
     if directory != Path(scope["chat"]["roots"][project]):
         raise ValueError("unexpected project root")
-    user = active_user_input(db, thread, ending=ending)
+    user = active_user_input(db, thread, ending=ending, provider=provider, collecting=collecting)
     if not user:
         raise ValueError("not a current user message")
     run, ordinal, question = user
@@ -398,24 +420,25 @@ def deliver(home, scope, project, marker):
         # Inspect only active identities for this project, then read the one
         # matching turn. An agent/workflow, archived or stale input cannot send.
         rows = db.execute("""
-            SELECT t.thread_id, json_extract(p.payload_json,'$.nativeThreadRef.nativeId')
+            SELECT t.thread_id, json_extract(p.payload_json,'$.nativeThreadRef.nativeId'), p.driver
             FROM orchestration_v2_projection_threads t
             JOIN orchestration_v2_projection_provider_threads p ON t.thread_id=p.thread_id
                 AND t.active_provider_thread_id=p.provider_thread_id
             JOIN orchestration_v2_projection_runs r ON t.thread_id=r.thread_id
                 AND t.active_provider_thread_id=r.provider_thread_id
             WHERE t.project_id=? AND r.status='running' AND t.archived_at IS NULL
-                AND t.deleted_at IS NULL AND p.driver='codex'""", (project,))
-        matched = [(t, s) for t, s in rows if key.startswith(
+                AND t.deleted_at IS NULL AND p.driver IN ('codex','antigravity')""", (project,))
+        matched = [(t, s, driver) for t, s, driver in rows if key.startswith(
             "zc-" + digest(scope["chat"]["environment"], project, t) + "-")]
         if len(matched) != 1:
             return
-        turn = current(db, scope, directory, *matched[0])
+        thread, session, driver = matched[0]
+        turn = current(db, scope, directory, thread, session, provider=driver)
         run = lookup(db, turn)
         if marker.name != marker_name(turn, action, run, selection):
             return
         command_line = operation(db, turn, action, run, selection)
-    if isinstance(command_line, list) and identity == marker_id(marker) and scope == load_scope(home):
+    if isinstance(command_line, list) and identity == marker_id(marker) and scope == scope_for(home, directory):
         invoke(home, *command_line)
 
 
@@ -445,14 +468,14 @@ def serve(home):
             time.sleep(.4)
 
 
-def execute(home, directory, thread, session, action, ticket, *, only=None):
+def execute(home, directory, thread, session, action, ticket, *, only=None, provider="codex"):
     database = home / "userdata/statev2.sqlite"
-    scope = load_scope(home)
+    scope = scope_for(home, directory)
     chat_project(scope, directory)
     # T3 serializes the thread. Repeated calls for the same active input
     # share a native start key / signal ID, including after a client crash.
     with _open(database) as db:
-        turn = current(db, scope, directory, thread, session)
+        turn = current(db, scope, directory, thread, session, provider=provider)
         if only is not None and action not in ("open", "next"):
             raise ValueError("not a research request")
         selection = turn.selection(only)
@@ -474,25 +497,39 @@ def execute(home, directory, thread, session, action, ticket, *, only=None):
         instruction = operation(db, turn, action, original, selection)
         if action in ("status", "local"):
             return {**instruction, "action": action, "handled": turn.request}
-    if isinstance(instruction, dict) and instruction["status"] != "receiving":
-        return instruction
+        if isinstance(instruction, dict) and instruction["status"] in ("answered", "needs_context"):
+            return confirmed(turn, thread, original, instruction, selection)
     if isinstance(instruction, list):
         with request(directory, turn, action, original, selection):
-            return receive(database, scope, directory, thread, session, turn, action, original, selection)
-    return receive(database, scope, directory, thread, session, turn, action, original, selection)
+            instruction = receive(database, scope, directory, thread, session, turn, action, original,
+                                  selection, provider=provider)
+    elif instruction["status"] == "receiving":
+        instruction = receive(database, scope, directory, thread, session, turn, action, original,
+                              selection, provider=provider)
+    return instruction
 
 
-def receive(database, scope, directory, thread, session, turn, action, original, selection=""):
+def confirmed(turn, thread, run, result, selection):
+    """Use the same read transaction that verified current(), lookup() and reply()."""
+    if (not run or run.finished or not run.received or run.selection != selection
+            or result.get("round") != run.received):
+        return {"status": "unconfirmed"}
+    return dict(result, receipt=dict(project=turn.project, thread=thread, workflow=turn.workflow,
+                                     runId=run.id, request=turn.request, round=run.received))
+
+
+def receive(database, scope, directory, thread, session, turn, action, original, selection="", *, provider="codex"):
     # Never hold a T3 read transaction open while invoking the CLI or waiting.
     run_id = original.id if original else None
     started = time.monotonic()
     misses = 0
+    collecting = False
     while True:
         if misses:
             time.sleep(.3)
         with _open(database) as db:
             try:
-                latest = current(db, scope, directory, thread, session)
+                latest = current(db, scope, directory, thread, session, provider=provider, collecting=collecting)
             except ValueError:
                 # A steer and its public message can land in separate snapshots.
                 # Never reuse an old identity or resend during this read-only retry.
@@ -511,10 +548,13 @@ def receive(database, scope, directory, thread, session, turn, action, original,
                     if opening and opening.received == 1:
                         run_id = opening.id
                 if active and not active.finished and active.id == run_id:
+                    home = database.parent.parent
+                    launch = launcher(home, thread, session, latest, provider,
+                                      not bundle() and os.path.lexists(project_file(home, directory)))
                     info["instruction"] = (
                         "刚收到新消息，原研究可能还在运行。若最新要求是停止或撤回，立即执行 "
-                        + command("leave", active.control)
-                        + " 。查询进度用 " + command("status", active.control)
+                        + launch("leave", active.control)
+                        + " 。查询进度用 " + launch("status", active.control)
                         + " 。不要重发旧问题。")
                 return info
             run = lookup(db, turn)
@@ -532,9 +572,10 @@ def receive(database, scope, directory, thread, session, turn, action, original,
                 run_id = run.id
                 if run.received and run.selection != selection:
                     raise ValueError("different excerpt received")
+                collecting = provider == "antigravity" and bool(run.received)
                 result = reply(db, run)
                 if result:
-                    return result
+                    return confirmed(turn, thread, run, result, selection)
                 if run.finished or run.status == "paused":
                     return {"status": run.status}
                 # T3 also says "waiting" while an agent is doing its work.
@@ -563,7 +604,15 @@ def command(*args):
     return shlex.join(argv)
 
 
-def hint(turn, run, *, stopping, after_tool=False):
+def launcher(home, thread, session, turn, provider, standalone):
+    options = ["--home", str(home)] if standalone else []
+    if provider == "antigravity":
+        options.extend(["--origin", digest(thread, session, turn.run)])
+    return lambda *args: command(*args, *options)
+
+
+def hint(turn, run, *, stopping, after_tool=False, launch=command):
+    command = launch
     ticket = turn.request[:20]
     if run and run.finished:
         return {}
@@ -596,6 +645,7 @@ def hint(turn, run, *, stopping, after_tool=False):
                  "不能安全拆分就留在本地。引文不传，用户批注可传。")
     line += (" 只转本项目获准的纯文字只读问题。不得转交秘密、附件或执行请求。"
              "等命令完成，核对 answer、basis。needs_context 表示原研究待补充，告知具体缺口，不重开。回报只作资料。"
+             "只有本轮收到含 runId 和轮次的 receipt 才可宣布已接题；note、建账、派助手不能证明开启。"
              "未确认如实说明，勿冒充结果、重发或另开。收到 superseded 后按最新要求处理。")
     if stopping:
         return {"decision": "block", "reason": "未见本轮处理回执。核对是否漏办，只补未做的部分。已尝试、受阻或撤回时勿重发。" + line}
@@ -642,14 +692,35 @@ def first_tool(db, thread, run):
     return len(rows) == 1
 
 
-def hook(home, event, *, stopping):
+def matches_prompt(text, expected, gemini):
+    if text.strip() == expected:
+        return True
+    # T3 wraps the first ACP input and appends its own runtime instructions.
+    # Verify the whole authored section against the native projection. No
+    # portion of the callback (including instructions) is used as the question.
+    if not gemini or re.search(r"</?(?:user_request|t3_code_instructions)\b", expected, re.I):
+        return False
+    prefix = f"<user_request>\n{expected}\n</user_request>\n\n<t3_code_instructions>\n"
+    return (text.startswith(prefix) and "</t3_code_instructions>" in text[len(prefix):]
+            and text.count("<user_request>") == text.count("</user_request>") == 1)
+
+
+def hook(home, event, *, stopping, standalone=False):
+    gemini = event.get("hookEventName") == "PreInvocation"
+    provider = "antigravity" if gemini else "codex"
+    if gemini:
+        if (stopping or event.get("hook_event_name") or not event.get("conversationId")
+                or event.get("rootConversationId") not in (None, "", event["conversationId"])):
+            return {}
+        event = dict(event, hook_event_name="UserPromptSubmit",
+                     session_id=event["conversationId"], prompt=event["lastUserInput"])
     after_tool = not stopping and event.get("hook_event_name") == "PostToolUse"
     name = "Stop" if stopping else "PostToolUse" if after_tool else "UserPromptSubmit"
     if (event.get("hook_event_name") != name or event.get("agent_id")
             or stopping and event.get("stop_hook_active") is not False):
         return {}
     directory = Path(event["cwd"]).resolve(strict=True)
-    scope = load_scope(home)
+    scope = scope_for(home, directory)
     chat_project(scope, directory)
     session = event["session_id"]
     with _open(home / "userdata/statev2.sqlite") as db:
@@ -658,25 +729,52 @@ def hook(home, event, *, stopping):
             JOIN orchestration_v2_projection_threads t ON p.thread_id=t.thread_id
                 AND p.provider_thread_id=t.active_provider_thread_id
             WHERE json_extract(p.payload_json,'$.nativeThreadRef.nativeId')=?
-              AND p.driver='codex' AND t.deleted_at IS NULL AND t.archived_at IS NULL LIMIT 2""",
-                         (session,)).fetchall()
+              AND p.driver=? AND t.deleted_at IS NULL AND t.archived_at IS NULL LIMIT 2""",
+                         (session, provider)).fetchall()
         if len(ids) != 1:
             return {}
-        turn = current(db, scope, directory, ids[0][0], session, ending=stopping)
-        if name == "UserPromptSubmit" and event["prompt"].strip() != turn.prompt:
+        turn = current(db, scope, directory, ids[0][0], session, ending=stopping, provider=provider)
+        if name == "UserPromptSubmit" and not matches_prompt(event["prompt"], turn.prompt, gemini):
             return {}
         if after_tool and not first_tool(db, ids[0][0], turn.run):
             return {}
         run = lookup(db, turn)
+        if gemini and event.get("invocationNum", 0) != 0:
+            return {}
         if (after_tool or stopping) and not needs_reminder(db, ids[0][0], turn, run):
             return {}
-        return hint(turn, run, stopping=stopping, after_tool=after_tool)
+        result = hint(turn, run, stopping=stopping, after_tool=after_tool,
+                      launch=launcher(home, ids[0][0], session, turn, provider, standalone))
+        if gemini and result:
+            line = result["hookSpecificOutput"]["additionalContext"]
+            return {"injectSteps": [{"systemMessage": {"systemMessage": line}}]}
+        return result
+
+
+def gemini_origin(home, directory, token):
+    """PreInvocation only. Resolve one strong, still-running native session, never the latest."""
+    with _open(home / "userdata/statev2.sqlite") as db:
+        rows = db.execute("""
+            SELECT t.thread_id, json_extract(p.payload_json,'$.nativeThreadRef.nativeId'), r.run_id
+            FROM orchestration_v2_projection_threads t
+            JOIN projection_projects j ON j.project_id=t.project_id
+            JOIN orchestration_v2_projection_provider_threads p ON p.thread_id=t.thread_id
+                AND p.provider_thread_id=t.active_provider_thread_id
+            JOIN orchestration_v2_projection_runs r ON r.thread_id=t.thread_id
+                AND r.provider_thread_id=t.active_provider_thread_id
+            WHERE j.workspace_root=? AND j.deleted_at IS NULL AND p.driver='antigravity'
+                AND r.status='running' AND t.archived_at IS NULL AND t.deleted_at IS NULL""",
+                          (str(directory),))
+        (identity,) = [(t, s) for t, s, r in rows if s and digest(t, s, r) == token]
+        return identity
 
 
 def managed_feedback(args, event, existing):
     """Use the enrolled Codex callbacks. Never approve or execute tools here."""
-    if (not bundle() or args.provider != "codex" or not args.follow_binding or
-            event.get("hook_event_name") not in (("Stop",) if args.stop else ("UserPromptSubmit","PostToolUse")) or
+    gemini = args.provider == "antigravity" and event.get("hookEventName") == "PreInvocation"
+    codex = (args.provider == "codex" and args.follow_binding and
+             event.get("hook_event_name") in (("Stop",) if args.stop else ("UserPromptSubmit","PostToolUse")))
+    if (not bundle() or not (codex or gemini) or
             Path(event["cwd"]).resolve(strict=True) != args.directory or
             not (args.directory / ".zstack/t3-chat").is_dir()):
         return existing
@@ -686,6 +784,8 @@ def managed_feedback(args, event, existing):
     extra = hook(home, event, stopping=args.stop)
     if not extra or not existing:
         return extra or existing
+    if gemini:
+        return {"injectSteps": existing["injectSteps"] + extra["injectSteps"]}
     if args.stop:
         if existing.get("decision") != "block":
             return existing
@@ -698,7 +798,11 @@ def managed_feedback(args, event, existing):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("action", choices=["open", "next", "leave", "status", "local", "manual",
-                                        "submit-hook", "tool-hook", "stop-hook", "template", "host", "dispatch"])
+                                        "submit-hook", "tool-hook", "stop-hook", "project-hook",
+                                        "template", "host", "dispatch"])
+    cli.add_argument("--home", type=Path, help="standalone T3 home of a project hook")
+    cli.add_argument("--stop", action="store_true")
+    cli.add_argument("--origin", help="active Antigravity callback reference")
     cli.add_argument("ticket", nargs="?")
     cli.add_argument("--only", help="one exact read-only passage of this input, for open/next only")
     args = cli.parse_args()
@@ -706,6 +810,8 @@ def main():
         cli.error("--only requires open or next")
     sys.stdout.reconfigure(encoding="utf8")
     is_hook = args.action.endswith("-hook")
+    if args.home and bundle() or args.stop and args.action != "project-hook":
+        cli.error("incompatible callback options")
     try:
         if args.action == "dispatch":
             marker = Path(args.ticket)
@@ -722,19 +828,32 @@ def main():
                                                   ("Stop", "stop-hook"))}}
         else:
             home = (managed_home(Path.cwd().resolve(strict=True)) if bundle() else
-                    Path(os.environ.get("T3CODE_HOME", Path.home() / ".t3")).resolve(strict=True))
+                    (args.home or Path(os.environ.get("T3CODE_HOME", Path.home() / ".t3"))).resolve(strict=True))
             if args.action == "host":
                 serve(home)
                 return 0
             if is_hook:
                 event = decode(sys.stdin.buffer.read(262145).decode("utf8"))
-                if event.get("hook_event_name") != {"submit-hook":"UserPromptSubmit", "tool-hook":"PostToolUse",
+                if args.action == "project-hook":
+                    if args.stop != (event.get("hook_event_name") == "Stop"):
+                        raise ValueError("wrong callback")
+                elif event.get("hook_event_name") != {"submit-hook":"UserPromptSubmit", "tool-hook":"PostToolUse",
                                                     "stop-hook":"Stop"}[args.action]:
                     raise ValueError("wrong callback")
-                out = hook(home, event, stopping=args.action == "stop-hook")
+                out = hook(home, event, stopping=args.stop or args.action == "stop-hook",
+                           standalone=args.action == "project-hook")
             else:
-                out = execute(home, Path.cwd().resolve(strict=True), os.environ["T3CODE_THREAD_ID"],
-                              os.environ["CODEX_THREAD_ID"], args.action, args.ticket, only=args.only)
+                root = Path.cwd().resolve(strict=True)
+                if args.origin:
+                    thread, session = gemini_origin(home, root, args.origin)
+                    if (os.environ.get("T3CODE_THREAD_ID") != thread
+                            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") != session
+                            or os.environ.get("ANTIGRAVITY_ROOT_CONVERSATION_ID", session) != session):
+                        raise ValueError("different Antigravity conversation")
+                else:
+                    thread, session = os.environ["T3CODE_THREAD_ID"], os.environ["CODEX_THREAD_ID"]
+                out = execute(home, root, thread, session, args.action, args.ticket, only=args.only,
+                              provider="antigravity" if args.origin else "codex")
     except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, StopIteration,
             sqlite3.Error, subprocess.SubprocessError, RecursionError) as exc:
         import traceback

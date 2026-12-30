@@ -3,7 +3,7 @@ import json
 from uuid import uuid4
 
 from .intake import collect, confirms
-from .plan import amendment, dependents, encode, fields, key, text, validate
+from .plan import amendment, dependents, encode, fields, key, project_key, text, validate
 from .semantics import assess
 from .storage import transaction
 from .view import card, confirmed, index, view
@@ -396,7 +396,7 @@ def apply(db, action, data, *, rebind=None):
     """Apply one request atomically. The DB and administrative CLI are trusted."""
     if not isinstance(data,dict):
         raise ValueError("expected object")
-    project = key(data.get("project"))
+    project = project_key(data.get("project"))
     with transaction(db,create=action=="init",read=action in ("status","brief","history","resume")) as conn:
         def note(kind, name, detail):
             _append_event(conn, state, kind, name, detail)

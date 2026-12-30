@@ -25,6 +25,13 @@ def key(s):
     return s
 
 
+def project_key(s):
+    """A project keeps its actual folder name. Task and worker IDs stay strict."""
+    if not re.fullmatch(r"\w[\w.:+ -]{0,95}", text(s, "project")) or s.endswith(" "):
+        raise ValueError("invalid project identifier")
+    return s
+
+
 def fields(obj, required, optional=()):
     if not isinstance(obj, dict) or set(required)-obj.keys() or obj.keys()-set(required)-set(optional):
         raise ValueError(f"expected {required}, optional {optional}")

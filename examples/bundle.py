@@ -4,12 +4,12 @@ import argparse
 from tempfile import TemporaryDirectory
 import zipfile
 
-from zstack.plan import encode, validate, key, text
+from zstack.plan import encode, validate, project_key, text
 
 
 def bundle(spec, destination):
     validate(spec["plan"])
-    key(spec["project"])
+    project_key(spec["project"])
     text(spec["focus"],"focus")
     if spec["task"] not in [x["id"] for x in spec["plan"]["tasks"]]:
         raise ValueError("missing default task")

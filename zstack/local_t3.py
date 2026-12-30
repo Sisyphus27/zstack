@@ -391,7 +391,7 @@ def _turn_inputs(db, parent, run, raw, item_columns):
     return inputs
 
 
-def _current_input(db, parent, provider, *, completed=False):
+def _current_input(db, parent, provider, *, completed=False, require_complete=False):
     """Latest input of the current native run. Text never leaves the adapter."""
     from .observe import _columns
     if (not {"thread_id","run_id","ordinal","status","provider","provider_thread_id","payload_json"}
@@ -412,6 +412,11 @@ def _current_input(db, parent, provider, *, completed=False):
     if driver != provider or not active or phase not in (("completed",) if completed else _ACTIVE):
         return None
     inputs = _turn_inputs(db, parent, run, payload, _columns(db, "turn_items"))
+    # During a steer the public message can precede its turn item. Do not
+    # authorize a command for the previous input from that partial snapshot.
+    if require_complete and db.execute("""SELECT count(*) FROM orchestration_v2_projection_messages
+            WHERE thread_id=? AND run_id=? AND role='user'""", (parent, run)).fetchone()[0] != len(inputs):
+        return None
     ordinal, origin, text = inputs[-1]
     return run, phase, ordinal, origin, text
 
@@ -451,14 +456,18 @@ def callback_input(db, parent, provider, raw):
     return origin, ordinal
 
 
-def active_user_input(db, parent, *, ending):
+def active_user_input(db, parent, *, ending, provider="codex", collecting=False):
     """For callbacks without a user prompt. At Stop also check outstanding work."""
     from .observe import _columns
-    current = _current_input(db, parent, "codex")
+    current = _current_input(db, parent, provider, require_complete=True)
+    if not current and collecting and provider == "antigravity" and not ending:
+        # ACP can finish a turn while its command is still running. Only
+        # receive() may use this to read an already acknowledged answer.
+        current = _current_input(db, parent, provider, completed=True, require_complete=True)
     if not current or not _INPUT_COLUMNS <= _columns(db, "turn_items"):
         return None
     run, phase, ordinal, origin, text = current
-    if phase != "running" or origin != "user":
+    if (phase != "running" and not (collecting and phase == "completed")) or origin != "user":
         return None
     if not ending:
         return run, ordinal, text.strip()

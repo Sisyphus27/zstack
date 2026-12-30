@@ -152,7 +152,7 @@ def configure(directory: Path, commands: dict, *, apply=False, remove=False, sto
 
 
 @contextmanager
-def stage(directory, commands, *, apply=False, remove=False, previous=None, stop=None):
+def stage(directory, commands, *, apply=False, remove=False, previous=None, stop=None, fresh=False):
     """Keep the exact original bytes available until the enclosing operation commits."""
     root = Path(directory).resolve(strict=True)
     codex_home = os.environ.get("CODEX_HOME")
@@ -170,6 +170,8 @@ def stage(directory, commands, *, apply=False, remove=False, previous=None, stop
             continue
         path = root/name
         raw = _read(path)
+        if fresh and raw is not None:
+            raise ValueError("existing hooks need review")
         prior = previous(provider) if previous and raw is not None else ()
         if previous and raw is None:
             if provider=="codex" and stop is True:

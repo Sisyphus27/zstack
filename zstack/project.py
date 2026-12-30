@@ -13,7 +13,7 @@ import uuid
 import zipfile
 
 from . import __version__
-from .plan import encode, fields, key, text, validate
+from .plan import encode, fields, key, project_key, text, validate
 from .runtime import apply
 
 START = "<!-- zstack:project:v10 -->"
@@ -64,7 +64,7 @@ def seed(path):
     with zipfile.ZipFile(path) as package:
         data=json.loads(package.read("project.json"))
     validate(data["plan"])
-    key(data["project"])
+    project_key(data["project"])
     if data["task"] not in [s["id"] for s in data["plan"]["tasks"]]:
         raise ValueError("missing default task")
     return data

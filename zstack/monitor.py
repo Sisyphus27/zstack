@@ -5,7 +5,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-from .plan import encode, key
+from .plan import encode, key, project_key
 from .storage import transaction
 
 
@@ -537,7 +537,7 @@ def run(args):
     import time
     if not 1 <= args.interval <= 3600:
         raise ValueError("invalid monitor interval")
-    actor=dict(project=key(args.project),controller=key(args.controller),epoch=args.epoch)
+    actor=dict(project=project_key(args.project),controller=key(args.controller),epoch=args.epoch)
     binding=_prepare(args.db,actor,args.directory,args.parent,args.t3_db,args.since,guard=args.guard_execution,
                      required_context=args.require_context)
     first=True

@@ -468,7 +468,7 @@ def main():
             raw=sys.stdin.buffer.read(2097153)
             event=json.loads(raw,object_pairs_hook=_unique) if len(raw)<=2097152 else {}
             value=callback(args,event)
-            if args.follow_binding and (args.directory/".zstack/t3-chat").is_dir():
+            if (args.follow_binding or args.provider=="antigravity") and (args.directory/".zstack/t3-chat").is_dir():
                 try:
                     from examples.t3_chat import managed_feedback
                     value=managed_feedback(args,event,value)
