@@ -119,7 +119,7 @@ class ChatTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             t3_research.render(["p"], "local", "high", desk="desk", default_projects=["p"])
 
-    def test_old_and_new_chats_open_without_a_phrase_only_after_registration(self):
+    def test_foreground_owns_old_and_new_chats_only_after_registration(self):
         self.question("old", "哪一条站得住？")
         manual = self.current()
         self.assertNotIn("defaultProjects", self.scope["chat"])
@@ -134,10 +134,10 @@ class ChatTests(unittest.TestCase):
                 turn = self.current(name)
                 line = self.submit(name)
                 self.assertIn(" open " + turn.opening_ticket, line)
-                self.assertIn(" local " + turn.request[:20], line)
+                self.assertIn("当前对话是唯一主控", line)
+                self.assertNotIn(" local ", line)
                 self.assertNotIn(turn.question, line)
-                self.assertEqual(self.stop(name)["decision"], "block")
-                self.assertIn(" open " + turn.opening_ticket, self.stop(name)["reason"])
+                self.assertEqual(self.stop(name), {})
                 self.assertEqual(self.stop(name, active=True), {})
             cli.assert_not_called()
         self.assertEqual(list(self.inbox.iterdir()), [])
@@ -166,24 +166,78 @@ class ChatTests(unittest.TestCase):
         self.question("other", "拿两组记录重新判断", name="other")
         self.assertTrue(self.current("other").automatic)
 
-    def test_stop_respects_early_local_receipt_among_many_commands_and_new_questions(self):
+    def test_foreground_does_not_repeat_a_tool_answer_or_trust_a_legacy_local_receipt(self):
         self.enable()
-        self.question("one", "单查")
         turn = self.current()
-        receipt = chat.execute(self.home, self.project, "main", "codex-main", "local", turn.request[:20])
-        for bad in [dict(receipt, handled="old"), dict(receipt, status="answered"), [receipt], "junk"]:
-            self.output(turn, bad)
-        self.output(turn, receipt, status="failed")
-        self.assertEqual(self.stop()["decision"], "block")
-        self.output(turn, receipt)
-        for i in range(12):
-            self.output(turn, i)
+        self.output(turn, {"answer": "done"})
         self.assertEqual(self.stop(), {})
+        receipt = chat.execute(self.home, self.project, "main", "codex-main", "local", turn.request[:20])
+        self.output(turn, receipt)
+        with self.db as db:
+            db.execute(f"INSERT INTO {P}turn_items VALUES('main','m1',3,'subagent','running',?)",
+                       (json.dumps(dict(origin="provider_native", driver="codex")),))
+        self.assertIn("在途", self.stop()["reason"])
         self.assertEqual(list(self.inbox.iterdir()), [])
-        self.question("two", "单查")
-        self.output(self.current(), receipt)
-        self.assertTrue(self.current().automatic)
-        self.assertEqual(self.stop()["decision"], "block")
+
+    def test_foreground_invalidates_legacy_open_ticket_and_pending_marker(self):
+        from dataclasses import replace
+        self.enable()
+        turn = self.current()
+        old = replace(turn, foreground=False)
+        self.assertNotEqual(old.opening_ticket, turn.opening_ticket)
+        with patch.object(chat, "invoke") as cli, chat.request(self.project, old, "open"):
+            marker, = self.inbox.iterdir()
+            chat.deliver(self.home, self.scope, "p", marker)
+            with self.assertRaises(ValueError):
+                chat.execute(self.home, self.project, "main", "codex-main", "open", old.opening_ticket)
+            cli.assert_not_called()
+
+    def test_foreground_checks_current_native_evidence_and_does_not_reissue_work(self):
+        self.enable()
+        def add(ordinal, status, result="", origin="provider_native", kind="subagent"):
+            payload = dict(driver="codex", origin=origin, childThreadId="child", result=result)
+            with self.db as db:
+                db.execute(f"INSERT INTO {P}turn_items VALUES('main','m1',?,?,?,?)",
+                           (ordinal, kind, status, json.dumps(payload)))
+        with patch.object(chat, "invoke") as cli:
+            add(1, "completed", "unrelated", origin="remote")
+            self.assertFalse(self.stop())
+            add(2, "completed", "private finding")
+            self.assertEqual(chat.foreground_progress(self.db, "main", self.current()), "reported")
+            self.assertFalse(self.stop())
+            self.assertNotIn("private finding", str(self.stop()))
+            add(3, "completed")
+            self.assertIn("未见完整", self.stop()["reason"])
+            add(4, "running")
+            self.assertIn("在途", self.stop()["reason"])
+            self.assertNotIn(" open ", str(self.stop()))
+            self.assertFalse(self.stop(active=True))
+            add(5, "running", kind="command_execution")
+            self.assertFalse(self.stop())
+            with self.db as db:
+                db.execute(f"UPDATE {P}turn_items SET status='completed' WHERE ordinal IN (4,5)")
+                item = dict(messageId="steer", threadId="main", runId="m1", ordinal=6,
+                            type="user_message", status="completed", inputIntent="steer",
+                            creationSource="web", createdBy="user")
+                db.execute(f"INSERT INTO {P}turn_items VALUES('main','m1',6,'user_message','completed',?)",
+                           (json.dumps(item),))
+                db.execute(f"INSERT INTO {P}messages VALUES('main','m1','steer','user',0,?)",
+                           (json.dumps(dict(item, id="steer", text="就到这里", role="user", streaming=False)),))
+            self.assertEqual(self.current().question, "就到这里")
+            self.assertFalse(self.stop())
+            cli.assert_not_called()
+
+    def test_active_study_retains_owner_after_upgrade(self):
+        self.enable()
+        self.insert_run(self.current())
+        self.ready()
+        self.question("follow", "改一下限制")
+        self.assertIn("复述上文", self.submit())
+        line = self.submit()
+        self.assertNotIn("唯一主控", line)
+        self.assertIn(" next ", line)
+        self.assertIn(" leave ", line)
+        self.assertNotIn(" open ", line)
 
     def test_auto_dispatch_duplicate_and_policy_downgrade(self):
         self.enable()
@@ -247,6 +301,22 @@ class ChatTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             chat.execute(self.home, self.project, "main", "codex-main", "manual", turn.opening_ticket)
         self.assertEqual(list(self.inbox.iterdir()), [])
+
+        # Local replies still require a current receipt while a legacy study is open.
+        self.question("one", "单查")
+        turn = self.current()
+        receipt = chat.execute(self.home, self.project, "main", "codex-main", "local", turn.request[:20])
+        for bad in [dict(receipt, handled="old"), dict(receipt, status="answered"), [receipt], "junk"]:
+            self.output(turn, bad)
+        self.output(turn, receipt, status="failed")
+        self.assertEqual(self.stop()["decision"], "block")
+        self.output(turn, receipt)
+        for i in range(12):
+            self.output(turn, i)
+        self.assertEqual(self.stop(), {})
+        self.question("two", "单查")
+        self.output(self.current(), receipt)
+        self.assertEqual(self.stop()["decision"], "block")
 
     def test_ineligible_messages_never_get_an_automatic_route_or_nag(self):
         self.enable()
@@ -519,7 +589,8 @@ class ChatTests(unittest.TestCase):
         self.output(self.current(), "ok")
         result = after()["hookSpecificOutput"]
         self.assertEqual(result["hookEventName"], "PostToolUse")
-        self.assertIn(" open ", result["additionalContext"])
+        self.assertNotIn(" open ", result["additionalContext"])
+        self.assertIn("独立依据", result["additionalContext"])
         self.output(self.current(), "more")
         self.assertFalse(after())
         with self.db as db:
@@ -530,7 +601,7 @@ class ChatTests(unittest.TestCase):
         self.question("new", "不转交")
         turn = self.current()
         self.output(turn, chat.operation(self.db, turn, "local", None) | dict(handled=turn.request))
-        self.assertFalse(after())
+        self.assertNotIn(" open ", str(after()))
         self.question("running", "another question")
         self.insert_run(self.current())
         self.output(self.current(), "ok")
@@ -865,7 +936,7 @@ class ChatTests(unittest.TestCase):
         self.assertNotIn("defaultProjects", definition.read_text("utf8"))
         definition.write_bytes(stage.read_bytes())
         self.assertEqual(result.stdout.decode().strip(), t3_research.chat_name(chat.load_scope(home)))
-        self.assertIn("research-chat local ", hint())
+        self.assertIn("当前对话是唯一主控", hint())
         tool = json.loads((d.root/".codex/hooks.json").read_bytes())["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
         with sqlite3.connect(d.t3) as logs:
             logs.execute(f"INSERT INTO {P}turn_items VALUES('main','r',1,'command_execution','completed',?)",
@@ -877,7 +948,7 @@ class ChatTests(unittest.TestCase):
                                 timeout=15, capture_output=True, check=True)
         output = json.loads(result.stdout)["hookSpecificOutput"]
         self.assertEqual(output["hookEventName"], "PostToolUse")
-        self.assertIn("research-chat open ", output["additionalContext"])
+        self.assertIn("独立依据", output["additionalContext"])
         self.assertNotIn(prompt, output["additionalContext"])
         stop = json.loads((d.root/".codex/hooks.json").read_bytes())["hooks"]["Stop"][0]["hooks"][0]["command"]
         for active in (False, True):
@@ -885,11 +956,7 @@ class ChatTests(unittest.TestCase):
             result = subprocess.run(stop, shell=True, input=json.dumps(event).encode(), env=d.env, cwd=d.root,
                                     timeout=15, capture_output=True, check=True)
             feedback = json.loads(result.stdout)
-            if active:
-                self.assertEqual(feedback, {})
-            else:
-                self.assertEqual(feedback["decision"], "block")
-                self.assertIn("research-chat open ", feedback["reason"])
+            self.assertEqual(feedback, {})
         self.assertEqual(list((d.root/".zstack/t3-chat").iterdir()), [])
         (d.root/".zstack/t3-chat").rmdir()
         self.assertNotIn("research-chat", hint())

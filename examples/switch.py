@@ -77,6 +77,7 @@ _RESEARCH_0_10_9 = "36a6f00b844c9ef797576246d1bb9bae853cfc4a5426e00df70de555d8ce
 _RESEARCH_0_10_11 = "0d1eb8f4990d42ad3b35738b978ca41356435022f5cb51f8c6226dc7a875d0c3"  # also 0.10.10
 _RESEARCH_0_10_12 = "ee4bf150749637e0ed939fb58ac7e2d4ec873852921911e86f99cb37b1e28a0d"
 _RESEARCH_0_10_13 = "c7c6c508f3c7f122e8e4b31e2b0af5181024eac2ce2cf8c3b010eaec4b3719e4"
+_RESEARCH_0_11_2 = "91d1899eb8c2dccd73cfd47520a46a910575a0780ee27e15c9aa0b4bd635fa9b"
 _LAUNCHER_10_8 = "89626e8e3391b4c752682f5c778b05123429ceac385167df25758896bd8addce"
 SOURCE = Path(__file__).resolve().parents[1] / "skills/z-mode"
 
@@ -93,7 +94,7 @@ def _guide_plan(entry, prefix):
         if (prior.replace(b"<PSTACK_DIR>", prefix.encode()) != old or
                 sha256(prior).hexdigest() not in (_RESEARCH_10_5, _RESEARCH_10_6, _RESEARCH_10_7,
                                                   _RESEARCH_10_8, _RESEARCH_0_10_9, _RESEARCH_0_10_11,
-                                                  _RESEARCH_0_10_12, _RESEARCH_0_10_13)):
+                                                  _RESEARCH_0_10_12, _RESEARCH_0_10_13, _RESEARCH_0_11_2)):
             raise ValueError("unexpected research guide: " + str(path))
     return path, data, old
 

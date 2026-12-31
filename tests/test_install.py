@@ -258,7 +258,7 @@ class InstallTests(unittest.TestCase):
             self.assertIn("(references/research.md)", guards)
             guide = (folder / "references/research.md").read_text(encoding="utf-8")
             for name in ("principle-model-the-domain", "principle-explain-the-number",
-                         "principle-attack-the-premise", "figure-it-out", "show-me-your-work"):
+                         "principle-attack-the-premise", "figure-it-out", "swarm", "show-me-your-work"):
                 path = mode.parent / name / "SKILL.md"
                 self.assertIn(path.as_posix(), guide)
                 self.assertTrue(path.is_file())
@@ -779,6 +779,17 @@ class InstallTests(unittest.TestCase):
         self.assertIn("new-playbook", self.install(root=repo, success=False))
         for path, data in originals.items():
             self.assertEqual((self.home / ".pstack" / path.relative_to(vendor)).read_bytes(), data)
+
+    def test_continuation_requires_a_local_route_and_its_sources(self):
+        _, originals = install.local_files()
+        sources = {name: (install.SKILL / name).read_bytes() for name in install.SKILL_FILES}
+        host = sources["harness-t3.md"]
+        for broken in (host.replace(b"/`autopilot-stack`", b""),
+                       host.replace(b"(references/research.md)", b"(#local-finish)")):
+            with self.assertRaises(ValueError):
+                install.check_routes({**sources, "harness-t3.md": broken}, originals)
+        with self.assertRaises(ValueError):
+            install.check_routes(sources, {k: v for k, v in originals.items() if k != "skills/swarm/SKILL.md"})
 
     def test_routes_allow_prose_containing_previously_reserved_words(self):
         _, originals = install.local_files()

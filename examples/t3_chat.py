@@ -81,6 +81,11 @@ class Turn:
     # of the message whose cancellation receipt we are still awaiting.
     automatic: bool = field(compare=False)
     prompt: str = field(default="", repr=False)
+    foreground: bool = field(default=False, compare=False)
+
+    @property
+    def opening_mode(self):
+        return "explicit-background" if self.foreground else "default"
 
     @property
     def key(self):
@@ -89,7 +94,7 @@ class Turn:
     @property
     def opening_ticket(self):
         if self.automatic:
-            return digest(self.workflow, self.request, "default")[:20]
+            return digest(self.workflow, self.request, self.opening_mode)[:20]
         return self.request[:20]
 
     @property
@@ -171,9 +176,10 @@ def current(db, scope, directory, thread, session, *, ending=False, provider="co
         ) LIMIT 1""", (thread, run)).fetchone()
     parsed = parse_question(question, env, thread)
     prompt, authored = parsed if parsed else (question, "")
+    automatic = default_open(db, scope, directory, project, prefix)
     return Turn(project, prefix, request, authored.strip(), t3_research.chat_name(scope), run,
-                not extra and parsed is not None, default_open(db, scope, directory, project, prefix),
-                prompt.strip())
+                not extra and parsed is not None, automatic, prompt.strip(),
+                foreground=automatic and provider == "codex")
 
 
 def decode(raw):
@@ -370,7 +376,7 @@ def marker_name(turn, action, run, selection=""):
     # cancellation must not follow the chat into a replacement study.
     target = None if not run else (run.id, run.detail if action == "next" else None)
     if action == "open" and turn.automatic:
-        target = "default"
+        target = turn.opening_mode
     if selection:
         if action not in ("open", "next"):
             raise ValueError("cannot select text for a control operation")
@@ -611,7 +617,67 @@ def launcher(home, thread, session, turn, provider, standalone):
     return lambda *args: command(*args, *options)
 
 
-def hint(turn, run, *, stopping, after_tool=False, launch=command):
+def foreground_progress(db, thread, turn):
+    """Observe this input's native work, not its subject or the quality of its answer."""
+    rows = db.execute("""
+        SELECT status,
+               length(trim(json_extract(payload_json,'$.childThreadId')))>0,
+               json_type(payload_json,'$.result')='text' AND
+               length(trim(json_extract(payload_json,'$.result')))>0
+        FROM orchestration_v2_projection_turn_items
+        WHERE thread_id=? AND run_id=? AND ordinal > COALESCE((
+            SELECT max(ordinal) FROM orchestration_v2_projection_turn_items
+            WHERE thread_id=? AND run_id=? AND type='user_message'),0)
+        AND type='subagent' AND json_extract(payload_json,'$.origin')='provider_native'
+        AND json_extract(payload_json,'$.driver')='codex'
+        """, (thread, turn.run, thread, turn.run))
+    state = "quiet"
+    for status, child, report in rows:
+        if status in ("running", "waiting", "pending", "queued", "preparing", "starting"):
+            return "pending"
+        elif status != "completed" or not child or not report:
+            state = "unconfirmed"
+        elif state != "unconfirmed":
+            state = "reported"
+    return state
+
+
+def foreground_hint(turn, launch, *, stopping, after_tool, progress):
+    """One conversation owns the decision. Only an explicit request starts a separate study."""
+    if stopping:
+        if progress in ("quiet", "reported"):
+            return {}
+        check = {
+            "pending": "本轮助手仍在途。等待并核实回报；叫停或撤回先停止本次工作，未核实不得称已停。",
+            "unconfirmed": "本轮有助手未见完整回报。核对原任务，保留缺口，不盲目重派。",
+        }[progress]
+        return {"decision": "block", "reason": check +
+                "目标未达且还有获准、能改变选择的行动就继续。已完成、单查、受阻或撤回就收束。勿重复答复或发题。"}
+    if after_tool:
+        if progress in ("pending", "reported"):
+            return {}
+        line = ("先确认有没有能推翻初判的独立依据。需要且获准就尽早交给同机只读助手，"
+                "你同时查另一条。已有负责人先核进度，单查和无独立增量不派。")
+    else:
+        line = (
+            "当前对话是唯一主控，直接使用这里已有的上下文。复述、解释和单查直接答，不转交。"
+            "研究先定要决定什么、什么证据会改判。找出最能推翻初判的独立核查，"
+            "在亲自查完前，按有效授权用同机 Codex 原生只读助手负责；你同时查另一依据。"
+            "任务书自足，给必要前提、材料范围和验收条件，不给倾向；无独立增量或已有同项在途不重复派。"
+            "核回报与原件，裁决分歧。改题沿用有效证据和负责人，只重核受影响项。"
+            "方案被否且目标未达时，主动做能区分解释的下一步，直到达标、再查无益、需用户取舍或确有阻塞。"
+            "工具通知返回后接着做；不声称能在会话结束后自行唤醒。叫停立即停止相关工作并核实，不再续派。"
+            "原生助手需要独立的有效授权，未获准就由主控在范围内完成。本提示不授予权限。禁止越权、跨机、换供应商；不转交秘密、附件、来源不明内容或写入执行要求。"
+            "仅本轮不转交不改变以后。明确要求本对话以后退出默认研究时用 "
+            + launch("manual", turn.opening_ticket)
+            + " 。仅用户明确要求另开后台只读研究工作流时用 " + launch("open", turn.opening_ticket)
+            + " 。普通研究和持续追问均在此处完成。后台只交本轮自足的只读原文，混合请求用 --only 选唯一连续片段，"
+            "不够安全完整就不转。核对本轮 receipt 的 runId 和轮次后才能称后台已接件，未确认不重发。")
+    return {"hookSpecificOutput": {"hookEventName": "PostToolUse" if after_tool else "UserPromptSubmit",
+                                   "additionalContext": line}}
+
+
+def hint(turn, run, *, stopping, after_tool=False, launch=command, progress="quiet"):
     command = launch
     ticket = turn.request[:20]
     if run and run.finished:
@@ -619,6 +685,8 @@ def hint(turn, run, *, stopping, after_tool=False, launch=command):
     if not run:
         if not turn.transferable:
             return {}
+        if turn.foreground:
+            return foreground_hint(turn, launch, stopping=stopping, after_tool=after_tool, progress=progress)
         if turn.automatic:
             line = ("本项目已授权默认持续研究。先分清本轮要做的判断和执行。"
                     "依据项目材料作判断、核实争议或解释证据，在自行取证或动笔前先执行 "
@@ -637,7 +705,7 @@ def hint(turn, run, *, stopping, after_tool=False, launch=command):
                 + " 。工作流进度用 " + command("status", run.control) + " 。")
         if turn.transferable:
             line += ("研究追问、补充条件、纠正和改题，在自行核查或执行前先执行 " + command("next", ticket)
-                     + " 。无关单查、概念解释、闲聊、纯执行及不应转交的输入用 "
+                     + " 。复述上文、单查、概念解释、闲聊、纯执行及不应转交的输入用 "
                      + command("local", ticket) + " 留在此处。")
     if turn.transferable:
         line += (" 判断决定后续修改时，先用上述研究命令，末尾加 --only 和安全引用的本轮用户原文中连续、唯一的只读问题，"
@@ -733,17 +801,28 @@ def hook(home, event, *, stopping, standalone=False):
                          (session, provider)).fetchall()
         if len(ids) != 1:
             return {}
-        turn = current(db, scope, directory, ids[0][0], session, ending=stopping, provider=provider)
+        thread = ids[0][0]
+        turn = current(db, scope, directory, thread, session, provider=provider)
         if name == "UserPromptSubmit" and not matches_prompt(event["prompt"], turn.prompt, gemini):
             return {}
         if after_tool and not first_tool(db, ids[0][0], turn.run):
             return {}
         run = lookup(db, turn)
+        # Only the foreground Stop check may inspect outstanding native tasks.
+        # An open approval, another tool or a stale owner still suppresses it.
+        if stopping and not active_user_input(db, thread, ending=True, provider=provider,
+                                              check_native=turn.foreground and not run):
+            return {}
         if gemini and event.get("invocationNum", 0) != 0:
             return {}
-        if (after_tool or stopping) and not needs_reminder(db, ids[0][0], turn, run):
-            return {}
+        progress = "quiet"
+        if after_tool or stopping:
+            if turn.foreground and not run:
+                progress = foreground_progress(db, ids[0][0], turn)
+            elif not needs_reminder(db, ids[0][0], turn, run):
+                return {}
         result = hint(turn, run, stopping=stopping, after_tool=after_tool,
+                      progress=progress,
                       launch=launcher(home, ids[0][0], session, turn, provider, standalone))
         if gemini and result:
             line = result["hookSpecificOutput"]["additionalContext"]

@@ -456,7 +456,7 @@ def callback_input(db, parent, provider, raw):
     return origin, ordinal
 
 
-def active_user_input(db, parent, *, ending, provider="codex", collecting=False):
+def active_user_input(db, parent, *, ending, provider="codex", collecting=False, check_native=False):
     """For callbacks without a user prompt. At Stop also check outstanding work."""
     from .observe import _columns
     current = _current_input(db, parent, provider, require_complete=True)
@@ -483,7 +483,10 @@ def active_user_input(db, parent, *, ending, provider="codex", collecting=False)
     if db.execute("""SELECT 1 FROM orchestration_v2_projection_turn_items
                      WHERE thread_id=? AND run_id=? AND type NOT IN ('assistant_message','reasoning','hook')
                      AND status IN ('queued','preparing','starting','pending','running','waiting')
-                     LIMIT 1""",(parent,run)).fetchone():
+                     AND NOT (? AND type='subagent'
+                              AND json_extract(payload_json,'$.origin') IS 'provider_native'
+                              AND json_extract(payload_json,'$.driver') IS 'codex')
+                     LIMIT 1""",(parent,run,check_native)).fetchone():
         return None
     return run, ordinal, text.strip()
 

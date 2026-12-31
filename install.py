@@ -303,8 +303,13 @@ def check_routes(sources, originals):
     skip = set(re.findall(r"`([\w-]+)`", host.partition("| 跳过剧本 |")[2].split("\n")[0]))
     books = {Path(path).stem: data for path, data in originals.items()
              if path.startswith(f"{root}/playbooks/") and path.endswith(".md")}
-    routes = set(books) | skip | {"opening-a-pr"}
-    if not titles or not books or titles != routes or not books.keys().isdisjoint(skip):
+    adapted = re.findall(r"^\| (.+?) \| \[[^]]+\]\(references/research\.md\) \|$", host, re.M)
+    continuation = {"autonomous-run", "autopilot-full", "autopilot-stack"}
+    if len(adapted) != 1 or set(re.findall(r"`([\w-]+)`", adapted[0])) != continuation:
+        raise ValueError("请核对长任务的本机接续映射")
+    routes = set(books) | skip | continuation | {"opening-a-pr"}
+    if (not titles or not books or titles != routes or skip & continuation
+            or not books.keys().isdisjoint(skip | continuation)):
         raise ValueError(f"剧本索引与本机落点不符，未匹配 {sorted(titles ^ routes)}，重叠 {sorted(books.keys() & skip)}")
     mapping = re.findall(r"^\| `Opening a PR` \| \[[^]]+\]\(#local-finish\) \|$", host, re.M)
     if len(mapping) != 1 or any(body.count(b"Run **Opening a PR**") != body.count(b"**Opening a PR**")
@@ -330,7 +335,7 @@ def check_routes(sources, originals):
             target = link + "README.md" if link.endswith("/") else link
             required.add(posixpath.normpath(posixpath.join(posixpath.dirname(path), target)))
         for book in re.findall(r"`playbooks/([\w-]+)\.md`", doc):
-            if book not in skip:
+            if book not in skip | continuation:
                 required.add(f"{root}/playbooks/{book}.md")
     if required - originals.keys():
         raise ValueError(f"缺少引用的 pstack 原件 {sorted(required - originals.keys())}")

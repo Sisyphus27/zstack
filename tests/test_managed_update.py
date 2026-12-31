@@ -206,13 +206,19 @@ class ManagedUpdateTests(unittest.TestCase):
         self.assertEqual(list(inbox.iterdir()), [])
 
     def test_preserve_chat_opt_out_on_0_11_1_upgrade(self):
-        before = (prior_codex(True, "0.11.1") + "\n").encode()
+        self.check_chat_opt_out("0.11.1")
+
+    def test_preserve_chat_opt_out_on_0_11_2_upgrade(self):
+        self.check_chat_opt_out("0.11.2")
+
+    def check_chat_opt_out(self, version):
+        before = (prior_codex(True, version) + "\n").encode()
         self.agents.write_bytes(before)
         inbox = self.root / ".zstack/t3-chat"
         inbox.mkdir()
         manual = inbox / ("zc-" + "a" * 64 + "-manual")
         manual.touch()
-        self.check_managed_upgrade("0.11.1")
+        self.check_managed_upgrade(version)
         self.assertEqual(self.agents.read_bytes(), before)
         self.assertEqual(manual.read_bytes(), b"")
 
