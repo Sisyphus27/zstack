@@ -45,9 +45,29 @@ def registered(home, projects):
 
 def chat_name(scope):
     # A stale loaded definition must not receive a new project's question.
+    if "_pinned" in scope:
+        return scope["_pinned"]
     config = json.dumps(scope, sort_keys=True).encode()
     source = template_text().encode()
     return "zstack-research-" + hashlib.sha256(config + source).hexdigest()[:24]
+
+
+def previous_name(text, expected):
+    """Only the exact previous v6 source, bound to the same current operator scope."""
+    binding = next(line for line in expected.splitlines() if line.startswith("const scope = "))
+    if binding not in text:
+        raise ValueError("project or workflow changed")
+    original = text.replace(binding, "const scope = /* operator binding */ null;", 1)
+    source = re.sub(r'^workflow\("zstack-research-[0-9a-f]{24}",', 'workflow("zstack-research",',
+                    original, count=1, flags=re.M)
+    # 60c324c8. Reconstruct the workflow name too, not just its binding.
+    if hashlib.sha256(source.encode()).hexdigest() != "970f2e56dde1bcba65e328e7d26aff69b9105f97e0cf0004a8c918ddc60b3b21":
+        raise ValueError("project or workflow changed")
+    config = binding.removeprefix("const scope = ").removesuffix(";")
+    name = "zstack-research-" + hashlib.sha256((config + source).encode()).hexdigest()[:24]
+    if source.replace('workflow("zstack-research",', 'workflow("' + name + '",') != original:
+        raise ValueError("project or workflow changed")
+    return name
 
 
 def template_text():

@@ -18,15 +18,16 @@ from zstack.runtime import apply
 _RELEASES={"10.3.1":"a96157f", "10.4.0":"68ba7a6", "10.4.1":"1dc416c", "10.5.0":"4fef676",
            "10.6.0":"8f08d18", "10.7.0":"0080c90", "10.8.0":"d04659e", "10.8.1":"eb6c1da",
            "0.10.9":"37b3c3f", "0.10.10":"731ce75", "0.10.11":"1c25c9e", "0.10.12":"0a95f23",
-           "0.10.13":"9689ef5", "0.11.0":"1a9cdd3", "0.12.0":"98ed1db", "0.11.1":"d6902fd", "0.11.2":"0f4cdb7"}
-_UNCHANGED_RULES = ("0.11.0", "0.12.0", "0.11.1", "0.11.2")
+           "0.10.13":"9689ef5", "0.11.0":"1a9cdd3", "0.12.0":"98ed1db", "0.11.1":"d6902fd", "0.11.2":"0f4cdb7",
+           "0.11.3":"60c324c8"}
+_LEAD_RULES = ("0.11.0", "0.12.0", "0.11.1", "0.11.2", "0.11.3")
 
 
 def prior_codex(windows, version="0.10.12"):
     """Released Codex paragraphs are matched byte for byte."""
     base = instructions(windows).rstrip("\n")
-    if version in _UNCHANGED_RULES:
-        return instructions(windows, codex=True).rstrip("\n")
+    if version in _LEAD_RULES:
+        return base.removesuffix(upgrade.END) + upgrade._CODEX_0_11_3 + "\n" + upgrade.END
     if version == "0.10.13":
         return base.removesuffix(upgrade.END) + (
             "主控负责研究取舍和最终交付。先定要解决的选择、改判依据和分工。"
@@ -198,6 +199,14 @@ class MigrationTests(unittest.TestCase):
     def test_0_11_1_upgrade_retry_and_rollback(self):
         self.check_upgrade("0.11.1", rollback=True)
 
+    def test_0_11_3_upgrade_retry_and_rollback(self):
+        # Digest from the unmodified 0.11.3 Windows installation.
+        import hashlib
+        raw = (prior_codex(True, "0.11.3") + "\n").encode()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),
+                         "f1088ff5b84912259c8f12b54085e0b707f64b28d4b57eae559023eea3545eb4")
+        self.check_upgrade("0.11.3", rollback=True)
+
     def test_do_not_restore_removed_codex_policy_on_current_runtime(self):
         self.migrate()
         self.agents.write_bytes(self.rules(instructions(False).rstrip("\n")))
@@ -213,7 +222,7 @@ class MigrationTests(unittest.TestCase):
             for name,data in dict(code,**{"project.json":self.seed}).items():
                 z.writestr(name,data)
         self.settings.write_text(json.dumps(dict(self.meta,capture="local-v1")),encoding="utf-8")
-        codex = version in ("0.10.12", "0.10.13", *_UNCHANGED_RULES)
+        codex = version in ("0.10.12", "0.10.13", *_LEAD_RULES)
         modern = version == "0.10.11" or codex
         heading="## zstack\n" if modern else "## zstack v10.1\n"
         block = instructions(False).rstrip("\n").replace("## zstack\n", heading)
@@ -234,8 +243,8 @@ class MigrationTests(unittest.TestCase):
         result = self.migrate()
         self.assertTrue(result["applied"])
         self.assertEqual((result["previous"], result["target"]), (version, upgrade.__version__))
-        if version in _UNCHANGED_RULES:
-            self.assertEqual(result["changes"], [".zstack/v10.pyz"])
+        if version in _LEAD_RULES:
+            self.assertCountEqual(result["changes"], [".zstack/v10.pyz", "AGENTS.md"])
         with zipfile.ZipFile(self.archive) as z:
             self.assertEqual(z.read("project.json"),self.seed)
         self.assertEqual(read(self.archive,journal=False)["version"],upgrade.__version__)

@@ -25,6 +25,7 @@ from zstack.project import START, END, _checked, _write, instructions, read
 # SHA-256 of the canonical member-name -> content SHA-256 map, excluding only
 # project.json. ZIP timestamps and compression do not identify a release.
 _RELEASES = {
+    "6a12211c7450db484bd83f9d8d68d272e1e06c7da9757abcfdc1ab8d87cb93d4": "0.11.3",  # 60c324c8
     "3e882a4fe07e7e95bf363514c36210375eecbc732fa757a6503317a27dd4f11a": "0.11.2",  # 0f4cdb7
     "f7b5f8d9ecfb6a95d346e9365973b276d54e58ed9aa46009879903079d7983d3": "0.11.1",  # d6902fd
     "ed2458e0ff00d3b14cb31027d929a291f647c10103dca901a148290d06cc2602": "0.12.0",  # 98ed1db
@@ -72,6 +73,15 @@ _CODEX_0_10_13 = (
 )
 
 
+_CODEX_0_11_3 = (
+    "主控负责研究取舍和交付。先看问题、目录和已有证据，定什么能改变选择。"
+    "仅在用户明确且仍有效的授权内，把可独立完成的取证及其受影响的后续交给同机 Codex 原生只读子代理负责，"
+    "让它自选方法，交回原件出处、判断和局限。主控同时查另一依据，核关键原件、裁决分歧，避免包办后再派。"
+    "独立审查另交未参与者，不给倾向。改题保留适用证据与责任，原助手不可用就交接。"
+    "反例推翻方案且目标未达时组织最小区分检验。单查、无独立增量、在途或授权不明不派，撤回即停。本条不授权。"
+)
+
+
 def _legacy(windows):
     py = "py -3" if windows else "python3"
     return "\n".join((START, "## zstack v10",
@@ -91,13 +101,13 @@ def _rules(raw, version, *, codex):
         if (not before.lstrip("\ufeff") or before.endswith("\n")) and (not after or after.startswith(("\n","\r\n"))):
             for windows in (False, True):
                 new = instructions(windows, codex=codex).rstrip("\n")
-                if version in (__version__, "0.11.2", "0.11.1", "0.12.0", "0.11.0"):  # same project blocks, no implied opt-in
+                if version == __version__:
                     expected = (new,)
                 elif version == "10.0.0a5":
                     expected = (_legacy(windows),)
-                elif version in ("0.10.12", "0.10.13"):
+                elif version in ("0.10.12", "0.10.13", "0.11.0", "0.12.0", "0.11.1", "0.11.2", "0.11.3"):
                     base = instructions(windows).rstrip("\n")
-                    policy = _CODEX_0_10_12 if version == "0.10.12" else _CODEX_0_10_13
+                    policy = {"0.10.12": _CODEX_0_10_12, "0.10.13": _CODEX_0_10_13}.get(version, _CODEX_0_11_3)
                     expected = (base.removesuffix(END) + policy + "\n" + END if codex else base,)
                 else:
                     base = instructions(windows).rstrip("\n")

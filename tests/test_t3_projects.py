@@ -98,6 +98,27 @@ class ProjectTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             chat.scope_for(self.home, new)
 
+    def test_previous_registration_and_definition_are_not_rewritten(self):
+        try:
+            prior = subprocess.check_output(["git", "show", "60c324c8:examples/t3_research.ts"],
+                                            cwd=Path(__file__).parents[1], stderr=subprocess.PIPE).decode()
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            self.skipTest("release object unavailable")
+        root = self.add("old", self.parent)
+        with patch.object(t3_research, "template_text", return_value=prior):
+            self.assertEqual(self.sync()["old"], "installed_verify_hooks")
+            name = t3_research.chat_name(chat.scope_for(self.home, root))
+        f = chat.project_file(self.home, root)
+        original = f.read_bytes()
+        self.assertEqual(self.sync()["old"], "installed_verify_hooks")
+        self.assertEqual(t3_research.chat_name(chat.scope_for(self.home, root)), name)
+        self.assertEqual(f.read_bytes(), original)
+        self.config["effort"] = "medium"
+        self.assertTrue(self.sync()["old"].startswith("review"))
+        self.config["effort"] = "high"
+        f.write_bytes(original + b"// edit")
+        self.assertTrue(self.sync()["old"].startswith("review"))
+
     def test_deleted_archived_duplicate_and_recycled_ids(self):
         a = self.add("a", self.parent)
         b = self.add("b", self.parent)

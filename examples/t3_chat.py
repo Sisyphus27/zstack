@@ -24,6 +24,7 @@ if __name__ == "__main__":
 from examples import fleet, t3_research
 from zstack.intake import _unique
 from zstack.local_t3 import _open, active_user_input, matches_session, parse_question
+from zstack.project import DIVISION
 
 
 def digest(*values):
@@ -47,7 +48,7 @@ def load_scope(home, file=None):
                                   managed_chat=scope["chat"].get("managed") is True,
                                   default_projects=scope["chat"].get("defaultProjects", ()))
     if text != expected:
-        raise ValueError("project or workflow changed")
+        scope["_pinned"] = t3_research.previous_name(text, expected)
     return scope
 
 
@@ -385,22 +386,30 @@ def marker_name(turn, action, run, selection=""):
     return turn.key + "." + action + "." + digest(turn.workflow, action, target)[:20]
 
 
+def create_marker(path):
+    with path.open("xb") as stream:
+        return os.fstat(stream.fileno())
+
+
+def remove_marker(path, created):
+    try:
+        info = path.lstat()
+        if os.path.samestat(created, info) and not info.st_size and info.st_nlink == 1:
+            path.unlink()
+    except FileNotFoundError:
+        pass
+
+
 @contextmanager
 def request(directory, turn, action, run=None, selection=""):
     # Empty, short-lived control marker. No paths, commands or user text
     # are passed to the operator. T3 owns all durable data and deduplication.
     path = inbox(directory) / marker_name(turn, action, run, selection)
-    with path.open("xb") as stream:
-        created = os.fstat(stream.fileno())
+    created = create_marker(path)
     try:
         yield
     finally:
-        try:
-            info = path.lstat()
-            if os.path.samestat(created, info) and not info.st_size and info.st_nlink == 1:
-                path.unlink()
-        except FileNotFoundError:
-            pass
+        remove_marker(path, created)
 
 
 def marker_id(marker):
@@ -474,7 +483,77 @@ def serve(home):
             time.sleep(.4)
 
 
-def execute(home, directory, thread, session, action, ticket, *, only=None, provider="codex"):
+ROUTES = ("assign", "continue", "audit", "direct", "hold")
+
+
+def parse_plan(command_input, output):
+    """Only a control command can declare intent. Its output never grants authority."""
+    if not isinstance(command_input, str) or not isinstance(output, str) or len(output) > 2048:
+        return {}
+    try:
+        plan = decode(output)
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(plan, dict) or plan.get("status") != "planned":
+        return {}
+    request = plan.get("handled")
+    if (not isinstance(request, str) or not re.fullmatch("[0-9a-f]{64}", request)
+            or plan.get("route") not in ROUTES):
+        return {}
+    # Match the CLI protocol, including the PowerShell -Command wrapper.
+    # Do not interpret user text or command output as a dispatch instruction.
+    words = re.split(r"""[\s"'=]+""", command_input.strip())
+    def values(flag):
+        return [words[i+1] for i, word in enumerate(words[:-1]) if word == flag]
+    if values("route") != [request[:20]] or values("--choice") != [plan["route"]]:
+        return {}
+    if values("--owner") != ([plan["owner"]] if "owner" in plan else []):
+        return {}
+    return plan
+
+
+def route_receipt(db, thread, turn, choice, owner):
+    """Snapshot prior identities before T3 moves a resumed item to a new run."""
+    receipt = dict(status="planned", handled=turn.request, route=choice, channel="foreground")
+    if owner:
+        receipt["owner"] = owner
+    if choice in ("direct", "hold"):
+        return receipt
+    receipt["instruction"] = (
+        "这是前台分工声明。仅有后台研究授权时，不得调用前台助手。"
+        "明确要求后台时按原后台入口处理，已尝试不重发。")
+    rows = db.execute("""
+        SELECT run_id,ordinal,json_extract(payload_json,'$.childThreadId'),
+               json_extract(payload_json,'$.title')
+        FROM orchestration_v2_projection_turn_items
+        WHERE thread_id=? AND type='subagent'
+        AND json_extract(payload_json,'$.origin')='provider_native'
+        AND json_extract(payload_json,'$.driver')='codex'
+        AND json_type(payload_json,'$.childThreadId')='text'
+        LIMIT 65""", (thread,)).fetchall()
+    # A truncated list cannot prove freshness. Avoid dumping unbounded history.
+    if len(rows) > 64:
+        return dict(receipt, prior=None)
+    prior = set()
+    for run, ordinal, child, title in rows:
+        if choice == "continue":
+            if owner and title != owner:
+                continue
+            # Only the declaration immediately preceding this child applies.
+            last = db.execute("""
+                SELECT json_extract(payload_json,'$.input'),json_extract(payload_json,'$.output')
+                FROM orchestration_v2_projection_turn_items
+                WHERE thread_id=? AND run_id=? AND ordinal<? AND (
+                    type='user_message' OR (type='command_execution' AND status='completed'
+                    AND instr(payload_json,'--choice')>0))
+                ORDER BY ordinal DESC LIMIT 1""", (thread, run, ordinal)).fetchone()
+            if last and parse_plan(*last).get("route") == "audit":
+                continue
+        prior.add(digest(thread, child)[:20])
+    return dict(receipt, prior=sorted(prior))
+
+
+def execute(home, directory, thread, session, action, ticket, *, only=None, provider="codex", choice=None, owner=None):
     database = home / "userdata/statev2.sqlite"
     scope = scope_for(home, directory)
     chat_project(scope, directory)
@@ -493,6 +572,12 @@ def execute(home, directory, thread, session, action, ticket, *, only=None, prov
                 raise ValueError("different study")
         elif ticket != (turn.opening_ticket if action in ("open", "manual") else turn.request[:20]):
             raise ValueError("superseded question")
+        if action == "route":
+            if original or not turn.foreground or not turn.transferable or choice not in ROUTES:
+                raise ValueError("not an active foreground decision")
+            if owner is not None and (choice != "continue" or not re.fullmatch(r"/root/[a-z0-9_-]+", owner)):
+                raise ValueError("expected a native continuation target")
+            return route_receipt(db, thread, turn, choice, owner)
         if action == "manual":
             if original or not turn.automatic:
                 raise ValueError("cannot opt out of an active or manual study")
@@ -504,7 +589,7 @@ def execute(home, directory, thread, session, action, ticket, *, only=None, prov
         if action in ("status", "local"):
             return {**instruction, "action": action, "handled": turn.request}
         if isinstance(instruction, dict) and instruction["status"] in ("answered", "needs_context"):
-            return confirmed(turn, thread, original, instruction, selection)
+            return confirmed(db, turn, thread, original, instruction, selection)
     if isinstance(instruction, list):
         with request(directory, turn, action, original, selection):
             instruction = receive(database, scope, directory, thread, session, turn, action, original,
@@ -515,13 +600,20 @@ def execute(home, directory, thread, session, action, ticket, *, only=None, prov
     return instruction
 
 
-def confirmed(turn, thread, run, result, selection):
+def confirmed(db, turn, thread, run, result, selection):
     """Use the same read transaction that verified current(), lookup() and reply()."""
     if (not run or run.finished or not run.received or run.selection != selection
             or result.get("round") != run.received):
         return {"status": "unconfirmed"}
-    return dict(result, receipt=dict(project=turn.project, thread=thread, workflow=turn.workflow,
-                                     runId=run.id, request=turn.request, round=run.received))
+    ack = dict(result, phase=run.phase(db), receipt=dict(
+        project=turn.project, thread=thread, workflow=turn.workflow,
+        runId=run.id, request=turn.request, round=run.received))
+    if result.get("status") == "answered":
+        ack["instruction"] = (
+            "receipt 是本轮回执字段，phase 是同一时点的运行状态。"
+            "核对 runId、轮次和依据即可，无需另查或重发。"
+            "只有 ready_for_question 表示正在等待下一个问题。")
+    return ack
 
 
 def receive(database, scope, directory, thread, session, turn, action, original, selection="", *, provider="codex"):
@@ -581,7 +673,7 @@ def receive(database, scope, directory, thread, session, turn, action, original,
                 collecting = provider == "antigravity" and bool(run.received)
                 result = reply(db, run)
                 if result:
-                    return confirmed(turn, thread, run, result, selection)
+                    return confirmed(db, turn, thread, run, result, selection)
                 if run.finished or run.status == "paused":
                     return {"status": run.status}
                 # T3 also says "waiting" while an agent is doing its work.
@@ -618,66 +710,121 @@ def launcher(home, thread, session, turn, provider, standalone):
 
 
 def foreground_progress(db, thread, turn):
-    """Observe this input's native work, not its subject or the quality of its answer."""
+    return foreground_record(db, thread, turn.run, turn.request)["state"]
+
+
+def foreground_record(db, thread, run, request):
+    """Match a declaration to subsequent native work in this input only."""
+    # A steer supersedes old evidence, but doesn't cancel an outstanding child.
+    pending = db.execute("""
+        SELECT 1 FROM orchestration_v2_projection_turn_items
+        WHERE thread_id=? AND run_id=? AND type='subagent'
+          AND status IN ('running','waiting','pending','queued','preparing','starting')
+          AND json_extract(payload_json,'$.origin')='provider_native'
+          AND json_extract(payload_json,'$.driver')='codex' LIMIT 1""",
+                  (thread, run)).fetchone()
     rows = db.execute("""
-        SELECT status,
-               length(trim(json_extract(payload_json,'$.childThreadId')))>0,
+        SELECT type,status,json_extract(payload_json,'$.childThreadId'),
                json_type(payload_json,'$.result')='text' AND
-               length(trim(json_extract(payload_json,'$.result')))>0
+               length(trim(json_extract(payload_json,'$.result')))>0,
+               json_extract(payload_json,'$.input'),json_extract(payload_json,'$.output')
         FROM orchestration_v2_projection_turn_items
         WHERE thread_id=? AND run_id=? AND ordinal > COALESCE((
             SELECT max(ordinal) FROM orchestration_v2_projection_turn_items
             WHERE thread_id=? AND run_id=? AND type='user_message'),0)
-        AND type='subagent' AND json_extract(payload_json,'$.origin')='provider_native'
-        AND json_extract(payload_json,'$.driver')='codex'
-        """, (thread, turn.run, thread, turn.run))
-    state = "quiet"
-    for status, child, report in rows:
-        if status in ("running", "waiting", "pending", "queued", "preparing", "starting"):
-            return "pending"
-        elif status != "completed" or not child or not report:
-            state = "unconfirmed"
-        elif state != "unconfirmed":
-            state = "reported"
-    return state
+        AND ((type='subagent' AND json_extract(payload_json,'$.origin')='provider_native'
+              AND json_extract(payload_json,'$.driver')='codex')
+          OR (type='command_execution' AND status='completed' AND instr(payload_json,?)>0))
+        ORDER BY ordinal""", (thread, run, thread, run, request))
+    choices = []
+    plan = {}
+    state = "unobserved"
+    unresolved = False
+    failed = False
+    for kind, status, child, report, cmd, output in rows:
+        if kind == "command_execution":
+            declaration = parse_plan(cmd, output)
+            if declaration.get("handled") != request:
+                continue
+            choices.append(declaration["route"])
+            if state == "expected" and declaration == plan:
+                continue
+            unresolved |= state == "expected"
+            plan = declaration
+            state = plan["route"] if plan["route"] in ("direct", "hold") else "expected"
+            continue
+        if status in ("failed", "cancelled", "interrupted", "stopped"):
+            failed = True
+        if status != "completed" or not isinstance(child, str) or not child.strip() or not report:
+            unresolved = True
+        elif plan:
+            prior = plan.get("prior")
+            resume = plan["route"] == "continue"
+            if (not isinstance(prior, list) or (resume and len(prior) != 1)
+                    or (digest(thread, child)[:20] in prior) != resume):
+                unresolved = True
+        state = "reported"
+    if pending:
+        state = "pending"
+    elif failed:
+        state = "failed"
+    elif unresolved:
+        state = "unconfirmed"
+    return dict(choices=choices, state=state)
 
 
 def foreground_hint(turn, launch, *, stopping, after_tool, progress):
     """One conversation owns the decision. Only an explicit request starts a separate study."""
     if stopping:
-        if progress in ("quiet", "reported"):
+        if progress in ("unobserved", "reported", "direct", "hold"):
             return {}
         check = {
+            "failed": "本轮助手失败或已中止，先查原任务回执，勿重派。撤回或叫停立即收束。",
             "pending": "本轮助手仍在途。等待并核实回报；叫停或撤回先停止本次工作，未核实不得称已停。",
-            "unconfirmed": "本轮有助手未见完整回报。核对原任务，保留缺口，不盲目重派。",
+            "unconfirmed": "本轮未见完整回报或负责人身份不符。核对原任务，保留缺口，不盲目重派。",
+            "expected": "本轮已有分工决定，未见对应助手。先查回执，已尝试、受阻或撤回勿重发。仅确认漏办且仍获准时落实。",
         }[progress]
         return {"decision": "block", "reason": check +
                 "目标未达且还有获准、能改变选择的行动就继续。已完成、单查、受阻或撤回就收束。勿重复答复或发题。"}
     if after_tool:
-        if progress in ("pending", "reported"):
+        if progress in ("pending", "reported", "direct", "hold", "failed"):
             return {}
-        line = ("先确认有没有能推翻初判的独立依据。需要且获准就尽早交给同机只读助手，"
-                "你同时查另一条。已有负责人先核进度，单查和无独立增量不派。")
+        if progress == "expected":
+            line = "前台分工仅已声明。先核对在途及前台授权。仅授权后台时不得前台派人。获准且未尝试才落实，主控并查另一条独立依据。"
+        elif progress == "unconfirmed":
+            line = "先核对助手身份及原任务回执。不要重派。"
+        else:
+            line = "先核对入口。要求后台就只走后台，不以原生助手代办。普通前台定位后再核对能否分查独立依据。" + DIVISION
     else:
         line = (
-            "当前对话是唯一主控，直接使用这里已有的上下文。复述、解释和单查直接答，不转交。"
-            "研究先定要决定什么、什么证据会改判。找出最能推翻初判的独立核查，"
-            "在亲自查完前，按有效授权用同机 Codex 原生只读助手负责；你同时查另一依据。"
+            "当前对话是唯一主控。先按用户意图和授权对象选择入口，再判断分工。"
+            "复述、解释和单查直接答。仅本轮不转交不改变以后。明确退出默认研究用 "
+            + launch("manual", turn.opening_ticket)
+            + " 。\n仅用户明确要求另开后台只读研究工作流时，先走后台入口 "
+            + launch("open", turn.opening_ticket)
+            + " 。后台自己分工，跳过下方前台步骤，不声明前台分工，不调用原生助手。"
+            "只交本轮自足的只读原文，混合请求用 --only 选唯一连续片段，不够安全完整就不转。"
+            "核对本轮 receipt 的 runId 和轮次后才能称后台已接件。未确认只查回执，不重发。"
+            "后台授权不延伸至前台助手，更正或后台受阻也一样。"
+            "\n其余研究和持续追问在普通前台完成。先定共同前提和最可能推翻判断的独立核查。" + DIVISION +
+            "完整题面也可能有独立争点。能拆分时在打开资料或核算前交办，不先替助手做完。否则只做必要定位。"
+            "仅前台研究决策先单独运行 " + launch("route", turn.request[:20], "--choice", "选择")
+            + " ，将选择替换为 assign（新负责人）、continue（原人续查受影响项）、audit（新人独立复核）、"
+            "direct（无独立增量或无授权，主控自办）、hold（缺必要条件）。多位原负责人时 continue 追加 --owner 和所续助手的 /root/名称。单查、复述、退出不运行。"
+            "只声明意图，不传材料、不授信、不派人。控制命令不可用也照原授权处理，不重试。"
+            "选分工后立即按有效授权调用同机 Codex 原生只读助手；你同时查另一依据。"
             "任务书自足，给必要前提、材料范围和验收条件，不给倾向；无独立增量或已有同项在途不重复派。"
-            "核回报与原件，裁决分歧。改题沿用有效证据和负责人，只重核受影响项。"
+            "派出后须在起草最终答复前等到实质回报，核对关键原件并裁决分歧。受阻或撤回时说明缺口。"
+            "更正触及原助手核查的依据时，即使只改一处，授权仍有效就用 continue 让原人复核；"
+            "同时核另一依据或对照反事实。仅自己负责的条件变化时沿用助手原证据。原授权限单轮时不得沿用。"
             "方案被否且目标未达时，主动做能区分解释的下一步，直到达标、再查无益、需用户取舍或确有阻塞。"
             "工具通知返回后接着做；不声称能在会话结束后自行唤醒。叫停立即停止相关工作并核实，不再续派。"
-            "原生助手需要独立的有效授权，未获准就由主控在范围内完成。本提示不授予权限。禁止越权、跨机、换供应商；不转交秘密、附件、来源不明内容或写入执行要求。"
-            "仅本轮不转交不改变以后。明确要求本对话以后退出默认研究时用 "
-            + launch("manual", turn.opening_ticket)
-            + " 。仅用户明确要求另开后台只读研究工作流时用 " + launch("open", turn.opening_ticket)
-            + " 。普通研究和持续追问均在此处完成。后台只交本轮自足的只读原文，混合请求用 --only 选唯一连续片段，"
-            "不够安全完整就不转。核对本轮 receipt 的 runId 和轮次后才能称后台已接件，未确认不重发。")
+            "原生助手需要独立的有效授权，未获准就由主控在范围内完成。本提示不授予权限。禁止越权、跨机、换供应商；不转交秘密、附件、来源不明内容或写入执行要求。")
     return {"hookSpecificOutput": {"hookEventName": "PostToolUse" if after_tool else "UserPromptSubmit",
                                    "additionalContext": line}}
 
 
-def hint(turn, run, *, stopping, after_tool=False, launch=command, progress="quiet"):
+def hint(turn, run, *, stopping, after_tool=False, launch=command, progress="unobserved"):
     command = launch
     ticket = turn.request[:20]
     if run and run.finished:
@@ -815,7 +962,7 @@ def hook(home, event, *, stopping, standalone=False):
             return {}
         if gemini and event.get("invocationNum", 0) != 0:
             return {}
-        progress = "quiet"
+        progress = "unobserved"
         if after_tool or stopping:
             if turn.foreground and not run:
                 progress = foreground_progress(db, ids[0][0], turn)
@@ -874,17 +1021,36 @@ def managed_feedback(args, event, existing):
     return {**existing, "hookSpecificOutput": {**original, "additionalContext": message}}
 
 
+def control_result(action, result):
+    """Keep a failed handoff from being mistaken for permission to use another route."""
+    if action == "leave" and result.get("status") == "closed":
+        return dict(result, default_policy=False, instruction=(
+            "原研究已关闭，本对话已转为手动，无需再执行 manual。未经明确要求不重开。"))
+    if ((action in ("open", "next") and result.get("status") == "unconfirmed")
+            or (action == "status" and result.get("status") == "inactive")):
+        return dict(result, instruction=(
+            "只核原运行和回执，不重发。后台授权仅限后台，本题和更正均不得据此改派前台助手。"
+            "未另获前台分工授权时，只能由主控在原范围内自行回答，说明后台未确认。"))
+    return result
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("action", choices=["open", "next", "leave", "status", "local", "manual",
+    cli.add_argument("action", choices=["open", "next", "leave", "status", "local", "manual", "route",
                                         "submit-hook", "tool-hook", "stop-hook", "project-hook",
                                         "template", "host", "dispatch"])
     cli.add_argument("--home", type=Path, help="standalone T3 home of a project hook")
     cli.add_argument("--stop", action="store_true")
     cli.add_argument("--origin", help="active Antigravity callback reference")
     cli.add_argument("ticket", nargs="?")
+    cli.add_argument("--choice", choices=ROUTES)
+    cli.add_argument("--owner", help="native /root/name for an ambiguous continuation")
     cli.add_argument("--only", help="one exact read-only passage of this input, for open/next only")
     args = cli.parse_args()
+    if args.owner is not None and args.choice != "continue":
+        cli.error("--owner requires --choice continue")
+    if (args.action == "route") != (args.choice is not None):
+        cli.error("route requires --choice and only route accepts it")
     if args.only is not None and args.action not in ("open", "next"):
         cli.error("--only requires open or next")
     sys.stdout.reconfigure(encoding="utf8")
@@ -932,7 +1098,7 @@ def main():
                 else:
                     thread, session = os.environ["T3CODE_THREAD_ID"], os.environ["CODEX_THREAD_ID"]
                 out = execute(home, root, thread, session, args.action, args.ticket, only=args.only,
-                              provider="antigravity" if args.origin else "codex")
+                              provider="antigravity" if args.origin else "codex", choice=args.choice, owner=args.owner)
     except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, StopIteration,
             sqlite3.Error, subprocess.SubprocessError, RecursionError) as exc:
         import traceback
@@ -940,7 +1106,11 @@ def main():
         place = next((f.name for f in reversed(trace) if f.filename == __file__), "bridge")
         out = {} if is_hook else {"status": "unconfirmed", "reason": "未证实身份或运行状态。核对原件，不要另开。",
                                    "stage": place, "error": type(exc).__name__}
-    print(json.dumps(out, ensure_ascii=False))
+        if not is_hook and isinstance(exc, OSError):
+            out["errno"] = exc.errno
+            if getattr(exc, "winerror", None) is not None:
+                out["winerror"] = exc.winerror
+    print(json.dumps(control_result(args.action, out), ensure_ascii=False))
     return int(out.get("status") == "unconfirmed")
 
 

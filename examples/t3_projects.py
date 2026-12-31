@@ -17,7 +17,7 @@ if __name__ == "__main__":
 
 from examples import fleet, local_hooks, t3_chat as chat, t3_research
 from examples.bundle import bundle
-from zstack.local_t3 import _open
+from zstack.local_t3 import _current_input, _open
 from zstack.plan import fields, project_key
 from zstack.project import activate, _checked
 
@@ -114,6 +114,11 @@ def install(home, root, project, config, *, apply):
             raise ValueError("existing installation or hooks need review")
     else:
         record = chat.decode(old)
+        if "hooks" in record and record["binding"]["definition"] != expected["definition"]:
+            installed = _checked(path).decode("utf8")
+            t3_research.previous_name(installed, body)
+            body = installed
+            expected["definition"] = chat.digest(body)
         if record.get("binding", record) != expected:
             raise ValueError("registration changed; review required")
         if "hooks" in record:
@@ -165,7 +170,17 @@ def hook_hashes(root):
     return fleet.hooks(root)
 
 
-def audit(home, projects):
+def last_decision(db, thread, prefix):
+    """Read only the latest completed input. Do not infer intent from its text."""
+    row = _current_input(db, thread, "codex", completed=True, require_complete=True)
+    if not row or row[3] != "user":
+        return None
+    run, _, ordinal, _, text = row
+    request = chat.digest(prefix, run, ordinal, text.strip())
+    return chat.foreground_record(db, thread, run, request)
+
+
+def audit(home, projects, *, decisions=False):
     """Per-dialogue facts only. A project or provider note never counts as a study."""
     result = []
     with _open(home / "userdata/statev2.sqlite") as db:
@@ -194,6 +209,8 @@ def audit(home, projects):
                         AND status='completed'""", (rid,)).fetchone()[0]
                 else:
                     item["status"] = "no_run"
+                    if decisions and provider == "codex" and item["default_policy"]:
+                        item["decision"] = last_decision(db, thread, prefix)
                 result.append(item)
     return result
 
@@ -297,7 +314,10 @@ def main():
     cli.add_argument("action", choices=["list", "apply", "watch"])
     cli.add_argument("--home", required=True, type=Path)
     cli.add_argument("--policy", type=Path)
+    cli.add_argument("--decisions", action="store_true", help="include last completed foreground decision")
     args = cli.parse_args()
+    if args.decisions and (args.action != "list" or not args.policy):
+        cli.error("--decisions requires list and --policy")
     home = absolute(args.home)
     absolute(home / "userdata")
     if args.policy is None:
@@ -311,7 +331,7 @@ def main():
     if args.action == "list":
         report, owners, shared = reconcile(home, settings(home, file))
         print(json.dumps(dict(projects=report, folders=inventory(home),
-                              dialogs=audit(home, {**shared, **owners})), ensure_ascii=False))
+                              dialogs=audit(home, {**shared, **owners}, decisions=args.decisions)), ensure_ascii=False))
     else:
         watch(home, file, once=args.action == "apply")
 

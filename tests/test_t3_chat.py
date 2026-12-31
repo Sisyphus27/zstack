@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from examples import fleet, t3_chat as chat, t3_research
+from examples import fleet, t3_chat as chat, t3_projects, t3_research
 
 
 P = "orchestration_v2_projection_"
@@ -93,10 +93,15 @@ class ChatTests(unittest.TestCase):
         return chat.hook(self.home, event, stopping=True)
 
     def output(self, turn, value, status="completed"):
+        payload = dict(output=json.dumps(value))
+        if isinstance(value, dict) and value.get("status") == "planned":
+            payload["input"] = chat.command("route", turn.request[:20], "--choice", value["route"])
+            if value.get("owner"):
+                payload["input"] += " --owner " + value["owner"]
         with self.db as db:
             db.execute(f"""INSERT INTO {P}turn_items VALUES('main',?,
                 (SELECT COUNT(*)+1 FROM {P}turn_items),'command_execution',?,?)""",
-                       (turn.run, status, json.dumps(dict(output=json.dumps(value)))))
+                       (turn.run, status, json.dumps(payload)))
 
     def test_exact_default_selection_preserves_manual_and_excludes_desk(self):
         other = self.home.parent / "other"
@@ -192,6 +197,223 @@ class ChatTests(unittest.TestCase):
                 chat.execute(self.home, self.project, "main", "codex-main", "open", old.opening_ticket)
             cli.assert_not_called()
 
+    def plan(self, choice, owner=None):
+        return chat.execute(self.home, self.project, "main", "codex-main", "route",
+                            self.current().request[:20], choice=choice, owner=owner)
+
+    def native(self, child):
+        row = dict(driver="codex", origin="provider_native", childThreadId=child,
+                   title="/root/" + child, result="evidence")
+        with self.db as db:
+            db.execute(f"""INSERT INTO {P}turn_items VALUES('main',?,
+                (SELECT COUNT(*)+1 FROM {P}turn_items),'subagent','completed',?)""",
+                       (self.current().run, json.dumps(row)))
+
+    def test_route_never_dispatches_or_opens_a_study(self):
+        with self.assertRaises(ValueError):
+            self.plan("assign")
+        self.enable()
+        with patch.object(chat, "invoke") as cli:
+            self.assertIn(" route " + self.current().request[:20], self.submit())
+            with self.assertRaises(ValueError):
+                self.plan("anything")
+            for choice in ("direct", "hold", "assign", "audit", "continue"):
+                self.question(choice, "inspect material")
+                receipt = self.plan(choice)
+                self.assertNotIn("material", str(receipt))
+                self.output(self.current(), receipt)
+                if choice in ("direct", "hold"):
+                    self.assertFalse(self.stop())
+                else:
+                    self.assertIn("未见对应助手", self.stop()["reason"])
+                    self.assertFalse(self.stop(active=True))
+            self.insert_run(self.current())
+            with self.assertRaises(ValueError):
+                self.plan("assign")
+            cli.assert_not_called()
+        self.assertEqual(list(self.inbox.iterdir()), [])
+
+    def test_plan_bound_to_current_input_and_actual_native_report(self):
+        self.enable()
+        stale = self.plan("assign")
+        self.question("other", "new")
+        self.output(self.current(), stale)
+        self.assertFalse(self.stop())
+        self.output(self.current(), self.plan("assign"), "failed")
+        self.assertFalse(self.stop())
+        self.output(self.current(), self.plan("assign"))
+        self.assertTrue(self.stop())
+        self.native("a")
+        self.assertFalse(self.stop())
+        self.question("review", "independent check")
+        self.output(self.current(), self.plan("audit"))
+        self.native("a")
+        self.assertIn("身份", self.stop()["reason"])
+        self.question("revision", "revise")
+        self.output(self.current(), self.plan("continue"))
+        self.native("unrelated")
+        self.assertIn("身份", self.stop()["reason"])
+
+    def test_resume_survives_native_item_moving_to_current_run(self):
+        self.enable()
+        self.output(self.current(), self.plan("assign"))
+        self.native("a")
+        self.question("revision", "revise")
+        self.output(self.current(), self.plan("continue"))
+        with self.db as db:
+            db.execute(f"DELETE FROM {P}turn_items WHERE type='subagent'")
+        self.native("a")
+        self.assertEqual(chat.foreground_progress(self.db, "main", self.current()), "reported")
+        self.assertFalse(self.stop())
+
+    def test_review_does_not_replace_the_investigator(self):
+        self.enable()
+        self.output(self.current(), self.plan("assign"))
+        self.native("a")
+        self.question("review", "check independently")
+        self.output(self.current(), self.plan("audit"))
+        self.native("b")
+        self.assertFalse(self.stop())
+        self.question("simple", "one fact")
+        self.output(self.current(), self.plan("direct"))
+        self.question("revision", "amend")
+        plan = self.plan("continue")
+        self.assertEqual(plan["prior"], [chat.digest("main", "a")[:20]])
+        self.output(self.current(), plan)
+        self.native("b")
+        self.assertIn("身份", self.stop()["reason"])
+
+    def test_each_declaration_needs_its_own_evidence(self):
+        self.enable()
+        self.output(self.current(), self.plan("assign"))
+        self.native("a")
+        self.output(self.current(), self.plan("audit"))
+        self.assertIn("未见对应助手", self.stop()["reason"])
+        self.native("b")
+        self.assertFalse(self.stop())
+        self.assertEqual(self.plan("continue")["prior"], [chat.digest("main", "a")[:20]])
+        self.output(self.current(), self.plan("assign"))
+        self.assertIn("未见对应助手", self.stop()["reason"])
+        self.native("a")
+        self.assertIn("身份", self.stop()["reason"])
+
+    def test_named_continuation_and_unplanned_delegation(self):
+        self.enable()
+        self.native("a")
+        self.native("b")
+        self.question("revision", "recheck b")
+        self.output(self.current(), self.plan("continue", "/root/b"))
+        self.native("b")
+        self.assertFalse(self.stop())
+        for choice in ("direct", "hold"):
+            self.question(choice, "no further work")
+            self.output(self.current(), self.plan(choice))
+            self.assertFalse(self.stop())
+            self.native("new")
+            self.assertIn("身份", self.stop()["reason"])
+
+    def test_plan_output_alone_does_not_announce_work(self):
+        self.enable()
+        value = self.plan("assign")
+        self.assertFalse(chat.parse_plan("print output", json.dumps(value)))
+        cmd = f"t3_chat.py route '{value['handled'][:20]}' --choice=assign"
+        self.assertEqual(chat.parse_plan(cmd, json.dumps(value)), value)
+        self.assertFalse(chat.parse_plan(cmd, "log " + json.dumps(value)))
+        self.assertFalse(chat.parse_plan(cmd, "{}"))
+        self.assertFalse(chat.parse_plan(cmd, None))
+        self.assertFalse(chat.parse_plan(cmd, json.dumps(dict(value, route="direct"))))
+        self.assertFalse(chat.parse_plan(cmd, json.dumps(dict(value, route="assign-other"))))
+        self.assertFalse(chat.parse_plan(cmd.replace("route ", "reroute "), json.dumps(value)))
+
+    def test_study_selection_precedes_foreground_assignment(self):
+        self.enable()
+        with patch.object(chat, "invoke") as cli:
+            prompt = self.submit()
+            self.assertLess(prompt.index(" open "), prompt.index(" route "))
+            for choice in ("assign", "continue", "audit"):
+                receipt = self.plan(choice)
+                self.assertEqual(receipt["channel"], "foreground")
+                self.assertIn("后台", receipt["instruction"])
+                self.assertNotIn("receipt", receipt)
+                self.assertNotIn(" open ", str(receipt))
+            cli.assert_not_called()
+        self.assertEqual(list(self.inbox.iterdir()), [])
+
+    def test_missing_study_receipt_never_suggests_frontend_substitution(self):
+        for action, status in (("open", "unconfirmed"), ("next", "unconfirmed"), ("status", "inactive")):
+            result = chat.control_result(action, {"status": status})
+            self.assertIn("前台助手", result["instruction"])
+            self.assertIn("更正", result["instruction"])
+            self.assertIn("不重发", result["instruction"])
+            self.assertNotIn("receipt", result)
+        for action, state in (("open", {"status": "answered", "receipt": {"round": 1}}),
+                              ("next", {"status": "superseded", "instruction": "latest"}),
+                              ("project-hook", {}), ("route", {"status": "planned"})):
+            self.assertEqual(chat.control_result(action, dict(state)), state)
+
+    def test_manual_mode_only_follows_confirmed_closure(self):
+        result = chat.control_result("leave", {"status": "closed"})
+        self.assertEqual(result["status"], "closed")
+        self.assertEqual(result["default_policy"], False)
+        for state in ("unconfirmed", "inactive", "superseded", "running"):
+            self.assertNotIn("default_policy", chat.control_result("leave", {"status": state}))
+
+    def test_unknown_direct_and_failed_are_distinct(self):
+        self.enable()
+        def progress():
+            return chat.foreground_progress(self.db, "main", self.current())
+        self.assertEqual(progress(), "unobserved")
+        self.assertEqual(self.stop(), {})
+        self.output(self.current(), self.plan("direct"))
+        self.assertEqual(progress(), "direct")
+        self.question("q2", "new question")
+        self.output(self.current(), self.plan("assign"))
+        self.output(self.current(), self.plan("direct"))
+        self.assertEqual(progress(), "unconfirmed")
+        self.assertTrue(self.stop())
+        self.question("q3", "new check")
+        self.output(self.current(), self.plan("assign"))
+        self.native("a")
+        with self.db as db:
+            db.execute(f"UPDATE {P}turn_items SET status='failed' WHERE type='subagent'")
+        self.assertEqual(progress(), "failed")
+        self.assertIn("勿重派", self.stop()["reason"])
+
+    def test_decision_report_only_returns_current_input_metadata(self):
+        self.enable()
+        turn = self.current()
+        self.output(turn, self.plan("assign"))
+        self.native("a")
+        def report():
+            return t3_projects.last_decision(self.db, "main", turn.prefix)
+        self.assertIsNone(report())
+        with self.db as db:
+            db.execute(f"UPDATE {P}runs SET status='completed', completed_at='done'")
+        self.assertEqual(report(), {"choices": ["assign"], "state": "reported"})
+        self.question("simple", "private text")
+        with self.db as db:
+            db.execute(f"UPDATE {P}runs SET status='completed', completed_at='done'")
+        self.assertEqual(report(), {"choices": [], "state": "unobserved"})
+
+    def test_steer_retains_pending_work_but_not_its_old_result(self):
+        self.enable()
+        self.native("a")
+        with self.db as db:
+            db.execute(f"UPDATE {P}turn_items SET status='running' WHERE type='subagent'")
+            item = dict(messageId="change", threadId="main", runId="m1", ordinal=2,
+                        type="user_message", status="completed", inputIntent="steer",
+                        creationSource="web", createdBy="user")
+            db.execute(f"INSERT INTO {P}turn_items VALUES('main','m1',2,'user_message','completed',?)",
+                       (json.dumps(item),))
+            db.execute(f"INSERT INTO {P}messages VALUES('main','m1','change','user',0,?)",
+                       (json.dumps(dict(item, id="change", text="撤回", role="user", streaming=False)),))
+        self.assertIn("在途", self.stop()["reason"])
+        with self.db as db:
+            db.execute(f"UPDATE {P}turn_items SET status='completed' WHERE type='subagent'")
+        self.assertEqual(chat.foreground_progress(self.db, "main", self.current()), "unobserved")
+        self.output(self.current(), self.plan("continue"))
+        self.assertIn("未见对应", self.stop()["reason"])
+
     def test_foreground_checks_current_native_evidence_and_does_not_reissue_work(self):
         self.enable()
         def add(ordinal, status, result="", origin="provider_native", kind="subagent"):
@@ -238,6 +460,33 @@ class ChatTests(unittest.TestCase):
         self.assertIn(" next ", line)
         self.assertIn(" leave ", line)
         self.assertNotIn(" open ", line)
+
+    def test_released_wait_point_keeps_the_exact_old_definition(self):
+        try:
+            prior = subprocess.check_output(["git", "show", "60c324c8:examples/t3_research.ts"],
+                                            cwd=Path(__file__).parents[1], stderr=subprocess.PIPE).decode()
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            self.skipTest("release object unavailable")
+        with patch.object(t3_research, "template_text", return_value=prior):
+            self.enable()
+            first = self.current()
+            self.insert_run(first)
+            self.ready()
+        frozen = self.file.read_bytes()
+        self.scope = chat.load_scope(self.home)
+        self.assertEqual(t3_research.chat_name(self.scope), first.workflow)
+        self.question("change", "a correction")
+        turn = self.current()
+        run = chat.lookup(self.db, turn)
+        signal = chat.operation(self.db, turn, "next", run)
+        self.assertEqual(signal[0], "signal")
+        self.assertIn("next-1", signal)
+        self.assertIn("wf", signal)
+        self.assertEqual(self.file.read_bytes(), frozen)
+        for edit in (frozen + b" ", frozen.replace(first.workflow.encode(), b"zstack-research-" + b"0"*24)):
+            self.file.write_bytes(edit)
+            with self.assertRaises(ValueError):
+                chat.load_scope(self.home)
 
     def test_auto_dispatch_duplicate_and_policy_downgrade(self):
         self.enable()
@@ -349,6 +598,21 @@ class ChatTests(unittest.TestCase):
             db.execute("INSERT INTO workflow_steps VALUES(?,?,'step','completed',?,NULL)",
                        (rid, f"reply-{n}", json.dumps(dict(answer=answer, disposition="use", basis="核对原表"))))
 
+    def test_confirmed_answer_includes_same_snapshot_phase_and_never_resends(self):
+        self.insert_run(self.first)
+        self.ready()
+        with patch.object(chat, "invoke") as cli, patch.object(chat, "request") as submit:
+            for phase in ("ready_for_question", "in_progress"):
+                result = chat.execute(self.home, self.project, "main", "codex-main", "open",
+                                      self.first.opening_ticket)
+                self.assertEqual(result["receipt"]["runId"], "wf")
+                self.assertEqual(result["phase"], phase)
+                self.assertIn("无需", result["instruction"])
+                with self.db as db:
+                    db.execute("DELETE FROM workflow_waits WHERE run_id='wf'")
+            cli.assert_not_called()
+            submit.assert_not_called()
+
     def test_one_click_scope_but_no_controller_autoenrollment(self):
         self.assertIsNone(chat.lookup(self.db, self.first))
         self.assertEqual(chat.operation(self.db, self.first, "next", None), {"status": "inactive"})
@@ -418,7 +682,7 @@ class ChatTests(unittest.TestCase):
                         wrapped.split("</t3_code_instructions>")[0]]:
             self.assertFalse(chat.hook(self.home, event | dict(lastUserInput=changed), stopping=False))
         self.assertFalse(chat.matches_prompt(wrapped, turn.prompt, False))
-        self.assertEqual(chat.confirmed(turn, "main", None, {"candidate": 1}, ""), {"status": "unconfirmed"})
+        self.assertEqual(chat.confirmed(self.db, turn, "main", None, {"candidate": 1}, ""), {"status": "unconfirmed"})
         with patch.object(chat, "invoke") as send, chat.request(self.project, turn, "open"):
             chat.deliver(self.home, self.scope, "p", next(self.inbox.iterdir()))
             self.assertEqual(send.call_count, 1)
