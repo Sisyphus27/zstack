@@ -24,7 +24,8 @@ class SyncTests(unittest.TestCase):
 
     def run_install(self, home, *args, ok=True):
         result = subprocess.run(
-            [sys.executable, "-B", "install.py", "--home", str(home), *args],
+            [sys.executable, "-B", "install.py", "--home", str(home),
+             *(args if "--sync" in args else ("--legacy", *args))],
             cwd=ROOT, capture_output=True, encoding="utf-8", timeout=20,
         )
         self.assertEqual(result.returncode == 0, ok, result.stderr)

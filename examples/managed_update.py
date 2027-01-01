@@ -53,7 +53,11 @@ def _check_rules(home):
         skills = home / client
         codex = client.startswith(".codex/")
         skill = skills / "z-mode"
-        expected[home / rules] = install.rules(home / rules, skill, base)
+        try:
+            expected[home / rules] = install.rules(home / rules, skill, base)
+        except ValueError:
+            # A daily entry must not be taken over by a legacy rollout.
+            raise ManualReview() from None
         if codex:
             expected[skill / "agents/openai.yaml"] = install.SHORTCUT_POLICY
         for name in ("harness-t3.md", "overlay.md", "aris.md", "aris_check.py"):

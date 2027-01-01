@@ -130,6 +130,9 @@ def check_launcher(path, prefix, target):
 
 def switch(home, dry=False):
     home=Path(home).expanduser().resolve()
+    for profile in (home / ".codex/AGENTS.md", home / ".gemini/GEMINI.md"):
+        if profile.is_file() and b"<!-- z-mode:daily -->" in profile.read_bytes():
+            raise ValueError(f"日常入口不使用旧版同步 {profile}")
     new=(SOURCE/"SKILL.md").read_text(encoding="utf-8")
     prefix=(home/".pstack").as_posix()
     target=new.replace("<PSTACK_DIR>",prefix).encode()

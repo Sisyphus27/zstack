@@ -16,7 +16,7 @@ class HandoffTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.project = Path(tmp.name) / "组会 notes"
         self.project.mkdir()
-        subprocess.run([sys.executable, "-B", ROOT / "install.py", "--home", tmp.name],
+        subprocess.run([sys.executable, "-B", ROOT / "install.py", "--legacy", "--home", tmp.name],
                        check=True, capture_output=True)
         self.checker = Path(tmp.name) / ".codex/skills/z-mode/aris_check.py"
 

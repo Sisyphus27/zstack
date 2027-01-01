@@ -29,15 +29,18 @@ class InstallTests(unittest.TestCase):
         self.gemini = self.home / ".gemini"
 
     def install(self, *args, root=ROOT, success=True):
-        command = [sys.executable, "-B", root / "install.py", "--home", self.home, *args]
+        # This suite covers the full project manager, including its Cursor
+        # mappings and provider repairs. Daily profiles have a separate suite.
+        mode = [] if "--runtime" in args or "--pstack-only" in args else ["--legacy"]
+        command = [sys.executable, "-B", root / "install.py", "--home", self.home, *mode, *args]
         run = subprocess.run(command, capture_output=True, encoding="utf-8")
         self.assertEqual(run.returncode == 0, success, run.stderr or run.stdout)
         return run.stdout if success else run.stderr
 
     def test_isolated_release_installs_and_syncs_outside_its_directory(self):
         command = [sys.executable, "-I", "-S", "-B", ROOT / "install.py", "--home", self.home]
-        for option in ("--no-provider-repair", "--sync"):
-            run = subprocess.run([*command, option], cwd=self.home.parent, capture_output=True)
+        for options in (("--legacy", "--no-provider-repair"), ("--sync",)):
+            run = subprocess.run([*command, *options], cwd=self.home.parent, capture_output=True)
             self.assertEqual(run.returncode, 0, run.stderr)
         self.assertTrue((self.home / ".zstack/runtime/zstack/context.py").is_file())
         self.assertTrue((self.home / ".codex/skills/z-mode/references/research.md").is_file())
@@ -633,6 +636,31 @@ class InstallTests(unittest.TestCase):
         self.assertFalse(files[0].exists())
         self.assertEqual(files[1].read_bytes(), b"edited")
         self.assertEqual(files[2].read_bytes(), b"prior")
+
+    def test_pstack_only_never_enrolls_a_host_or_overwrites_local_changes(self):
+        self.install("--pstack-only","--dry-run")
+        self.assertFalse(self.home.exists())
+        self.install("--pstack-only")
+        self.assertEqual([p.name for p in self.home.iterdir()],[".pstack"])
+        path=self.home/".pstack/skills/figure-it-out/SKILL.md"
+        self.assertEqual(path.read_bytes(),(VENDOR/"skills/figure-it-out/SKILL.md").read_bytes())
+        self.install("--pstack-only")
+        path.write_bytes(b"local edits")
+        self.install("--pstack-only",success=False)
+        self.assertEqual(path.read_bytes(),b"local edits")
+
+    def test_pstack_new_files_recover_from_write_failure_and_never_clobber_a_race(self):
+        with redirect_stdout(io.StringIO()):
+            pin,files=install.local_files()
+            with patch.object(install.os,"fsync",side_effect=[None,OSError("write failed")]):
+                with self.assertRaisesRegex(OSError,"write failed"):
+                    install.install_pstack(self.home,pin,files,False)
+            self.assertFalse(any(p.is_file() for p in self.home.rglob("*")))
+            install.install_pstack(self.home,pin,files,False)
+        path=self.home/".pstack/source.json"
+        with self.assertRaises(FileExistsError):
+            install.create_missing(path,b"must not replace")
+        self.assertEqual(path.read_bytes(),files["source.json"])
 
     def test_reinstall_repairs_managed_files_except_protected_launchers(self):
         self.install()
@@ -1438,7 +1466,7 @@ Path("score.csv").write_text(",".join(map(str, scores)))
             install.check_research_reference()
         self.assertIn(old,out.getvalue())
         self.assertIn(new,out.getvalue())
-        self.assertTrue(all("taixuann/rstack" in str(call) for call in fetch.call_args_list))
+        self.assertTrue(all("wanshuiyin/Auto-claude-code-research-in-sleep" in str(call) for call in fetch.call_args_list))
         with patch.object(install,"api",return_value={"tree":[],"truncated":True}):
             with self.assertRaises(ValueError):
                 install.tree("truncated?recursive=1")

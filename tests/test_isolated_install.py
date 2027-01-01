@@ -17,7 +17,7 @@ class IsolatedInstallTests(unittest.TestCase):
         self.home = Path(tmp.name).resolve() / "isolated home"
 
     def run_install(self, *args):
-        argv = ["install.py", "--home", str(self.home), "--no-provider-repair", *args]
+        argv = ["install.py", "--home", str(self.home), "--legacy", "--no-provider-repair", *args]
         out = io.StringIO()
         with patch.object(sys, "argv", argv), redirect_stdout(out), \
                 patch.object(install, "provider_repairs", side_effect=AssertionError("provider scan")), \
