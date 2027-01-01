@@ -1071,7 +1071,7 @@ def daily_block(skills, target, guide, newline):
     ))
 
 
-def _daily_rules(path, original, skills, target, guide, migrate):
+def _daily_rules(path, original, skills, target, guide, migrate, previous=None):
     """Only append or replace one exact managed block. Leave user text intact."""
     text = (original or b"").decode("utf-8")
     start, end = "<!-- z-mode:begin -->", "<!-- z-mode:end -->"
@@ -1094,6 +1094,8 @@ def _daily_rules(path, original, skills, target, guide, migrate):
         raise ValueError(f"重复或不完整的入口 {path}")
     if current == block:
         return original
+    if DAILY_MARKER in current and hashlib.sha256(current.encode()).hexdigest() == previous:
+        return (before + block + after).encode()
     if any(prior_rules(target.parent, path, current.encode(), nl.encode(), known=version)
            for version in (FIRST_DAILY_RULES, SECOND_DAILY, THIRD_DAILY_RULES, FOURTH_DAILY_RULES)):
         return (before + block + after).encode()
@@ -1117,12 +1119,17 @@ def _known_daily_guide(home, path, raw):
             and normalized.replace(b"<HOME>", prefix).replace(b"<INSTALLER>", script) == raw)
 
 
-def install_daily(home, pin, files, dry_run, *, migrate=False):
-    """Offline, without project templates, provider enumeration or runtime imports."""
+def daily_plan(home, pin, files, *, migrate=False, previous=None):
+    """Plan both clients before changing either, including during signed updates."""
     target = home / ".pstack"
     plan = pstack_plan(target, pin, files, initial=True)
     gemini = home / ".gemini/GEMINI.md"
     reference = daily_guide(target, files)
+    previous = previous or {}
+
+    def unchanged(path, raw):
+        return raw is not None and hashlib.sha256(raw).hexdigest() == previous.get(path)
+
     for name in SHORTCUTS:
         if f"skills/{name}/SKILL.md" not in files:
             raise ValueError(f"缺少 PStack 原件 {name}")
@@ -1131,9 +1138,11 @@ def install_daily(home, pin, files, dry_run, *, migrate=False):
         codex = rules_path != gemini
         original = _installed_bytes(rules_path, shared=not codex)
         guide = rules_path.parent / "docs/zstack-research.md"
-        rules_content = _daily_rules(rules_path, original, skills, target, guide, migrate)
+        rules_content = _daily_rules(rules_path, original, skills, target, guide, migrate,
+                                     previous.get(rules_path))
         old_guide = _installed_bytes(guide)
-        if old_guide not in (None, reference) and not _known_daily_guide(home, guide, old_guide):
+        if (old_guide not in (None, reference) and not unchanged(guide, old_guide)
+                and not _known_daily_guide(home, guide, old_guide)):
             raise ValueError(f"保留已有科研指引 {guide}")
         plan[guide] = old_guide, reference
         if is_link(skills) or skills.resolve() != skills:
@@ -1151,10 +1160,11 @@ def install_daily(home, pin, files, dry_run, *, migrate=False):
                 print("跳过同名外部技能", path)
                 continue
             new = shortcut(name, target, codex=codex, daily=True)
-            if old not in (None, new, shortcut(name, target, codex=codex)):
-                raise ValueError(f"已定制的快捷入口 {path}")
-            if old not in (None, new) and not migrate:
-                raise ValueError(f"保留旧版快捷入口 {path}。要切换请先预览 --daily --dry-run")
+            if old not in (None, new) and not unchanged(path, old):
+                if old != shortcut(name, target, codex=codex):
+                    raise ValueError(f"已定制的快捷入口 {path}")
+                if not migrate:
+                    raise ValueError(f"保留旧版快捷入口 {path}。要切换请先预览 --daily --dry-run")
             plan[path] = old, new
             if codex:
                 policy = path.parent / "agents/openai.yaml"
@@ -1163,7 +1173,13 @@ def install_daily(home, pin, files, dry_run, *, migrate=False):
                     raise ValueError(f"已定制的快捷入口策略 {policy}")
                 plan[policy] = raw, SHORTCUT_POLICY
         plan[rules_path] = original, rules_content
-    _apply_plan(plan, dry_run, shared_rule=gemini)
+    return plan
+
+
+def install_daily(home, pin, files, dry_run, *, migrate=False):
+    """Offline, without project templates, provider enumeration or runtime imports."""
+    plan = daily_plan(home, pin, files, migrate=migrate)
+    _apply_plan(plan, dry_run, shared_rule=home / ".gemini/GEMINI.md")
 
 
 def install(home, originals, sources, dry_run, *, provider_repair=True):
